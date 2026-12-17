@@ -3,6 +3,7 @@ import { TankRig, type DriveInput } from './tank';
 import { sound } from './audio';
 import type { Effects } from './effects';
 import type { FireSolution, Vec3 } from './api';
+import { groundAt } from './terrain';
 
 /** 敌军坦克：克隆 ARK-9 车体 + 赤红暗色涂装 + 复杂 AI 状态机（advance / hold / flank / evade / suppressed / dead）。 */
 
@@ -78,7 +79,7 @@ function shortestAngle(a: number): number {
   return x;
 }
 
-/** 与玩家主炮一致的弹道积分（240Hz 半隐式欧拉 + 二次阻力），返回采样点（末点即落点） */
+/** 与玩家主炮一致的弹道积分（240Hz 半隐式欧拉 + 二次阻力），返回采样点（末点即落点）；落点碰撞面 = 当前关卡地形 */
 function integrateShell(origin: V3, dir: V3): { samples: Vec3[]; tof: number; impact: Vec3 } {
   const dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
   let px = origin.x, py = origin.y, pz = origin.z;
@@ -88,19 +89,23 @@ function integrateShell(origin: V3, dir: V3): { samples: Vec3[]; tof: number; im
   let t = 0;
   let step = 0;
   let impact: Vec3 = [px, py, pz];
+  let pg = groundAt(px, pz);
   while (t < 28) {
     const vm = Math.sqrt(vx * vx + vy * vy + vz * vz);
     vx -= DRAG * vm * vx * h;
     vy -= (G + DRAG * vm * vy) * h;
     vz -= DRAG * vm * vz * h;
     const nx = px + vx * h, ny = py + vy * h, nz = pz + vz * h;
-    if (ny <= 0 && py > 0) {
-      const f = py / (py - ny);
-      impact = [px + (nx - px) * f, 0, pz + (nz - pz) * f];
+    const ng = groundAt(nx, nz);
+    if (ny <= ng && py >= pg) {
+      const denom = py - pg - (ny - ng);
+      const f = denom > 1e-9 ? clamp((py - pg) / denom, 0, 1) : 0;
+      impact = [px + (nx - px) * f, pg + (ng - pg) * f, pz + (nz - pz) * f];
       samples.push(impact);
       return { samples, tof: t + h * f, impact };
     }
     px = nx; py = ny; pz = nz;
+    pg = ng;
     t += h;
     step++;
     if (step % 6 === 0) samples.push([px, py, pz]);
@@ -123,12 +128,14 @@ function solveAimDir(origin: V3, target: V3): { dir: V3; elevation: number; tof:
   const sa = Math.sin(az), ca = Math.cos(az);
   const h = 1 / 240;
   const heightAt = (theta: number): number => {
+    // 纯弹道（不判地形碰撞）：二分解出“飞过目标水平距离时高度 = 目标高度”的仰角；
+    // 若途中被沙丘挡住，integrateShell 会让炮弹真实命中沙丘（视觉与伤害结算一致）
     const cs = Math.cos(theta) * SHELL_V;
     let px = ox, py = oy, pz = oz;
     let vx = cs * sa, vy = Math.sin(theta) * SHELL_V, vz = cs * ca;
     let prevD = 0;
     let t = 0;
-    while (t < 10) {
+    while (t < 14) {
       const vm = Math.sqrt(vx * vx + vy * vy + vz * vz);
       vx -= DRAG * vm * vx * h;
       vy -= (G + DRAG * vm * vy) * h;
@@ -140,7 +147,6 @@ function solveAimDir(origin: V3, target: V3): { dir: V3; elevation: number; tof:
         const f = (dh - prevD) / Math.max(1e-6, d - prevD);
         return py + (ny - py) * f;
       }
-      if (ny <= 0) return -999; // 未到达目标距离就落地：射程不足
       px = nx; py = ny; pz = nz;
       prevD = d;
       t += h;
@@ -238,6 +244,7 @@ export class EnemyTanks {
     const dx = fx * Math.cos(bearing) + rx * Math.sin(bearing);
     const dz = fz * Math.cos(bearing) + rz * Math.sin(bearing);
     const pos = new THREE.Vector3(this.playerPos.x + dx * dist, 0, this.playerPos.z + dz * dist);
+    pos.y = groundAt(pos.x, pos.z);
 
     const clone = this.source.clone(true);
     clone.traverse((o) => {
@@ -261,7 +268,7 @@ export class EnemyTanks {
     rig.root.position.copy(rig.pos);
     rig.root.rotation.y = rig.yaw;
     rig.mouseAimEnabled = false;
-    rig.aimPoint.set(this.playerPos.x, 1.15, this.playerPos.z);
+    rig.aimPoint.set(this.playerPos.x, this.playerPos.y + 1.15, this.playerPos.z);
     rig.turretYawTarget = 0;
     rig.turretYawAngle = 0;
     this.scene.add(rig.root);
@@ -297,7 +304,7 @@ export class EnemyTanks {
       smokeTimer: 0,
       thinking: 0,
     };
-    tank.rig.aimPoint.set(this.playerPos.x, 1.15, this.playerPos.z);
+    tank.rig.aimPoint.set(this.playerPos.x, this.playerPos.y + 1.15, this.playerPos.z);
     if (existing) {
       // 重生：移除旧残骸
       this.scene.remove(existing.rig.root);
@@ -381,15 +388,16 @@ export class EnemyTanks {
     const muzzle = rig.getMuzzle();
     const ox = muzzle.origin.x, oy = muzzle.origin.y, oz = muzzle.origin.z;
     const lead = this.rnd() * 0.7 + 0.35; // 提前量系数 0.35–1.0（不完全预测，给玩家机动空间）
-    // 提前量迭代（3 次）：解算器直接瞄准玩家脚下地面（弹着点），命中/溅射结算以弹着点水平距为准
-    const AIM_Y = 0.05;
-    const targetPt = new THREE.Vector3(this.playerPos.x, AIM_Y, this.playerPos.z);
+    // 提前量迭代（3 次）：解算器直接瞄准玩家脚下地面（弹着点，贴合地形高度），命中/溅射结算以弹着点水平距为准
+    const targetPt = new THREE.Vector3(this.playerPos.x, groundAt(this.playerPos.x, this.playerPos.z) + 0.05, this.playerPos.z);
     let tt = Math.max(0.2, Math.hypot(targetPt.x - ox, targetPt.z - oz) / SHELL_V);
     let solved = solveAimDir(muzzle.origin, targetPt);
     // 玩家静止时无需提前量迭代（直接省去 3 次弹道解算）
     if (playerVel.x * playerVel.x + playerVel.z * playerVel.z > 0.01) {
       for (let k = 0; k < 3; k++) {
-        targetPt.set(this.playerPos.x + playerVel.x * tt * lead, AIM_Y, this.playerPos.z + playerVel.z * tt * lead);
+        const lx = this.playerPos.x + playerVel.x * tt * lead;
+        const lz = this.playerPos.z + playerVel.z * tt * lead;
+        targetPt.set(lx, groundAt(lx, lz) + 0.05, lz);
         solved = solveAimDir(muzzle.origin, targetPt);
         tt = Math.min(6, Math.max(0.2, solved.tof));
       }
@@ -472,7 +480,7 @@ export class EnemyTanks {
     const dist = Math.hypot(dx, dz);
     if (dist < 45 || dist > 720) return;
     const m = t.rig.getMuzzle();
-    const want = new V3(dx, 1.35 - m.origin.y, dz).normalize();
+    const want = new V3(dx, this.playerPos.y + 1.35 - m.origin.y, dz).normalize();
     const ang = Math.acos(clamp(m.dir.dot(want), -1, 1));
     if (ang > 0.055) return;
     this.fireAtPlayer(t, playerVel);
@@ -527,7 +535,7 @@ export class EnemyTanks {
     this.effects.sparkBurst(c, 0xffc070, 26);
     sound.play('explosion', { gain: 1.3, rate: 0.85, distance: c.distanceTo(this.camApprox()) });
     t.rig.root.rotation.z = (this.rnd() - 0.5) * 0.14;
-    t.rig.root.position.y = -0.16;
+    t.rig.root.position.y = groundAt(t.rig.pos.x, t.rig.pos.z) - 0.16;
     t.smokeTimer = 9;
   }
 
@@ -651,7 +659,7 @@ export class EnemyTanks {
       const tofEst = dist / SHELL_V;
       const ax = this.playerPos.x + playerVel.x * tofEst * 0.75;
       const az = this.playerPos.z + playerVel.z * tofEst * 0.75;
-      t.rig.aimPoint.set(ax, 1.15, az);
+      t.rig.aimPoint.set(ax, groundAt(ax, az) + 1.15, az);
       t.rig.mouseAimEnabled = false;
 
       switch (t.state) {
@@ -732,7 +740,7 @@ export class EnemyTanks {
       out.push({
         x: t.rig.pos.x,
         z: t.rig.pos.z,
-        y: 1.45,
+        y: groundAt(t.rig.pos.x, t.rig.pos.z) + 1.45,
         r: 5.6,
         vx: Math.sin(t.rig.yaw) * t.rig.speed,
         vz: Math.cos(t.rig.yaw) * t.rig.speed,
@@ -756,7 +764,7 @@ export class EnemyTanks {
       name: t.name,
       state: t.state,
       hp: Math.round(t.hp),
-      pos: [Number(t.rig.pos.x.toFixed(1)), 0, Number(t.rig.pos.z.toFixed(1))],
+      pos: [Number(t.rig.pos.x.toFixed(1)), Number(groundAt(t.rig.pos.x, t.rig.pos.z).toFixed(2)), Number(t.rig.pos.z.toFixed(1))],
       dist: Number(Math.hypot(t.rig.pos.x - this.playerPos.x, t.rig.pos.z - this.playerPos.z).toFixed(1)),
       cooldown: Number(t.cooldown.toFixed(2)),
       shotsFired: t.shotsFired,

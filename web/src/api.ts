@@ -1,4 +1,6 @@
 // Rust 后端火控 API 封装 + 本地回退弹道（后端不可用时仍可演示开火）
+import { groundAt } from './terrain';
+
 export type Vec3 = [number, number, number];
 
 export interface FireRequest {
@@ -8,6 +10,8 @@ export interface FireRequest {
   power?: number;
   gravity?: number;
   drag?: number;
+  /** 落点碰撞面：'desert' = 沙丘地形高度场（与前端 desertHeight 一致）；缺省 / 'flat' = 平面 y=0 */
+  terrain?: 'desert' | 'flat';
 }
 
 export interface FireSolution {
@@ -106,7 +110,8 @@ export function localFallbackFire(req: FireRequest): FireSolution {
   let impact: Vec3 = [...p];
   let tof = 0;
   let hit = false;
-  const ground = req.origin[1] > 0.5 ? 0 : req.origin[1] - 0.2;
+  // 落点碰撞面 = 当前关卡地形高度场（试炼场恒 0；沙漠关卡即沙丘 + 河床浅谷）
+  let pg = groundAt(p[0], p[2]);
   while (t < 30) {
     const vm = Math.hypot(v[0], v[1], v[2]);
     v[0] += -drag * vm * v[0] * dt;
@@ -119,14 +124,17 @@ export function localFallbackFire(req: FireRequest): FireSolution {
     t += dt;
     step += 1;
     if (p[1] > apex) apex = p[1];
-    if (p[1] <= ground) {
-      const f = Math.min(1, Math.max(0, (prev[1] - ground) / Math.max(1e-9, prev[1] - p[1])));
-      impact = [prev[0] + (p[0] - prev[0]) * f, ground, prev[2] + (p[2] - prev[2]) * f];
+    const ng = groundAt(p[0], p[2]);
+    if (p[1] <= ng && prev[1] >= pg) {
+      const denom = prev[1] - pg - (p[1] - ng);
+      const f = denom > 1e-9 ? Math.min(1, Math.max(0, (prev[1] - pg) / denom)) : 0;
+      impact = [prev[0] + (p[0] - prev[0]) * f, pg + (ng - pg) * f, prev[2] + (p[2] - prev[2]) * f];
       tof = t - dt + dt * f;
       samples.push(impact);
       hit = true;
       break;
     }
+    pg = ng;
     if (step % 8 === 0) samples.push([...p]);
     if (samples.length > 1200) break;
   }

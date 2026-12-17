@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { collectMeshesExcluding, mergeMeshesByMaterial } from './tank_opt';
+import { groundAt } from './terrain';
 
 /** ARK-9 车辆运动学 + 可动部件绑定：车体行进/转向、轮系/履带、炮塔/火炮、后坐、姿态展开。 */
 
@@ -146,6 +147,8 @@ export class TankRig {
   yawRate = 0;
   odometer = 0;
   time = 0;
+  /** 关卡边界（沙漠关卡把车体限制在平坦战斗走廊内，避免驶出地形平整区）；null 表示默认 ±950 */
+  bounds: { xMin: number; xMax: number; zMin: number; zMax: number } | null = null;
 
   // 炮塔/火炮
   turretYawAngle = 0;
@@ -161,6 +164,15 @@ export class TankRig {
   /** 火炮仰角（rad，范围 ELEV_MIN…ELEV_MAX） */
   mouseAimElev = 0;
 
+  // ---- 地形跟随状态（沙漠关卡）：车体高度 + 俯仰/侧倾平滑 ----
+  /** 车体俯仰角（rotation.x，车头抬起为负） */
+  tiltPitch = 0;
+  /** 车体侧倾角（rotation.z，左侧抬高为正） */
+  tiltRoll = 0;
+  /** 贴地高度采样基线：纵向半轴距 / 横向半轮距 */
+  private static readonly TERRAIN_HALF_LEN = 3.4;
+  private static readonly TERRAIN_HALF_WID = 1.9;
+
   // 后坐
   private recoilT = -1;
   recoilK = 0;
@@ -170,6 +182,7 @@ export class TankRig {
   deploy = 0;
 
   constructor(nodes: Map<string, THREE.Object3D>, opts: TankRigOptions = {}) {
+    this.root.rotation.order = 'YXZ';
     this.simple = !!opts.simple;
     const softAntenna = opts.softAntenna ?? !this.simple;
     const get = (name: string): THREE.Object3D | undefined => nodes.get(name);
@@ -428,6 +441,17 @@ export class TankRig {
     this.root.updateMatrixWorld(true);
   }
 
+  /** 立即贴地并清除俯仰/侧倾（关卡切换 / 战斗重置时调用） */
+  snapToTerrain(): void {
+    const gy = groundAt(this.pos.x, this.pos.z);
+    this.pos.y = gy;
+    this.tiltPitch = 0;
+    this.tiltRoll = 0;
+    this.root.position.copy(this.pos);
+    this.root.rotation.set(0, this.yaw, 0);
+    this.root.updateMatrixWorld(true);
+  }
+
   /** 主循环：dt 秒，input 为驾驶/手动微调输入 */
   update(dt: number, input: DriveInput): void {
     this.time += dt;
@@ -458,9 +482,32 @@ export class TankRig {
     const ds = this.speed * dt;
     this.pos.x = clamp(this.pos.x + fx * ds, -950, 950);
     this.pos.z = clamp(this.pos.z + fz * ds, -950, 950);
+    if (this.bounds) {
+      this.pos.x = clamp(this.pos.x, this.bounds.xMin, this.bounds.xMax);
+      this.pos.z = clamp(this.pos.z, this.bounds.zMin, this.bounds.zMax);
+    }
     this.odometer += Math.abs(ds);
+
+    // ---- 地形跟随：车体高度 + 俯仰/侧倾（前后左右四点采样地面高度，平滑逼近；试炼场恒 0 无变化） ----
+    {
+      const hl = TankRig.TERRAIN_HALF_LEN;
+      const hw = TankRig.TERRAIN_HALF_WID;
+      const gy = groundAt(this.pos.x, this.pos.z);
+      const hF = groundAt(this.pos.x + fx * hl, this.pos.z + fz * hl);
+      const hB = groundAt(this.pos.x - fx * hl, this.pos.z - fz * hl);
+      // 左向量（俯视 +X 为驾驶员左侧） = (cos yaw, −sin yaw) = (fz, −fx)
+      const hL = groundAt(this.pos.x + fz * hw, this.pos.z - fx * hw);
+      const hR = groundAt(this.pos.x - fz * hw, this.pos.z + fx * hw);
+      const pitchT = -Math.atan2(hF - hB, 2 * hl);
+      const rollT = Math.atan2(hL - hR, 2 * hw);
+      const k = Math.min(1, dt * 6.0);
+      this.tiltPitch += (pitchT - this.tiltPitch) * k;
+      this.tiltRoll += (rollT - this.tiltRoll) * k;
+      const ky = Math.min(1, dt * 14.0);
+      this.pos.y = this.root.position.y + (gy - this.root.position.y) * ky;
+    }
     this.root.position.copy(this.pos);
-    this.root.rotation.y = this.yaw;
+    this.root.rotation.set(this.tiltPitch, this.yaw, this.tiltRoll);
 
     // ---- 左右履带线速度 / 相位 ----
     const vL = this.speed + this.yawRate * TRACK_HALF;
@@ -524,8 +571,21 @@ export class TankRig {
       this.turretYawTarget -= input.manualTurret * 1.15 * dt;
       this.elevTarget = clamp(this.elevTarget + input.manualElev * 0.65 * dt, ELEV_MIN, ELEV_MAX);
     } else if (this.mouseAimEnabled) {
-      this.turretYawTarget = this.mouseAimYaw;
-      this.elevTarget = clamp(this.mouseAimElev, ELEV_MIN, ELEV_MAX);
+      // 鼠标解算给出世界空间期望射向（世界方位 = yaw + mouseAimYaw，仰角 = mouseAimElev）。
+      // 车体在沙丘上有俯仰/侧倾，这里把世界射向换算到车体局部系再求炮塔方位与火炮仰角，
+      // 使炮管最终世界指向与解算射向完全一致（指哪打哪）。
+      if (Math.abs(this.tiltPitch) + Math.abs(this.tiltRoll) > 1e-4) {
+        const wYaw = this.yaw + this.mouseAimYaw;
+        const ce = Math.cos(this.mouseAimElev);
+        _aimLocal.set(Math.sin(wYaw) * ce, Math.sin(this.mouseAimElev), Math.cos(wYaw) * ce);
+        _q1.copy(this.root.quaternion).invert();
+        _aimLocal.applyQuaternion(_q1);
+        this.turretYawTarget = Math.atan2(_aimLocal.x, _aimLocal.z);
+        this.elevTarget = clamp(Math.asin(clamp(_aimLocal.y, -1, 1)), ELEV_MIN, ELEV_MAX);
+      } else {
+        this.turretYawTarget = this.mouseAimYaw;
+        this.elevTarget = clamp(this.mouseAimElev, ELEV_MIN, ELEV_MAX);
+      }
     } else {
       // 瞄准点（世界坐标）→ 车体局部坐标 → 炮塔相对偏航 + 火炮仰角（含抛物线落点补偿）
       _aimLocal.copy(this.aimPoint);

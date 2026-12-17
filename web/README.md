@@ -3,9 +3,11 @@
 在浏览器中实时预览 `blender/ARK9_MASTER.blend` 导出的可动模型：8 套写实 PBR 贴图（BaseColor / Normal / ORM）、
 履带差速行驶与转向、炮塔/火炮瞄准、主炮后坐与弹道、Rust 弹道求解、落点爆炸、RCWS 点射、战斗姿态展开。
 
-**v5.4 手动画质分级菜单（最新，禁止自动降低画质）**：彻底移除 v5.3 的自动动态分辨率（DRS）逻辑——帧率只用于状态显示，不再触发任何自动降档。顶部状态条新增「画质 · 高」chip、右下动作栏新增「画质」按钮（键盘 `P` 也可开关），点击弹出「画质设置」窗口：**4 档预设**（低 / 中 / 高（默认）/ 极致）＋ **6 项独立手动调节**——渲染分辨率倍率（0.6×–2.0×，固定不随帧率变化）、阴影质量（关 / 1024 / 2048 / 4096）、各向异性过滤（1×–16×，超出 GPU 上限的档位禁用）、特效粒子密度（0.25×–1.50×）、泛光 Bloom 开关、尾部空气热浪开关；任意单项改动后预设自动变为「自定义」；设置即时生效并持久化到 `localStorage['ark9_quality_v2']`，刷新/重开自动恢复；模型与步兵贴图全部入场后按当前画质强制刷新各向异性与阴影参数。实测（无头 Edge 1280×720 + SwiftShader，默认「高」）：DPR 1.0（1280×720）、阴影 2048、各向异性 8×（PBR 材质贴图生效）、Bloom/热浪开、粒子密度 1.0×；约 1 fps 低帧率下连续运行 5.8 s 后所有画质项**完全不变**，`__ARK9__.quality().autoAdjust === false`；点「低」预设后 DPR 0.75（960×540）、阴影关、Bloom/热浪关、各向异性 2×、粒子 0.5×，整帧 draw call **695 → 367**；逐项调到自定义（DPR 1.25 → 1600×900、阴影 2048、各向异性 8×、粒子 1.40×）后刷新页面完整恢复；Esc 关闭面板、W 行驶与主炮同步出膛均正常，控制台 0 错误。详见 8.4。
+**v5.5 关卡选择 + 「赤漠棱镜」沙漠关卡（最新）**：支持多关卡选择并**默认进入沙漠关卡「赤漠棱镜」**（原试炼场保留为可切换关卡）。顶部状态条新增「关卡 · 赤漠棱镜」chip、右下动作栏新增「关卡」按钮（键盘 `L`），弹出关卡选择窗口（两张图文卡片：赤漠棱镜 / 试炼场，含缩略图、描述、标签与「当前关卡」标记；点击卡片或 `__ARK9__.setLevel('trial'|'desert')` 即时切换，写入 `localStorage['ark9_level_v1']` 与 URL `?level=`，重置坦克/弹药/敌军/特效/相机并弹出提示；`Esc` 优先关闭关卡面板）。沙漠关卡依据已交付的「赤漠棱镜」立绘与场景设计方案实现：Blender 5.2 无头脚本 `blender/build_desert_assets.py` 生成 5 个 GLB（黑曜棱镜晶柱+琥珀发光内核、锈蚀货运舱残骸、分层砂岩台地与岩石、枯灌木、断裂巨环 `RiftRing`，共 20.5k 三角形）并以 Blender Python + numpy 生成 4 套 1024² 程序化 PBR 贴图（沙地风纹 / 含车辙与鹅卵石的砾石河床 / 弱层理砂岩 / 脱漆流锈钢板，各 BaseColor+Normal+ORM，共 12 张）；`web/src/desert.ts` 的 `DesertLevel` 负责 3600 m 风成沙丘地形（世界空间 UV + 顶点色）、砾石河床通道（RGBA 顶点色羽化 + 两道车辙）、12 处棱镜晶柱群 + 碎屑/地面光晕、6 处残骸、10 座台地、130 块岩石、150 丛枯灌木、断裂巨环、双层 GLSL FBM 沙暴幕（翻滚云头 + 金边 + 暗部尘体）、三层风沙粒子、动态 `DESERT_THEME`（雾/天空/半球/太阳/补光/轮廓光/曝光/Bloom/环境反射强度，并给天空着色器新增低空橙→高空钢蓝渐变与收紧的太阳圆盘，试炼场参数全为 0 保持原画面）；`audio.ts` 增加随环境调制的风声循环（试炼场 wind=0，沙漠 ≈0.10）。3 张立绘见 `renders/desert_concept/`，设计方案见 `renders/desert_concept/沙漠战场_场景设计方案.md`。详见 8.5。
 
-**v5.3 零延迟开火 + 性能优化（上一版）**：主炮开火改为**同步出膛**——`fireMain()` 同一调用栈内完成本地 240 Hz 弹道解算并立即生成弹丸/曳光/炮口焰/后坐/HUD（实测 `fire()` 同步耗时 5.1 ms，返回瞬间 `fx()` 已是 `kind=player, progress=0, elapsed=0`，下一帧正常推进 0.4 s），Rust `/api/fire` 退到后台仅做权威解算回填（最终 `lastShot.solver = "rust-euler-240Hz"`，射程与本地解算一致 313.37 m）。性能：场景 Mesh **3311 → 381**（履带链节 592 primitive → 8 InstancedMesh；玩家静态车体/炮塔按材质合并；敌坦 simple 模式合并）、三角形 3.61M → 2.62M/帧、点光源池 10 → 3、特效对象全面池化、地面标线 75 → 1、关闭画布 MSAA、瞄准解算零分配并节流 30 Hz、步兵视锥剔除 + 远距隔帧动画；无头 SwiftShader 同条件帧率 **0.4 → 1.67 fps（约 4.2×）**，boot 9053 → 8154 ms，控制台 0 错误（v5.3 曾加入 DRS 自动动态分辨率与 1024 阴影，v5.4 已移除 DRS、默认「高」阴影恢复 2048）。此前 v5.2 鼠标指哪打哪（射线拾取 + 240 Hz 弹道反解），v5 战场升级（默认车后视角、APS 主动防御、RCWS 仅对步兵自动索敌、三三制写实高模步兵 ×9、敌坦 AI ×2、热浪、软体天线、程序化音效）均保持有效。详见 8.3。
+**v5.4 手动画质分级菜单（禁止自动降低画质）**：彻底移除 v5.3 的自动动态分辨率（DRS）逻辑——帧率只用于状态显示，不再触发任何自动降档。顶部状态条新增「画质 · 高」chip、右下动作栏新增「画质」按钮（键盘 `P` 也可开关），点击弹出「画质设置」窗口：**4 档预设**（低 / 中 / 高（默认）/ 极致）＋ **6 项独立手动调节**——渲染分辨率倍率（0.6×–2.0×，固定不随帧率变化）、阴影质量（关 / 1024 / 2048 / 4096）、各向异性过滤（1×–16×，超出 GPU 上限的档位禁用）、特效粒子密度（0.25×–1.50×）、泛光 Bloom 开关、尾部空气热浪开关；任意单项改动后预设自动变为「自定义」；设置即时生效并持久化到 `localStorage['ark9_quality_v2']`，刷新/重开自动恢复；模型与步兵贴图全部入场后按当前画质强制刷新各向异性与阴影参数。实测（无头 Edge 1280×720 + SwiftShader，默认「高」）：DPR 1.0（1280×720）、阴影 2048、各向异性 8×（PBR 材质贴图生效）、Bloom/热浪开、粒子密度 1.0×；约 1 fps 低帧率下连续运行 5.8 s 后所有画质项**完全不变**，`__ARK9__.quality().autoAdjust === false`；点「低」预设后 DPR 0.75（960×540）、阴影关、Bloom/热浪关、各向异性 2×、粒子 0.5×，整帧 draw call **695 → 367**；逐项调到自定义（DPR 1.25 → 1600×900、阴影 2048、各向异性 8×、粒子 1.40×）后刷新页面完整恢复；Esc 关闭面板、W 行驶与主炮同步出膛均正常，控制台 0 错误。详见 8.4。
+
+**v5.3 零延迟开火 + 性能优化**：主炮开火改为**同步出膛**——`fireMain()` 同一调用栈内完成本地 240 Hz 弹道解算并立即生成弹丸/曳光/炮口焰/后坐/HUD（实测 `fire()` 同步耗时 5.1 ms，返回瞬间 `fx()` 已是 `kind=player, progress=0, elapsed=0`，下一帧正常推进 0.4 s），Rust `/api/fire` 退到后台仅做权威解算回填（最终 `lastShot.solver = "rust-euler-240Hz"`，射程与本地解算一致 313.37 m）。性能：场景 Mesh **3311 → 381**（履带链节 592 primitive → 8 InstancedMesh；玩家静态车体/炮塔按材质合并；敌坦 simple 模式合并）、三角形 3.61M → 2.62M/帧、点光源池 10 → 3、特效对象全面池化、地面标线 75 → 1、关闭画布 MSAA、瞄准解算零分配并节流 30 Hz、步兵视锥剔除 + 远距隔帧动画；无头 SwiftShader 同条件帧率 **0.4 → 1.67 fps（约 4.2×）**，boot 9053 → 8154 ms，控制台 0 错误（v5.3 曾加入 DRS 自动动态分辨率与 1024 阴影，v5.4 已移除 DRS、默认「高」阴影恢复 2048）。此前 v5.2 鼠标指哪打哪（射线拾取 + 240 Hz 弹道反解），v5 战场升级（默认车后视角、APS 主动防御、RCWS 仅对步兵自动索敌、三三制写实高模步兵 ×9、敌坦 AI ×2、热浪、软体天线、程序化音效）均保持有效。详见 8.3。
 
 ## 1. 一键启动
 
@@ -62,6 +64,7 @@ cargo build --release
 | 滚轮 | 缩放（4.5–170 m） | OrbitControls 中键/滚轮 |
 | 指示器 | **仅保留鼠标瞄准指示器 + 弹道落点指示器** | ① 鼠标瞄准指示器：跟随指针的 64 px 青色 SVG 准星（`#cursor-reticle`，隐藏系统光标）与实时读数（`#aim-readout`：`炮塔 ±x° · 仰角 ±x° · 落点 xxx m`，锁定敌军时显示 `锁定 敌坦/步兵`，限位时追加 `· 限位`）；② 橙色弹道落点指示器：贴地双层虚线环 + 扩散脉冲环 + 悬浮菱形图钉 + 竖直标线。原场景内 3D 青色瞄准准星 Sprite 与炮口指向线已移除，不再与鼠标准星重复。落点用与 Rust `/api/fire` 完全相同的 240 Hz 半隐式欧拉 + 二次阻力模型（v0=260 m/s、g=9.81、drag=0.00018）从实际炮口位姿实时预测，随鼠标位置（→ 炮塔/仰角）、车体移动每帧更新；遥测面板“预测落点”行显示水平射程与飞行时间；超出弹道时间上限（40 s）时隐藏 |
 | 顶部「画质 · 高/中/低/极致/自定义」chip、动作栏「画质」按钮或 `P` | **打开 / 关闭画质分级菜单（全部手动，不自动降档）** | 4 档预设：低（0.75× / 阴影关 / Bloom 关 / 热浪关 / 粒子 0.5× / 各向异性 2×）、中（1.0× / 1024 / 开 / 开 / 0.75× / 4×）、高（默认，min(设备 DPR,1.5) / 2048 / 开 / 开 / 1.0× / 8×）、极致（2.0× / 4096 / 开 / 开 / 1.5× / 16×）；6 项独立手调：渲染分辨率倍率 0.6–2.0 `#q-dpr`、阴影 `#q-shadows`、各向异性 `#q-aniso`、粒子密度 0.25–1.50 `#q-fx`、Bloom `#q-bloom`、尾部热浪 `#q-heat`；改任一项预设变「自定义」；即时生效并保存到 `localStorage['ark9_quality_v2']`；`Esc` 关闭，滑杆/下拉聚焦时不会触发开火/驾驶热键；「恢复默认（高）」一键重置；面板底部实时显示渲染分辨率、实际阴影/各向异性档位与「全部手动设定，不会自动降低画质」 |
+| 顶部「关卡 · 赤漠棱镜/试炼场」chip、动作栏「关卡」按钮或 `L` | **打开 / 关闭关卡选择（v5.5）** | 两张关卡卡片：赤漠棱镜（默认，沙漠战场）与试炼场（原工业试炼场）；点击卡片即时切换（350 ms 防抖）：切换显隐地面/沙漠组、应用主题（雾/天空/光照/阴影范围/Bloom/曝光）、设置坦克活动边界、重置坦克/炮塔/弹药/敌军部署/特效/相机、切换环境风声并弹出提示；写入 `localStorage['ark9_level_v1']` 并在 URL 追加 `?level=desert|trial`（URL 参数优先）；点击当前关卡仅关闭面板；`Esc` 关闭顺序：关卡面板 → 画质面板 |
 | `H` | 显示 / 隐藏底部键位提示条 |
 
 屏幕左下为方向键（按住），右下为动作按钮，适配触屏。URL 追加 `?fxscale=0.3` 可让特效慢动作（演示/截图用）。
@@ -83,12 +86,14 @@ web/
 │  ├─ enemy_soldier.ts        三三制敌军步兵 ×9、写实高模 GLB、6 段动画状态机、RCWS 目标/伤害/波次重生
 │  ├─ enemy_tanks.ts          敌军坦克 ×2、复杂状态机 AI、240Hz 弹道解法器（二分仰角）、炮弹/伤害/重生
 │  ├─ aps.ts                  主动防御系统（威胁排序 / 拦截包线 / 冷却 / 压制敌坦）
+│  ├─ desert.ts               沙漠关卡 DesertLevel：风成沙丘地形 / 砾石河床 / 棱镜晶柱 / 残骸 / 台地 / 沙暴幕 / 风沙粒子 / 主题与地形高度函数
 │  ├─ api.ts                  后端 API 封装 + TS 弹道回退（后端离线时仍可交互）
-│  └─ style.css               工业深色玻璃拟态 UI（响应式）+ 自定义准星
+│  └─ style.css               工业深色玻璃拟态 UI（响应式）+ 自定义准星 + 关卡选择弹窗
 ├─ public/
 │  ├─ models/ark9.glb         从 .blend 导出的可动 GLB（358 节点 / 156 网格 / 11 材质 / 0 贴图）
 │  ├─ models/enemy_soldier.glb 敌军步兵 GLB（279k 三角高模 / 24 骨骼 / 2K PBR 贴图 / 6 段动画，13.8 MB）
 │  ├─ pbr/*.{jpg,png}         8 套 × 3 张（BaseColor / Normal / ORM，共 24 文件 ≈ 27.2 MB）
+│  ├─ levels/desert/          沙漠关卡素材：5 个 GLB（prism_shards / cargo_wreck / desert_rocks / desert_bushes / prism_ring）、12 张 1024² PBR 贴图（tex_{sand,gravel,sandstone,rust}_{basecolor,normal,orm}.png）、thumb_desert.jpg、thumb_trial.jpg
 │  └─ favicon.svg
 ├─ scripts/
 │  ├─ prepare_web_textures.py 从 textures/ 生成 Web 贴图（1024²，PolymerCable/RadarRadome 512²）
@@ -108,6 +113,10 @@ textures/generate_pbr_textures.py  →  textures/T_*.png（48 张源贴图，打
 blender/build_ark9.py              →  blender/ARK9_MASTER.blend（377 对象 / 69 驱动）
 blender/export_web_glb.py          →  web/public/models/ark9.glb（仅 ARK9_ROOT 子树 + 148 履带节）
 web/scripts/prepare_web_textures.py→  web/public/pbr/（ORM 打包：R=AO G=Roughness B=Metallic）
+
+# 沙漠关卡素材（v5.5，本机 Blender 5.2 无头运行，dummy 贴图由 three 运行时替换）
+blender/build_desert_assets.py     →  web/public/levels/desert/{prism_shards,cargo_wreck,desert_rocks,desert_bushes,prism_ring}.glb
+textures/generate_desert_textures.py → web/public/levels/desert/tex_{sand,gravel,sandstone,rust}_{basecolor,normal,orm}.png
 ```
 
 ## 4. Rust 后端 API（server/src/main.rs，v1.0.0）
@@ -265,7 +274,7 @@ web/scripts/prepare_web_textures.py→  web/public/pbr/（ORM 打包：R=AO G=Ro
 - 交付截图已按 v5.3 重拍（`renders/web_preview/`）：`final_01_boot.png`（默认车后视角，光标 (556,244) → “炮塔 -6° · 仰角 -2.4° · 落点 36 m”，HUD 预测 36 m · 0.14 s，青色准星 + 橙色图钉同框）；`final_05_drive_fire.png`（行驶 22.3 km/h，目标 56.6 m，鼠标读数“炮塔 -9° · 仰角 -1.5° · 落点 55 m”，HUD 预测 55 m · 0.21 s，Rust 火控 `rust-euler-240Hz` 射程 56.6 m / TOF 0.219 s / 落点 (−10.2, 79.6)，开火后 1 帧弹丸 progress 0.548 正在飞行，炮口焰与冲击波环同框，火控记录 #88）。
 - 备注：无头 SwiftShader 为纯 CPU 软件渲染（无 GPU），帧率仅用于同条件对比；真实 GPU 浏览器可流畅运行，画质与性能取舍由用户在画质菜单中手动选择（不再自动降档）。步兵写实高模（279k 三角/人）为满足“禁止卡通低模”要求而保留，仍是 GPU 三角形负载的主要来源（6 名不可剔除前可见步兵约 1.67M 三角）；若需进一步降载，可减少同屏波次人数或增加显式 LOD（本轮未做，避免降低写实外观）。
 
-### 8.4 v5.4 禁止自动降低画质 + 手动画质分级菜单（最新）
+### 8.4 v5.4 禁止自动降低画质 + 手动画质分级菜单
 
 **A. 需求与改动**
 
@@ -304,3 +313,61 @@ web/scripts/prepare_web_textures.py→  web/public/pbr/（ORM 打包：R=AO G=Ro
 | 新增截图 | `renders/web_preview/final_01_boot.png` 已按 v5.4 重拍（默认车后视角，顶部显示「画质 · 高」chip、动作栏「画质 P · 高」、提示条「P 画质」）；`final_06_quality_menu.png`（默认「高」打开画质设置面板）、`final_07_quality_custom.png`（手动调至 1.25×/2048/8×/1.40×「自定义」面板与顶部 chip 同步） |
 
 **C. 说明**：无头 SwiftShader 为纯 CPU 渲染，帧率噪声大，故性能验收以确定性的分辨率倍率、阴影开关、draw call 与三角形计数为准；“低”预设可把渲染像素量降到默认的 56%（0.75²）并省去整遍阴影通道与 Bloom/热浪后期。画质档位由用户完全掌控，低帧率下程序不会替用户做任何降低。
+### 8.5 v5.5 关卡选择 + 「赤漠棱镜」沙漠关卡
+
+**A. 需求与改动**
+
+1. **关卡选择**：新增 `LevelId = 'desert' | 'trial'`，默认 `desert`（`resolveInitialLevel()`：URL `?level=` 优先，其次 `localStorage['ark9_level_v1']`，否则 desert）。入口：顶部 `#level-chip`（「关卡 · 赤漠棱镜 / 试炼场」）、右下动作栏「关卡」按钮（`data-action="level"`、`L · 赤漠 / L · 试炼`）、键盘 `L`；`#level-panel` 弹窗含两张 `.level-card`（`thumb_desert.jpg` 主视觉 640×360、`thumb_trial.jpg` 无 UI 干净试炼场截图），带徽标、标题、英文副标、描述、标签、当前关卡高亮与底部说明。点击卡片（350 ms 防抖）或 `__ARK9__.setLevel(id, { silent, reset, persist })` 切换；`switchLevel()` 依次：持久化 localStorage 与 URL `?level=`、显隐 trial `ground/farGround/groundMarks` 与 `desertLevel.group`、`applyTheme()` 同步雾/背景/天空 uniforms/半球光/太阳颜色·强度·偏移·阴影范围/Bloom/曝光/环境反射强度、设置 `tank.bounds`、`resetBattleForLevel()` 重置坦克/炮塔/弹药/装甲/敌方兵力/特效/相机、切换环境风声并弹 toast；原试炼场画面与参数完全保留。
+2. **沙漠关卡「赤漠棱镜」**：严格对应 `renders/desert_concept/` 的 3 张立绘与 `沙漠战场_场景设计方案.md`——低角度夕阳（暖橙地平线→玫紫→钢蓝天顶、收紧的太阳圆盘）、干涸砾石河床通道（两道车辙 + 鹅卵石 + RGBA 顶点色羽化）、屏幕左侧（+X）黑曜棱镜晶柱群（琥珀裂纹发光 + 碎屑 + 地面光晕）、屏幕右侧（−X）锈蚀货运舱残骸带（白漆 + 橙条带 + 脱漆流锈）、远处分层砂岩台地与巨岩、横跨天际的断裂环轨 `RiftRing`、贴地翻滚的暗褐色沙暴幕（双层 GLB 程序化 FBM 圆柱弧：起伏云头 + 金边 + 暗部尘体 + 内部天光缝隙）、三层随风飘移的风沙粒子、枯灌木点缀；`desertHeight(x,z)` 战斗平坦区内恒 0，外圈 560 m 过渡为 3–60 m 风成沙丘（地形 3600 m / 150×150 段，世界空间 UV 6 m 平铺 + 顶点色）；风声音效随环境调制（`sound.setEnvironment` / `updateEnv`）。
+3. **Blender 素材管线**（本机 Blender 5.2.2 LTS 无头运行）：`blender/build_desert_assets.py` 以 bmesh 程序化搭建并导出 5 个 GLB（`prism_shards.glb` 75 KB：PrismShard_A/B/C 三棱黑曜外壳+发光内核；`cargo_wreck.glb` 448 KB：CargoWreck_A/B；`desert_rocks.glb` 120 KB：Mesa_A/B/C + Rock_A/B/C；`desert_bushes.glb` 119 KB：Bush_A/B/C；`prism_ring.glb` 56 KB：RiftRing 半径 150 m），并对残骸/台地/岩石做 smart_project UV 缩放（1.35 / 1.15 / 1.5）保证 TEXCOORD_0 可用；`textures/generate_desert_textures.py`（Blender 自带 Python + numpy，自写 PNG 编码器）生成 12 张 1024² 可平铺 PBR 贴图到 `web/public/levels/desert/`：`tex_{sand,gravel,sandstone,rust}_{basecolor,normal,orm}.png`（ORM：R=AO G=Rough B=Metal；沙地风纹、砾石双车辙+鹅卵石、弱层理风蚀砂岩、大片漆面+剥落裸钢/底漆边/流锈滴痕锈蚀钢板）。
+
+**B. 视觉迭代（v1 → v5，无头 SwiftShader 截图核对）**
+
+| 版本 | 发现 | 调整 |
+|---|---|---|
+| v1 | 棱镜出现在屏幕右侧（车后视角看 +Z 时屏幕左 = +X，方向反了）；沙暴墙过高遮满天空；台地惨白；内核过曝 | 翻转全部道具 X 位置；沙暴高度 620 m → 300/190 m；台地压暗；初始降低发光强度 |
+| v2 | 砾石河床在车后默认视角不显示（抬高相机才可见）；近景内核白光溢出；残骸锈贴图花杂像锡纸；台地砂岩呈"玛瑙纹"；太阳圆盘巨大惨白；沙暴幕几乎不可见 | 确认河床透明材质与共面偏移正常（v3 起默认视角稳定显示）；定位白光来自黑曜外壳切面高光而非内核；重写砂岩/锈钢贴图降低对比；UV 缩放；太阳圆盘收紧为 ~1.3° + 900 次幂光晕；沙暴着色器重写云头/暗部/金边 |
+| v3 | 天空上部仍偏棕、缺少冷暖对比；内核仍偏白；沙暴幕仍过淡 | 天空加低空橙→高空钢蓝渐变与更饱和地平线；内核发光降至 1.35 并改深橙；沙暴幕加高到 420/260 m、配色压深（深褐体 + 琥珀脊） |
+| v4 | 排查白光：隐藏 PrismEmber 网格后白光仍在、隐藏 PrismObsidian 后消失 → 确认为黑曜外壳 clearcoat 高光 | 黑曜外壳 roughness 0.1→0.3、clearcoat 1.0→0.5、envMapIntensity 2.3→1.25；沙暴幕边缘 alpha、云头形态与色阶再调 |
+| v5（验收） | 车后默认视角可见河床砾石与车辙；棱镜黑色玻璃质感 + 橙色裂纹；沙暴暗褐云墙压境；夕阳渐变天空；残骸、环轨、台地层次完整 | 定稿并生成两张关卡缩略图（`thumb_desert.jpg` 取自无 UI 英雄视角、`thumb_trial.jpg` 取自无 UI 干净试炼场） |
+
+**C. 无头验收（Edge 1440×810 + SwiftShader，`?level=desert`，临时脚本/截图已清理）**
+
+| 检查项 | 实测 |
+|---|---|
+| 默认进入沙漠 | boot 10.8 s；`level().current = "desert"`，`desert.ready=true, visible=true, children=50, textures=12, windLayers=3, stormLayers=2`；主题 `exposure 1.0 / sunOffset [-46,20,68] / shadowExtent 108 / shadowFar 380 / fog [240,2600] / bloom {0.36,0.55,0.94} / groundVisible=false / desertVisible=true`；顶部 chip「关卡 · 赤漠棱镜」、动作栏「关卡 L · 赤漠」 |
+| 关卡选择弹窗 | 打开 `#level-panel`，两张卡片缩略图/文案/标签完整，赤漠棱镜标记「当前关卡」；点击「试炼场」卡：`setLevel('trial')` 生效，`ground=true, desert=false`，主题恢复 `exposure 0.94 / sunOffset [17,25,11] / shadowExtent 15 / fog [130,2300] / bloom (0.3,0.5,0.92)`，坦克/弹药（24 发）重置，chip「关卡 · 试炼场」、按钮「L · 试炼」，风声 `wind=0, environment=trial` |
+| 切回沙漠 | URL 更新为 `?level=desert`，chip/按钮恢复，`wind≈0.08–0.10`，`environment=desert`；整帧 calls 773 / tris 3.10M / programs 70 / meshes 476 / visible 467（较试炼场约 +90 calls，主要来自沙漠贴图集与道具实例） |
+| 控制台 | 仅 3 条既有 warning（Clock deprecated / KHR_parallel_shader_compile / PCFSoftShadowMap removed），0 error、0 pageerror |
+| 构建产物 | `tsc --noEmit` 0 错误；`dist/assets/index-C6kTBLD-.js`（820.62 kB，gzip 218.28 kB）、`index-CFjvMhQV.css`（18.50 kB）；Rust `127.0.0.1:8787` HTTP 200 托管 |
+| 交付截图（`renders/web_preview/`） | `desert_v5_01_boot.png`（默认进入沙漠关卡 + 完整 HUD）、`desert_v5_02_level_panel.png`（关卡选择弹窗）、`desert_v5_03_hero_wide.png`（无 UI 主视觉：左棱镜/右残骸与环轨/沙暴压境/夕阳）、`desert_v5_04_prism.png` + `desert_v5_05_prism_alt.png`（棱镜群近景）、`desert_v5_06_wreck.png`（残骸带与沙暴）、`desert_v5_07_aerial.png`（俯瞰布局：砾石河床/棱镜区/残骸带/台地环）、`desert_v5_08_storm_sky.png`（河床远端 + 沙暴 + 太阳）、`desert_v5_09_trial.png`（试炼场回切） |
+
+**D. 说明**：沙漠关卡道具全部为实景三维网格 + three.js PBR 贴图（GLB 内仅占位材质，加载后由 `desert.ts` 按材质名替换为贴图材质并调参）；沙暴幕与风沙粒子为程序化 GLSL/Points，无额外贴图文件；Blender 仅作为素材生成器使用，不参与运行时。
+
+### 8.6 v6 地形重塑：多尺度沙丘起伏 + 细沙质感（最新）
+
+**A. 地形（`web/src/terrain.ts` + `web/src/desert.ts`）**
+- 新增 `terrain.ts` 活动地面高度提供者：`setGroundProvider(fn|null)`、`groundAt(x,z)`、`hasRelief()`、`rayGroundT(...)`（自适应步长行进 + 14 次二分；平坦时退化为解析求交，试炼场逻辑与旧版等价）。沙漠关卡注册 `desertHeight`，试炼场为 `null`（恒 0）。
+- `desertInnerHeight(x,z)` 重写为多尺度风成沙丘：d1 主沙丘（λ≈350 m，×8.2）、d2 斜向沙丘（λ≈180 m，×3.4）、d3 中尺度（×0.85）、d4 细起伏（×0.22）；`away=smoothstep(24,210,rx)`，`amp=0.50+0.50*away`；窄干河谷 `riverCenter(z)=24+6.5sin(z·0.0075+0.25)+2.8sin(z·0.018+0.1)`（移到战斗走廊 +X 侧）、`riverHalfWidth(z)=4.1+1.05sin(z·0.011+1.1)+0.55sin(z·0.031)`（宽 6–11 m），浅沟下切 `0.80·(1−smoothstep(rhw−3.5, rhw+11, rx))`。区内坡度均值 ≈3.2°、p95 ≈6.5°、最大 ≈11°；`h(0,0)=2.87 m`。区外 6→520 m 过渡为 30–60 m 大沙丘。
+- 地形网格由 150×150 均匀 24 m 改为非均匀坐标轴规则网格（核心区 6 m/格，远景逐级放粗至 60 m，总跨度 3600 m）：verts 48246 / tris 95604，minY −6.8 / maxY 60.8。顶点色按沙脊/坡度/噪声着色。`terrain.castShadow=false`（避免 108 m 阴影相机在低太阳角下对沙丘产生 shadow acne），只接收阴影。`farPlane.y = -7.6`。
+
+**B. 细沙着色器 v3（`sandMat.onBeforeCompile`，cacheKey `ark9-sand-finesand-v3`）**
+- 基础贴图：`tex_sand_*` 重生成 2048²（6 m 平铺 ≈2.93 mm/纹素），主波痕 λ≈0.43 m + 次级 0.21 m + 弱三级 0.10 m，柔化法线（strength 0.0088），颗粒法线与颜色差极小，石英/重矿物点 ±;粗糙度 0.84–1.0（哑光）。`normalScale=1.0`。
+- 关键结论：v6 前两轮近景“斑驳粗砂”的真因是 **36 m 宽砾石河床铺满整个战斗走廊**，并非沙面法线——掠射角下砾石贴图被 mip 抹成糊状斑块；将河床收窄为 6–11 m 干河谷后近景恢复纯细沙。
+- 解析式风纹（不依赖贴图 mip / 各向异性过滤）：`sandWave()` 两层——A 层 λ≈0.36 m（方向 (0.978,0.208)，`pow(s,1.35)` 非对称波脊，三重正弦域扭曲），B 层 λ≈1.32 m（方向 (0.927,−0.375)）；用 `fwidth(d)` 做逐像素抗锯齿衰减（0.03→0.085 m 与 0.10→0.30 m 像素足迹），近处锐利、远处自然淡出。两层同时驱动：世界空间法线扰动（A 坡度幅值 0.0150、B 0.0620，`uSandRipple` 总倍率）、明暗着色（脊线 +8.5%/+6.5% 暖金，谷底 −5.5/−8.5% 红褐细尘）、粗糙度微调（脊线略滑 −0.07）。另有贴图细节法线层（1.45 m 平铺、旋转 16°，`uSandPert=0.15`）与 20–130 m 宏观色差 tint（±4–6%）。`sandMat.userData.sandUniforms` 暴露 `uSandDetail/uSandPert/uSandDetailScale/uSandRipple` 供调试。
+- 干河谷材质 `gravelMat`：`opacity 0.88`、`color 0xead2b4`（暖沙色调和）、`normalScale 1.25`、边缘顶点 alpha 羽化 `1−smoothstep(0.60,1.0,|t|)`、`dz=2.0` 细条带。
+
+**C. 地形贯通**
+- `tank.ts`：`tiltPitch/tiltRoll`、`TERRAIN_HALF_LEN=3.4 / TERRAIN_HALF_WID=1.9`，四点采样求俯仰/侧倾并平滑（dt*6），`root.rotation.order='YXZ'`；`snapToTerrain()`；mouseAim 下把世界射向用 root 四元数逆变换到车体局部再求 `turretYawTarget/elevTarget`。
+- `indicators.ts`：`predictImpact/predictImpactRange` 地形感知（每 2 步采样 `groundAt` 并插值）；新增 `trajectoryHeightAt`（纯弹道高度采样）。
+- `api.ts`：`FireRequest.terrain?: 'desert'|'flat'`；`localFallbackFire` 用 `groundAt` 碰撞。`enemy_tanks.ts`：`integrateShell` 地形碰撞、`solveAimDir.heightAt` 纯弹道、瞄准点 `groundAt+0.05`。`enemy_soldier.ts`：出生/贴地/瞄准/枪口贴地。`effects.ts`：地面环 `pos.y+0.12`。
+- `main.ts`：`applyLevelEnvironment` 注册 `setGroundProvider(desert?desertHeight:null)`；`resetCamera` 与 `clampCameraAboveTerrain()`（离地 ≥1.15 m）；`solveMouseAim` 改为 `rayGroundT` 求地面交点 → `trajectoryHeightAt` 在 −8°…+22° 间 16 次二分求仰角（`hLo>=0→eLo`、`hHi<=0→eHi` 夹取），移动敌坦提前量迭代 2 次；`fireMain` 请求带 `terrain`；`__ARK9__` 新增 `groundY(x,z)`，删除临时 `aimDbg`。阴影 bias 恢复 `-0.0007/0.04`（大范围）/`-0.0005/0.03`。
+- `server/src/main.rs`：`FireRequest.terrain`；`river_center/river_half_width/desert_inner_height/desert_height` 与 TS 逐项一致；弹道落点用 `ground_at` 碰撞并按 `prev_g→ng` 插值 `impact.y`；`SPEC_JSON.ballistics_note` 补地形说明。
+
+**D. 验收（无头 Edge 1440×810 + SwiftShader，`?level=desert`）**
+- 构建：`tsc --noEmit && vite build` 通过，`dist/assets/index-BQU3Q2QV.js`（829.94 kB，gzip 222.32 kB）、`index-CFjvMhQV.css`；Rust `cargo build --release` 通过并重启（health ok，uptime 正常）。
+- boot ≈14.2 s；`level().desert.terrain`：verts 48246 / tris 95604 / minY −6.8 / maxY 60.8 / stepX 6 / h00 2.87 / hOuter 6.8；`sandDetail` 为 finesand-v3；`state0`：`pos.y=2.872`、`tilt=[-2.45°, +2.51°]`、`indicator.predRange 262.9 m / tof 1.04 s`。
+- 鼠标瞄准探测（鼠标位置 → 目标距离 want / 预测落点 predRange，m）：(720,255) 46.5/46.6；(720,285) 26.7/26.7；(720,320) 11.8/12.1；(900,275) 48.5/48.5；(540,285) 28.4/28.6；(720,360) 夹取 −8°，pred 7.9；落点 `impact.y≈2.6–3.3` 与地面高度一致。`clamped` 仅在目标近于最小射程或超出俯仰限位时为 true。
+- 试炼场回切：`pos [0,0,0], ground 0, tilt [0,0]`（无地形提供者，与旧版等价）。
+- perf：calls ≈437–700、tris ≈2.6–2.9 M、programs 68–70、textures 72–84；控制台仅 3 条既有 warning，0 error。
+- 交付截图（`renders/web_preview/`）：`desert_v6_01_boot.png`（默认进入 + HUD）、`desert_v6_02_level_panel.png`（关卡面板）、`desert_v6_03_hero.png`（车后英雄视角：沙纹 + 沙丘起伏）、`desert_v6_04_dunes_low.png`（离地 1.7 m 低机位沙纹与棱镜群）、`desert_v6_05_sand_closeup.png`（离地 1.25 m 近景细沙）、`desert_v6_06_aerial.png`（俯瞰：窄干河谷/棱镜/残骸）、`desert_v6_07_prism.png`、`desert_v6_08_wreck.png`、`desert_v6_09_backlit.png`（侧逆光沙丘）、`desert_v6_10_front_tank.png`（车头正面）、`desert_v6_11_trial.png`（试炼场）、`desert_v6_12_vista.png`（高位远景沙丘）。缩略图 `web/public/levels/desert/thumb_desert.jpg`（640×360）已用新英雄视角重裁。

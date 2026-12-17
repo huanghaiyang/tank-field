@@ -534,3 +534,60 @@ node .\web\scripts\verify_site.mjs                                              
 | 持久化 | 自定义设置后 `page.reload()`：恢复 `preset=custom`、1600×900、2048 阴影、Bloom/热浪开、粒子 1.4×、各向异性 8× |
 | 操作回归 | 关闭面板后 `W` 两帧：`speed 2.40 m/s, odo 0.66 m`；`A.fire()` 同步返回 `fx={kind:"player", elapsed:0, progress:0}`、`lastShot.solver="euler-240Hz"`；控制台 / pageerror **0** |
 | 构建与截图 | `tsc --noEmit` 0 错误；`dist/assets/index-UhGBXsy_.js` 791.18 kB（gzip 207.39 kB）、`index-DdVhOd9_.css` 15.42 kB；Rust `127.0.0.1:8787` HTTP 200 托管新 bundle；`final_01_boot.png` 已按 v5.4 重拍；新增 `renders/web_preview/final_06_quality_menu.png`（默认「高」面板）与 `final_07_quality_custom.png`（自定义 1.25× 面板 + 顶部 chip 同步）；`P` 键开面板、「恢复默认（高）」重置、「完成 ESC」关闭均回归通过 |
+
+### 14.7 v5.5 关卡选择 + 「赤漠棱镜」沙漠关卡
+
+本轮 **Blender 主工程 `ARK9_MASTER.blend`、`ark9.glb` 与坦克 PBR 贴图未改动**；新增的是沙漠关卡素材管线与 Web 关卡系统。
+
+**A. Blender / Python 生成资产**
+
+| 资产 | 生成脚本 | 说明 |
+|---|---|---|
+| `web/public/levels/desert/prism_shards.glb`（75 KB） | `blender/build_desert_assets.py`（`D:\blender\blender.exe -b --factory-startup --python …`） | PrismShard_A/B/C：三棱黑曜外壳扇片 + 内部发光内核（PrismEmber），带断口、倾斜与裂纹透光 |
+| `cargo_wreck.glb`（448 KB） | 同上 | CargoWreck_A/B：bmesh 手工搭建的锈蚀倾覆货运舱，4 材质 WreckPaint/WreckMetal/WreckStripe/WreckDark，smart_project UV ×1.35 |
+| `desert_rocks.glb`（120 KB） | 同上 | Mesa_A/B/C 分层砂岩台地（UV ×1.15）+ Rock_A/B/C 岩块（UV ×1.5） |
+| `desert_bushes.glb`（119 KB） | 同上 | Bush_A/B/C 枯灌木 |
+| `prism_ring.glb`（56 KB） | 同上 | RiftRing：半径 150 m 断裂巨环（三材质 RiftRingMetal/Accent/Ember） |
+| `tex_{sand,gravel,sandstone,rust}_{basecolor,normal,orm}.png`（12 张 1024²） | `textures/generate_desert_textures.py`（`D:\blender\5.2\python\bin\python.exe`，需 `PYTHONPATH=D:\blender\5.2\python\lib\site-packages`，可传参 `sand gravel sandstone rust` 单独重生成） | 纯 numpy + 自写 PNG 编码器；沙地风纹 / 砾石双车辙+3400 颗鹅卵石 / 弱层理风蚀砂岩（低对比、稀疏细纹）/ 大片漆面+剥落裸钢+底漆边圈+流锈滴痕钢板；ORM = R:AO G:Rough B:Metal |
+
+**B. Web 改动**
+
+- 新增 `web/src/desert.ts`：`DESERT_THEME`、`desertHeight/riverCenter/riverHalfWidth`、`DesertLevel`（地形 3600 m、砾石河床条带、12 处棱镜晶柱 + 46 黑曜碎屑 + 18 发光碎屑 + 4 光晕 Sprite、6 处残骸、10 座台地、130 岩石实例、240 近景碎石实例、150 枯灌木实例、RiftRing、双层 GLB 沙暴幕、三层风沙粒子、`update()` 与 `debugInfo()`）。
+- `web/src/main.ts`：天空着色器新增 `hazeColor/hazeStrength/sunDisc`（沙漠模式下低空橙→高空钢蓝渐变、收紧太阳圆盘与光晕、贴地沙尘霾；试炼场 `sunDisc=0/hazeStrength=0` 原样）；`ThemeSnapshot` + `applyTheme()` 主题切换；关卡系统（`resolveInitialLevel/isLevelPanelOpen/toggleLevelPanel/applyLevelEnvironment/resetBattleForLevel/switchLevel`、`?level=` 与 `localStorage['ark9_level_v1']` 持久化）；主循环调用 `desertLevel.update()` 与 `sound.updateEnv()`；预热阶段临时显隐沙漠组以预编译着色器；`__ARK9__` 新增 `level()/setLevel(id,opts)/openLevel(bool)`。
+- `web/src/tank.ts`：新增 `bounds` 活动边界并在 `update()` 内钳制（沙漠 x ∈ ±622、z ∈ −622…682）。
+- `web/src/audio.ts`：新增 4 s 阵风循环风声音源 + bandpass，`setEnvironment('trial'|'desert')`、`updateEnv(dt)` 调制增益 0.07–0.125 与滤波频率；`debugState()` 增加 `wind/environment`。
+- `web/index.html` / `web/src/style.css`：`#level-chip`、动作栏三分按钮（视角复位/画质/关卡）、`#level-panel` 双卡片弹窗与响应式样式、键位提示 `L 关卡`。
+- 缩略图：`thumb_desert.jpg`（无 UI 英雄视角）、`thumb_trial.jpg`（无 UI 干净试炼场）各 640×360。
+
+**C. 验收摘要（无头 Edge 1440×810 + SwiftShader，`?level=desert`）**
+
+- 默认进入沙漠：boot 10.8 s；`level()` → `current=desert, desert{ready, children 50, textures 12, windLayers 3, stormLayers 2}`，主题 `fog [240,2600] / sunOffset [-46,20,68] / shadowExtent 108 / bloom {0.36,0.55,0.94}`；试炼场回切：`groundVisible=true, desertVisible=false, fog [130,2300], sunOffset [17,25,11], exposure 0.94, wind=0, environment=trial`；切回沙漠：URL `?level=desert`、`wind 0.08–0.10`、calls 773 / tris 3.10M / programs 70 / meshes 476；控制台 0 error。
+- 构建：`npm run build` 通过，`dist/assets/index-C6kTBLD-.js`（820.62 kB）与 `index-CFjvMhQV.css`（18.50 kB），Rust 服务 `127.0.0.1:8787` 直接托管。
+- 交付截图：`renders/web_preview/desert_v5_01_boot.png`、`desert_v5_02_level_panel.png`、`desert_v5_03_hero_wide.png`、`desert_v5_04_prism.png`、`desert_v5_05_prism_alt.png`、`desert_v5_06_wreck.png`、`desert_v5_07_aerial.png`、`desert_v5_08_storm_sky.png`、`desert_v5_09_trial.png`。
+
+### 14.8 v6 地形重塑：多尺度沙丘 + 细沙着色器（最新）
+
+**A. 本轮未改动 Blender 主工程与坦克资产**；改动集中在沙漠关卡地形与沙面材质、地形贯通的运动/火控/相机逻辑，以及 Rust 弹道地形一致化。
+
+**B. 地形（`web/src/terrain.ts` 新建 + `web/src/desert.ts`）**
+- `terrain.ts`：`setGroundProvider(fn|null)` / `groundAt(x,z)` / `hasRelief()` / `rayGroundT(...)`（自适应步长 + 14 次二分，平坦时解析求交）。
+- `desertInnerHeight(x,z)`：d1 主沙丘 λ≈350 m ×8.2、d2 斜向沙丘 λ≈180 m ×3.4、d3 中尺度 ×0.85、d4 细起伏 ×0.22；`away=smoothstep(24,210,rx)`，`amp=0.50+0.50*away`；窄干河谷位于战斗走廊 +X 侧：`riverCenter(z)=24+6.5sin(0.0075z+0.25)+2.8sin(0.018z+0.1)`、`riverHalfWidth(z)=4.1+1.05sin(0.011z+1.1)+0.55sin(0.031z)`（宽 6–11 m）、下切 `0.80·(1−smoothstep(rhw−3.5, rhw+11, rx))`。区内坡度均值 ≈3.2°、p95 ≈6.5°、最大 ≈11°；`h(0,0)=2.87 m`。区外 6→520 m 过渡 30–60 m 大沙丘（公式不变）。
+- 网格：非均匀坐标轴规则网格（X 6→60 m 步长、Z 6→55 m 步长，总跨度 3600 m）verts 48246 / tris 95604，minY −6.8 / maxY 60.8；`terrain.castShadow=false`（避免低太阳角 shadow acne）、`receiveShadow=true`；`farPlane.y=-7.6`。
+
+**C. 细沙 PBR 贴图与着色器 v3**
+- `textures/generate_desert_textures.py::gen_sand()`：2048²（6 m 平铺，≈2.93 mm/纹素）；主波痕 λ≈0.43 m（域扭曲 + `pow 1.22` 不对称）、次级 λ≈0.21 m（斑块）、极弱三级 λ≈0.10 m；法线 strength 0.0088（主波痕最大坡 ≈17°）；颗粒法线极轻（0.0016/0.0012）；颜色 shade ±6.5%、逐粒色差 ±3、石英/重矿物点约 0.7%/0.6%、300 处 2–5 px 柔边暗斑；粗糙度 0.84–1.0、metal 0。重生成命令：`$env:PYTHONPATH='D:\blender\5.2\python\lib\site-packages'; & 'D:\blender\5.2\python\bin\python.exe' 'textures\generate_desert_textures.py' sand`。
+- `sandMat.onBeforeCompile` v3（cacheKey `ark9-sand-finesand-v3`）：`sandWave()` 解析风纹两层（A λ≈0.36 m、B λ≈1.32 m，`pow(s,1.35)` 波脊 + 三重正弦域扭曲），`fwidth` 逐像素抗锯齿衰减；驱动世界空间法线扰动（幅值 0.0150 / 0.0620，`uSandRipple` 倍率）、脊线/谷底明暗与粗糙度微调；叠加贴图细节法线（1.45 m 平铺、16°，`uSandPert=0.15`）与宏观色差 tint。`sandMat.userData.sandUniforms` 暴露 4 个 uniform。
+- 根因记录：v6 前两轮近景“斑驳粗砂”源于旧版 36 m 宽砾石河床覆盖整个战斗走廊（掠射角 mip 糊化），并非沙面法线过强；收窄为 6–11 m 窄干河谷（`opacity 0.88`、`color 0xead2b4`）后解决。
+
+**D. 地形贯通（Web + Rust）**
+- `tank.ts`：四点地形采样求 `tiltPitch/tiltRoll`（平滑 dt·6）、`root.rotation.order='YXZ'`、`snapToTerrain()`；mouseAim 世界射向经 root 四元数逆变换求炮塔方位/仰角。
+- `indicators.ts`：`predictImpact` 地形感知 + `trajectoryHeightAt`。`api.ts`：`FireRequest.terrain`、`localFallbackFire` 地形碰撞。`enemy_tanks.ts` / `enemy_soldier.ts` / `effects.ts`：出生、贴地、瞄准、枪口、弹壳落点、地面环全部用 `groundAt`。
+- `main.ts`：`setGroundProvider` 注册；`clampCameraAboveTerrain()`；`solveMouseAim` 用 `rayGroundT` + `trajectoryHeightAt` 在 −8°…+22° 二分 16 次求仰角并夹取限位；`fireMain` 带 `terrain`；`__ARK9__.groundY(x,z)`。
+- `server/src/main.rs`：`FireRequest.terrain`；`river_center/river_half_width/desert_inner_height` 与 TS 逐项一致；`ground_at` 碰撞 + `prev_g→ng` 插值落点高度；`cargo build --release` 通过，服务已重启（`127.0.0.1:8787`，health ok）。
+
+**E. 验收摘要（无头 Edge 1440×810 + SwiftShader，`?level=desert`）**
+- boot ≈14.2 s；`terrain` 统计 verts 48246 / tris 95604 / minY −6.8 / maxY 60.8 / stepX 6 / h00 2.87；`state0`：`pos.y 2.872`、`tilt [−2.45°, +2.51°]`、`predRange 262.9 m / tof 1.04 s`；`sandDetail = finesand-v3`。
+- 鼠标瞄准：wantRange 与 predRange 一致（46.5/46.6、26.7/26.7、11.8/12.1、48.5/48.5、28.4/28.6），落点高度 2.6–3.3 m 与地形一致；限位夹取（−8°）时 `clamped=true`、`indicator.visible=true`。
+- 试炼场：`pos [0,0,0] / tilt [0,0]`；Rust 弹道测试：desert `range 468.2 m`（直射+地形）与 flat 有区分（详见 `server` SPEC）。
+- 构建：`npm run build` 通过，`dist/assets/index-BQU3Q2QV.js`（829.94 kB，gzip 222.32 kB）；控制台 0 error。
+- 交付截图：`renders/web_preview/desert_v6_01_boot.png`、`02_level_panel`、`03_hero`、`04_dunes_low`、`05_sand_closeup`、`06_aerial`、`07_prism`、`08_wreck`、`09_backlit`、`10_front_tank`、`11_trial`、`12_vista`；缩略图 `web/public/levels/desert/thumb_desert.jpg` 已更新。

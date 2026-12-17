@@ -42,6 +42,7 @@
         </div>
         <div class="top-meta">
           <span class="pill" id="backend-pill"><i></i><span id="val-backend">连接后端…</span></span>
+          <button class="chip chip-level" id="level-chip" type="button" title="选择关卡 (L)"><span id="level-chip-text">关卡 · 赤漠棱镜</span></button>
           <button class="chip chip-quality" id="quality-chip" type="button" title="打开画质设置 (P)"><span id="quality-chip-text">画质 · 高</span></button>
           <span class="chip">Vite 8</span>
           <span class="chip">Three.js r187</span>
@@ -102,6 +103,7 @@
         <span><kbd>G</kbd> 装填</span>
         <span><kbd>R</kbd> 复位视角</span>
         <span><kbd>P</kbd> 画质</span>
+        <span><kbd>L</kbd> 关卡</span>
         <span class="drag-tip">左/右键拖动 绕坦克旋转视角（右键拖动时炮管锁定）· 滚轮缩放</span>
       </div>
 
@@ -119,9 +121,10 @@
         <button class="act act-toggle" id="btn-auto" data-action="auto" title="30mm 自动索敌开关（仅对步兵）(T)"><b>自动索敌</b><small id="lbl-auto">T · 开</small></button>
         <button class="act" data-action="deploy" title="战斗姿态展开/收起 (X)"><b>战斗姿态</b><small>X</small></button>
         <button class="act" data-action="reload" title="装填主炮 (G)"><b>装填</b><small>G</small></button>
-        <button class="act act-toggle" id="btn-sound" data-action="sound" title="音效开关 (M)"><b>音效</b><small id="lbl-sound">M · 开</small></button>
-        <button class="act" data-action="reset" title="复位视角 (R)"><b>视角复位</b><small>R</small></button>
-        <button class="act" data-action="quality" title="画质分级设置（手动调节，不自动降画质）(P)"><b>画质</b><small id="lbl-quality">P · 高</small></button>
+        <button class="act act-third act-toggle" id="btn-sound" data-action="sound" title="音效开关 (M)"><b>音效</b><small id="lbl-sound">M · 开</small></button>
+        <button class="act act-third" data-action="reset" title="复位视角 (R)"><b>视角复位</b><small>R</small></button>
+        <button class="act act-third" data-action="quality" title="画质分级设置（手动调节，不自动降画质）(P)"><b>画质</b><small id="lbl-quality">P · 高</small></button>
+        <button class="act act-third" data-action="level" title="选择关卡（赤漠棱镜 / 试炼场）(L)"><b>关卡</b><small id="lbl-level">L · 赤漠</small></button>
       </div>
 
       <!-- 画质分级菜单：所有画质项完全手动设定并持久化，禁止/不存在任何自动降低画质的逻辑 -->
@@ -173,6 +176,39 @@
           <button id="q-reset" class="act" type="button"><b>恢复默认（高）</b></button>
           <button id="q-apply-close" class="act act-primary" type="button"><b>完成</b><small>ESC</small></button>
         </div>
+      </div>
+
+      <!-- 关卡选择：赤漠棱镜（沙暴 / 棱镜晶柱 / 残骸带 / 环轨）与试炼场（原试验场） -->
+      <div id="level-panel" class="panel level-panel hidden" role="dialog" aria-label="关卡选择">
+        <div class="panel-head">
+          <span class="dot orange"></span>选择关卡 <small>LEVEL SELECT</small>
+          <button id="level-close" class="q-close" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+        <div class="level-grid">
+          <button class="level-card" data-level="desert" type="button">
+            <div class="level-thumb" style="background-image: url('./levels/desert/thumb_desert.jpg')">
+              <span class="level-badge">新 · 沙漠战场</span>
+              <span class="level-current">当前关卡</span>
+            </div>
+            <div class="level-info">
+              <div class="level-title"><b>赤漠棱镜</b><small>SCARLET DUNES · PRISM RIFT</small></div>
+              <p>黄昏低角度逆光下的干涸砾石河床。左侧黑曜棱镜晶柱斜插沙海、裂缝透出琥珀光脉；右侧锈蚀货运舱残骸带；远处沙暴墙翻滚压境，断裂环轨横亘天际。</p>
+              <div class="level-chips"><span>低角度夕阳</span><span>棱镜发光</span><span>双层沙暴墙</span><span>风沙粒子</span><span>沙丘 / 台地</span></div>
+            </div>
+          </button>
+          <button class="level-card" data-level="trial" type="button">
+            <div class="level-thumb" style="background-image: url('./levels/desert/thumb_trial.jpg')">
+              <span class="level-badge">经典</span>
+              <span class="level-current">当前关卡</span>
+            </div>
+            <div class="level-info">
+              <div class="level-title"><b>试炼场</b><small>TRIAL RANGE</small></div>
+              <p>ARK-9 原始混凝土试验场：冷色黄昏、停机环与方位刻度标线，适合近距离检视可动部件、PBR 材质与弹道解算。</p>
+              <div class="level-chips"><span>冷色黄昏</span><span>试验场标线</span><span>无风沙</span><span>近距离展示</span></div>
+            </div>
+          </button>
+        </div>
+        <div class="level-foot">沙漠场景素材（棱镜晶柱 / 货运残骸 / 砂岩台地 / 断裂环轨 / 枯灌木 + 4 套 PBR 贴图）由本地 Blender 与 numpy 程序化生成 ｜ 切换关卡将重置车辆与敌军部署 ｜ 按 <kbd>L</kbd> 打开</div>
       </div>
 
       <div id="toast"></div>

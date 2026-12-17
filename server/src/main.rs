@@ -297,7 +297,7 @@ const SPEC_JSON: &str = r#"{
   },
   "integrated_stack": ["Vite", "TypeScript", "Three.js", "Rust (std HTTP + 弹道解算)", "Blender 5.2 导出 GLB"],
   "materials": ["ArmorCeramic", "ArmorTitanium", "MetalGunmetal", "MetalStructure", "AccentOrange", "RubberTrack", "PolymerCable", "RadarRadome"],
-  "ballistics_note": "预览站点使用降速演示弹道（默认初速 260 m/s，重力 9.81 m/s²，二次阻力 1.8e-4），由 Rust 服务端以 240 Hz 步长积分求解并返回轨迹采样点；真实主炮初速 1750 m/s。",
+  "ballistics_note": "预览站点使用降速演示弹道（默认初速 260 m/s，重力 9.81 m/s²，二次阻力 1.8e-4），由 Rust 服务端以 240 Hz 步长积分求解并返回轨迹采样点；请求字段 terrain='desert' 时落点碰撞面为沙丘地形高度场（desert_height，与前端 desert.ts 逐项一致），缺省或 'flat' 为平面 y=0。真实主炮初速 1750 m/s。",
   "controls": {
     "W/S": "前进 / 后退", "A/D": "左转 / 右转", "Q/E": "炮塔左 / 右旋转",
     "Z/C": "炮管俯仰 上 / 下", "鼠标": "在场景地面移动鼠标自动瞄准（拖动旋转视角）",
@@ -316,6 +316,61 @@ struct FireRequest {
     power: f64,
     gravity: f64,
     drag: f64,
+    /// 落点碰撞面："desert" = 沙丘地形高度场 desert_height(x,z)（与前端 desert.ts 逐项一致）；其余 = 平面 y=0
+    terrain: String,
+}
+
+/// 战斗区范围（xMax, zMin, zMax）
+const DESERT_FLAT: (f64, f64, f64) = (620.0, -600.0, 680.0);
+
+fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+fn river_center(z: f64) -> f64 {
+    // 窄干河谷位于战斗走廊左侧（+X 侧，车后视角屏幕左），主战场（x≈0）全部为纯细沙面
+    24.0 + 6.5 * (z * 0.0075 + 0.25).sin() + 2.8 * (z * 0.018 + 0.1).sin()
+}
+fn river_half_width(z: f64) -> f64 {
+    4.1 + 1.05 * (z * 0.011 + 1.1).sin() + 0.55 * (z * 0.031).sin()
+}
+/// 战斗区内风成沙丘高度场 + 干河床浅谷下切（与 web/src/desert.ts 的 desertInnerHeight 逐项一致）
+fn desert_inner_height(x: f64, z: f64) -> f64 {
+    let rc = river_center(z);
+    let rhw = river_half_width(z);
+    let rx = (x - rc).abs();
+    let w1 = (x * 0.0052 + z * 0.0041 + 0.7).sin() * 1.45 + (z * 0.0093 - x * 0.0021 + 2.0).sin() * 0.55;
+    let a1 = x * 0.0168 + z * 0.0058 + w1;
+    let d1 = (0.5 + 0.5 * a1.sin()).powf(1.55) - 0.5;
+    let w2 = (z * 0.0105 - x * 0.0047 + 0.4).sin() * 0.9;
+    let a2 = x * 0.03 - z * 0.02 + w2 + 1.85;
+    let d2 = (0.5 + 0.5 * a2.sin()).powf(1.42) - 0.5;
+    let a3 = x * 0.066 + z * 0.052 + (x * 0.019 - z * 0.027 + 0.6).sin() * 1.0;
+    let d3 = a3.sin();
+    let a4 = x * 0.155 + z * 0.115 + (z * 0.045 + x * 0.032).sin() * 2.0;
+    let d4 = a4.sin();
+    let away = smoothstep(24.0, 210.0, rx);
+    let amp = 0.50 + 0.50 * away;
+    let mut h = (d1 * 8.2 + d2 * 3.4 + d3 * 0.85 + d4 * 0.22) * amp;
+    h -= 0.80 * (1.0 - smoothstep(rhw - 3.5, rhw + 11.0, rx));
+    h
+}
+/// 全域沙丘地形高度（与 web/src/desert.ts 的 desertHeight 逐项一致）
+fn desert_height(x: f64, z: f64) -> f64 {
+    let h = desert_inner_height(x, z);
+    let dx = (x.abs() - DESERT_FLAT.0).max(0.0);
+    let dz = (DESERT_FLAT.1 - z).max(z - DESERT_FLAT.2).max(0.0);
+    let d = (dx * dx + dz * dz).sqrt();
+    if d <= 6.0 {
+        return h;
+    }
+    let t = smoothstep(6.0, 520.0, d);
+    let warp = (x * 0.004 + z * 0.003).sin() * 46.0 + (x * 0.011 - z * 0.006).sin() * 19.0;
+    let ridge = ((x * 0.9 + z * 0.42 + warp) * 0.0125).sin();
+    let dune = (0.5 + 0.5 * ridge).powf(1.7);
+    let big = 0.5 + 0.5 * (x * 0.0035 - z * 0.0028 + 0.7).sin();
+    let swell = 0.5 + 0.5 * (x * 0.0072 + z * 0.0081 + 2.1).sin();
+    h * (1.0 - t) + t * (dune * 30.0 + big * 20.0 + swell * 8.0 + 3.0)
 }
 
 struct Solution {
@@ -382,6 +437,19 @@ fn solve_ballistics(req: &FireRequest) -> Solution {
     let mut tof = 0.0;
     let mut hit_ground = false;
 
+    // 落点碰撞面：沙漠关卡 = 沙丘地形高度场；试炼场 = 平面（沿用旧规则：起点过低时以起点下方 0.2 m 为地面）
+    let desert = req.terrain == "desert";
+    let start_y = req.origin[1];
+    let flat_ground = if start_y > 0.5 { 0.0 } else { start_y - 0.2 };
+    let ground_at = |x: f64, z: f64| -> f64 {
+        if desert {
+            desert_height(x, z)
+        } else {
+            flat_ground
+        }
+    };
+    let mut prev_g = ground_at(prev_p[0], prev_p[2]);
+
     while t < max_time {
         let vmag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         // 二次空气阻力 + 重力（半隐式欧拉，240Hz）
@@ -401,20 +469,18 @@ fn solve_ballistics(req: &FireRequest) -> Solution {
         if p[1] > apex {
             apex = p[1];
         }
-        let start_y = req.origin[1];
-        let ground = if start_y > 0.5 { 0.0 } else { start_y - 0.2 };
-        if p[1] <= ground {
-            // 线性插值到落地时刻，得到精确落点
-            let denom = (prev_p[1] - p[1]).abs().max(1e-9);
-            let f = if (prev_p[1] - p[1]).abs() > 1e-9 {
-                ((prev_p[1] - ground) / (prev_p[1] - p[1])).clamp(0.0, 1.0)
+        let ng = ground_at(p[0], p[2]);
+        if p[1] <= ng && prev_p[1] >= prev_g {
+            // 线性插值到撞击地形表面时刻，得到精确落点（落点高度 = 插值地形高度）
+            let denom = (prev_p[1] - prev_g) - (p[1] - ng);
+            let f = if denom > 1e-9 {
+                ((prev_p[1] - prev_g) / denom).clamp(0.0, 1.0)
             } else {
-                1.0
+                0.0
             };
-            let _ = denom;
             impact = [
                 prev_p[0] + (p[0] - prev_p[0]) * f,
-                ground,
+                prev_g + (ng - prev_g) * f,
                 prev_p[2] + (p[2] - prev_p[2]) * f,
             ];
             tof = prev_t + dt * f;
@@ -422,6 +488,7 @@ fn solve_ballistics(req: &FireRequest) -> Solution {
             hit_ground = true;
             break;
         }
+        prev_g = ng;
         if step % record_every == 0 {
             samples.push(p);
         }
@@ -445,13 +512,24 @@ fn parse_fire_request(text: &str) -> Result<FireRequest, String> {
     let power = extract_number(text, "power").unwrap_or(1.0);
     let gravity = extract_number(text, "gravity").unwrap_or(DEFAULT_GRAVITY);
     let drag = extract_number(text, "drag").unwrap_or(DEFAULT_DRAG);
+    let terrain = extract_string(text, "terrain").unwrap_or_else(|| "flat".to_string());
     if !origin.iter().all(|v| v.is_finite()) || !dir.iter().all(|v| v.is_finite()) {
         return Err("origin/dir contains non-finite values".to_string());
     }
     if muzzle_velocity <= 0.0 || power <= 0.0 {
         return Err("muzzle_velocity and power must be positive".to_string());
     }
-    Ok(FireRequest { origin, dir, muzzle_velocity, power, gravity, drag })
+    Ok(FireRequest { origin, dir, muzzle_velocity, power, gravity, drag, terrain })
+}
+
+fn extract_string(text: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let idx = text.find(&pat)?;
+    let rest = text[idx + pat.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 fn extract_vec3(text: &str, key: &str) -> Option<[f64; 3]> {

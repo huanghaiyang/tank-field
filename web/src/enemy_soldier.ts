@@ -5,6 +5,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { sound } from './audio';
 import type { Effects } from './effects';
 import type { TankRig } from './tank';
+import { groundAt } from './terrain';
 
 /** 敌军步兵：Mixamo 写实高模（Beta）+ 6 段动作剪辑，随机三三制编组（3 组 × 3 人）。 */
 
@@ -211,7 +212,7 @@ export class EnemySoldiers {
         const oz = ox0 * sf + oz0 * cf;
         const px = cx + dx * oz + rx * ox;
         const pz = cz + dz * oz + rz * ox;
-        const soldier = this.createSoldier(sq, sl, new THREE.Vector3(px, 0, pz), engageDist, dx, dz);
+        const soldier = this.createSoldier(sq, sl, new THREE.Vector3(px, groundAt(px, pz), pz), engageDist, dx, dz);
         this.soldiers.push(soldier);
       }
     }
@@ -322,7 +323,7 @@ export class EnemySoldiers {
   }
 
   private chestWorld(s: Soldier, out: THREE.Vector3): THREE.Vector3 {
-    return out.set(s.pos.x, 1.25, s.pos.z);
+    return out.set(s.pos.x, s.pos.y + 1.25, s.pos.z);
   }
 
   /** RCWS 自动索敌：射程内最近的存活步兵 */
@@ -458,7 +459,7 @@ export class EnemySoldiers {
       // 整组视锥剔除：屏幕外士兵不渲染、不更新骨骼动画/步枪姿态（AI 逻辑仍照常推进）
       let visible = true;
       if (haveFrustum) {
-        _sphere.center.set(s.pos.x, 1.1, s.pos.z);
+        _sphere.center.set(s.pos.x, s.pos.y + 1.1, s.pos.z);
         _sphere.radius = 3.4;
         visible = _frustum.intersectsSphere(_sphere);
       }
@@ -517,8 +518,8 @@ export class EnemySoldiers {
             s.burstTimer = 0.115;
             s.burstLeft--;
             this.chestWorld(s, tmpChest);
-            tmpMuzzle.set(s.pos.x + Math.sin(s.yaw) * 0.55, 1.48, s.pos.z + Math.cos(s.yaw) * 0.55);
-            tmpTarget.set(tankPos.x, 1.55, tankPos.z);
+            tmpMuzzle.set(s.pos.x + Math.sin(s.yaw) * 0.55, s.pos.y + 1.48, s.pos.z + Math.cos(s.yaw) * 0.55);
+            tmpTarget.set(tankPos.x, tankPos.y + 1.55, tankPos.z);
             tmpDir.copy(tmpTarget).sub(tmpMuzzle).normalize();
             const spread = 0.012 + (dist > 100 ? (dist - 100) * 0.0006 : 0);
             tmpDir.x += (this.rnd() - 0.5) * spread * 2;
@@ -548,7 +549,9 @@ export class EnemySoldiers {
         }
       }
 
-      s.root.position.set(s.pos.x, 0, s.pos.z);
+      const gy = groundAt(s.pos.x, s.pos.z);
+      s.pos.y = gy;
+      s.root.position.set(s.pos.x, gy, s.pos.z);
       s.root.rotation.y = s.yaw;
       if (visible) {
         // 远距离（>170m）动画/持枪姿态每 2 帧更新一次（屏幕占高 <25px，肉眼无差异）
@@ -575,7 +578,7 @@ export class EnemySoldiers {
     s.root.updateMatrixWorld(true);
     const hp = s.rightHand.getWorldPosition(_prHp);
     if (s.state === 'engage') {
-      _prAim.set(tankPos.x - hp.x, 1.5 - hp.y, tankPos.z - hp.z).normalize();
+      _prAim.set(tankPos.x - hp.x, tankPos.y + 1.5 - hp.y, tankPos.z - hp.z).normalize();
     } else {
       // 行进间持枪：枪口指向斜前下方约 8°
       _prAim.set(Math.sin(s.yaw), -0.09, Math.cos(s.yaw)).normalize();
@@ -610,7 +613,7 @@ export class EnemySoldiers {
     const out: Array<{ x: number; z: number; y: number; r: number }> = [];
     for (const s of this.soldiers) {
       if (!s.alive) continue;
-      out.push({ x: s.pos.x, z: s.pos.z, y: 0.95, r: 1.05 });
+      out.push({ x: s.pos.x, z: s.pos.z, y: s.pos.y + 0.95, r: 1.05 });
     }
     return out;
   }
@@ -620,7 +623,7 @@ export class EnemySoldiers {
       id: s.id,
       squad: s.squad,
       state: s.state,
-      pos: [Number(s.pos.x.toFixed(1)), 0, Number(s.pos.z.toFixed(1))],
+      pos: [Number(s.pos.x.toFixed(1)), Number(s.pos.y.toFixed(2)), Number(s.pos.z.toFixed(1))],
       dist: Number(Math.hypot(s.pos.x - tankPos.x, s.pos.z - tankPos.z).toFixed(1)),
       hp: s.hp,
       anim: s.current,

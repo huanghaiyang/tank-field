@@ -301,7 +301,7 @@ export class Effects {
       mesh.rotation.x = -Math.PI / 2;
       entry = { mesh, mat };
     }
-    entry.mesh.position.set(pos.x, 0.12, pos.z);
+    entry.mesh.position.set(pos.x, pos.y + 0.12, pos.z);
     entry.mesh.scale.setScalar(from);
     entry.mat.opacity = 0.85;
     this.scene.add(entry.mesh);

@@ -132,6 +132,10 @@ class SoundSystem {
   private engineFilter: BiquadFilterNode | null = null;
   private trackGain: GainNode | null = null;
   private trackSrc: AudioBufferSourceNode | null = null;
+  private windSrc: AudioBufferSourceNode | null = null;
+  private windGain: GainNode | null = null;
+  private windFilter: BiquadFilterNode | null = null;
+  private environment: 'trial' | 'desert' = 'trial';
   muted = false;
   unlocked = false;
   plays = 0;
@@ -219,6 +223,47 @@ class SoundSystem {
     tsrc.start();
     this.trackSrc = tsrc;
     this.trackGain = tg;
+
+    // 沙漠风沙循环：低频阵风包络 + 带通噪声（仅在沙漠关卡启用）
+    const wind = makeBuffer(ctx, 4.0, (t, _sr, rnd) => {
+      const n = rnd() * 2 - 1;
+      const gust = 0.55 + 0.3 * Math.sin(2 * Math.PI * t / 4.0) + 0.15 * Math.sin(2 * Math.PI * t / 1.33 + 1.1);
+      const body = Math.sin(2 * Math.PI * (72 + 18 * Math.sin(2 * Math.PI * t / 2.0)) * t) * 0.35;
+      return (n * 0.62 + body) * gust;
+    });
+    const wsrc = ctx.createBufferSource();
+    wsrc.buffer = wind;
+    wsrc.loop = true;
+    const wflt = ctx.createBiquadFilter();
+    wflt.type = 'bandpass';
+    wflt.frequency.value = 340;
+    wflt.Q.value = 0.55;
+    const wg = ctx.createGain();
+    wg.gain.value = this.environment === 'desert' ? 0.085 : 0;
+    wsrc.connect(wflt).connect(wg).connect(this.master);
+    wsrc.start();
+    this.windSrc = wsrc;
+    this.windGain = wg;
+    this.windFilter = wflt;
+  }
+
+  /** 切换环境风声（trial 静音 / desert 风沙声） */
+  setEnvironment(env: 'trial' | 'desert'): void {
+    this.environment = env;
+    if (this.ctx && this.windGain) {
+      this.windGain.gain.setTargetAtTime(env === 'desert' ? 0.085 : 0, this.ctx.currentTime, 0.4);
+    }
+  }
+
+  /** 每帧更新环境风声（沙漠中随风沙阵风起伏；帧率无关，可每帧调用） */
+  updateEnv(dt: number): void {
+    if (!this.ctx || !this.windGain || !this.windFilter) return;
+    if (this.environment !== 'desert') return;
+    const t = this.ctx.currentTime;
+    const gust = 0.07 + 0.035 * (0.5 + 0.5 * Math.sin(t * 0.55)) + 0.02 * Math.sin(t * 1.7 + 0.4);
+    this.windGain.gain.setTargetAtTime(gust, t, 0.25);
+    this.windFilter.frequency.setTargetAtTime(300 + 160 * (0.5 + 0.5 * Math.sin(t * 0.42 + 1.0)), t, 0.3);
+    void dt;
   }
 
   /** 每帧更新发动机/履带音量（speed m/s，throttle -1..1） */
@@ -264,7 +309,7 @@ class SoundSystem {
     }
   }
 
-  debugState(): { state: string; muted: boolean; unlocked: boolean; plays: number; last: string; engine: number; track: number } {
+  debugState(): { state: string; muted: boolean; unlocked: boolean; plays: number; last: string; engine: number; track: number; wind: number; environment: string } {
     return {
       state: this.ctx?.state ?? 'none',
       muted: this.muted,
@@ -273,6 +318,8 @@ class SoundSystem {
       last: this.lastSound,
       engine: this.engineGain ? Number(this.engineGain.gain.value.toFixed(3)) : 0,
       track: this.trackGain ? Number(this.trackGain.gain.value.toFixed(3)) : 0,
+      wind: this.windGain ? Number(this.windGain.gain.value.toFixed(3)) : 0,
+      environment: this.environment,
     };
   }
 }

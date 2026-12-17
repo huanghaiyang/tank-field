@@ -9,19 +9,22 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import './style.css';
 import { TankRig, type DriveInput } from './tank';
 import { Effects } from './effects';
-import { Indicators, predictImpact, predictImpactRange, type BallisticPrediction } from './indicators';
+import { Indicators, predictImpact, trajectoryHeightAt, type BallisticPrediction } from './indicators';
 import { applyArk9Materials } from './materials';
 import { sound } from './audio';
 import { HeatHazePass } from './heatHaze';
 import { EnemySoldiers, type Soldier } from './enemy_soldier';
 import { EnemyTanks } from './enemy_tanks';
 import { ApsSystem } from './aps';
+import { DesertLevel, DESERT_THEME, DESERT_FLAT, desertHeight } from './desert';
+import { setGroundProvider, groundAt, rayGroundT, hasRelief } from './terrain';
 import {
   apiFire,
   apiHealth,
   apiShots,
   apiSpec,
   localFallbackFire,
+  type FireRequest,
   type FireSolution,
   type HealthInfo,
   type ShotSummary,
@@ -162,6 +165,9 @@ const skyMat = new THREE.ShaderMaterial({
     horizonColor: { value: new THREE.Color(0x3b2c25) },
     sunColor: { value: new THREE.Color(0xffb070) },
     sunDir: { value: new THREE.Vector3(0.42, 0.16, 0.89).normalize() },
+    hazeColor: { value: new THREE.Color(0x000000) },
+    hazeStrength: { value: 0.0 },
+    sunDisc: { value: 0.0 },
   },
   vertexShader: `
     varying vec3 vDir;
@@ -172,6 +178,7 @@ const skyMat = new THREE.ShaderMaterial({
     }`,
   fragmentShader: `
     uniform vec3 topColor; uniform vec3 horizonColor; uniform vec3 sunColor; uniform vec3 sunDir;
+    uniform vec3 hazeColor; uniform float hazeStrength; uniform float sunDisc;
     varying vec3 vDir;
     void main() {
       vec3 d = normalize(vDir);
@@ -179,6 +186,14 @@ const skyMat = new THREE.ShaderMaterial({
       vec3 col = mix(horizonColor, topColor, pow(h, 0.55));
       float s = max(dot(d, normalize(sunDir)), 0.0);
       col += sunColor * (pow(s, 26.0) * 0.6 + pow(s, 3.0) * 0.10);
+      // 沙漠主题：低空橙色 → 高空钢蓝的渐变、收紧的太阳圆盘与光晕、贴地沙尘霾（试炼场 sunDisc=0 / hazeStrength=0，不改变原画面）
+      float ds = clamp(sunDisc, 0.0, 1.0);
+      float hd = clamp(d.y * 2.4 + 0.02, 0.0, 1.0);
+      vec3 dcol = mix(horizonColor, topColor, pow(hd, 0.72));
+      col = mix(col, dcol, ds);
+      col += sunColor * (smoothstep(0.99962, 0.99988, s) * 2.6 + pow(s, 900.0) * 0.8 + pow(s, 7.0) * 0.22) * sunDisc;
+      float hv = exp(-max(d.y, 0.0) * 5.4);
+      col = mix(col, hazeColor, clamp(hv * hazeStrength, 0.0, 1.0));
       gl_FragColor = vec4(col, 1.0);
     }`,
 });
@@ -365,6 +380,84 @@ function onResize(): void {
   composer.setSize(w, h);
 }
 window.addEventListener('resize', onResize);
+
+// ---------------------------------------------------------------------------
+// 关卡主题（试炼场 = 原视觉；赤漠棱镜 = 沙漠光照 / 天空 / 雾 / 泛光 / 阴影范围）
+// ---------------------------------------------------------------------------
+interface ThemeSnapshot {
+  fogColor: number; fogNear: number; fogFar: number; bg: number;
+  skyTop: number; skyHorizon: number; skySun: number; skyHaze: number; skyHazeStrength: number; skySunDisc: number; skySunDir: [number, number, number];
+  hemiSky: number; hemiGround: number; hemiIntensity: number;
+  sunColor: number; sunIntensity: number; sunOffset: [number, number, number]; shadowExtent: number; shadowFar: number;
+  fillColor: number; fillIntensity: number; fillPos: [number, number, number];
+  rimColor: number; rimIntensity: number; rimPos: [number, number, number];
+  exposure: number; bloomStrength: number; bloomRadius: number; bloomThreshold: number; envIntensity: number;
+}
+const TRIAL_THEME: ThemeSnapshot = {
+  fogColor: 0x0e141b, fogNear: 130, fogFar: 2300, bg: 0x080c12,
+  skyTop: 0x04070d, skyHorizon: 0x3b2c25, skySun: 0xffb070, skyHaze: 0x000000, skyHazeStrength: 0, skySunDisc: 0, skySunDir: [0.42, 0.16, 0.89],
+  hemiSky: 0x9db9de, hemiGround: 0x2a2520, hemiIntensity: 0.42,
+  sunColor: 0xfff0da, sunIntensity: 1.9, sunOffset: [17, 25, 11], shadowExtent: 15, shadowFar: 80,
+  fillColor: 0x7ea5d8, fillIntensity: 0.5, fillPos: [-14, 9, -16],
+  rimColor: 0xff9a58, rimIntensity: 0.35, rimPos: [-6, 4, 20],
+  exposure: 0.94, bloomStrength: 0.3, bloomRadius: 0.5, bloomThreshold: 0.92, envIntensity: 0.5,
+};
+function makeDesertSnapshot(): ThemeSnapshot {
+  const d = DESERT_THEME;
+  const [ox, oy, oz] = d.sun.offset;
+  const L = Math.hypot(ox, oy, oz) || 1;
+  return {
+    fogColor: d.fog.color, fogNear: d.fog.near, fogFar: d.fog.far, bg: d.bg,
+    skyTop: d.sky.top, skyHorizon: d.sky.horizon, skySun: d.sky.sun, skyHaze: d.sky.haze,
+    skyHazeStrength: d.sky.hazeStrength, skySunDisc: d.sky.sunDisc, skySunDir: [ox / L, oy / L, oz / L],
+    hemiSky: d.hemi.sky, hemiGround: d.hemi.ground, hemiIntensity: d.hemi.intensity,
+    sunColor: d.sun.color, sunIntensity: d.sun.intensity, sunOffset: d.sun.offset, shadowExtent: d.sun.shadowExtent, shadowFar: d.sun.shadowFar,
+    fillColor: d.fill.color, fillIntensity: d.fill.intensity, fillPos: d.fill.pos,
+    rimColor: d.rim.color, rimIntensity: d.rim.intensity, rimPos: d.rim.pos,
+    exposure: d.exposure, bloomStrength: d.bloom.strength, bloomRadius: d.bloom.radius, bloomThreshold: d.bloom.threshold, envIntensity: d.envIntensity,
+  };
+}
+const DESERT_SNAPSHOT = makeDesertSnapshot();
+
+function applyTheme(t: ThemeSnapshot): void {
+  scene.fog = new THREE.Fog(t.fogColor, t.fogNear, t.fogFar);
+  scene.background = new THREE.Color(t.bg);
+  skyMat.uniforms.topColor.value.setHex(t.skyTop);
+  skyMat.uniforms.horizonColor.value.setHex(t.skyHorizon);
+  skyMat.uniforms.sunColor.value.setHex(t.skySun);
+  skyMat.uniforms.hazeColor.value.setHex(t.skyHaze);
+  skyMat.uniforms.hazeStrength.value = t.skyHazeStrength;
+  skyMat.uniforms.sunDisc.value = t.skySunDisc;
+  skyMat.uniforms.sunDir.value.set(t.skySunDir[0], t.skySunDir[1], t.skySunDir[2]).normalize();
+  hemi.color.setHex(t.hemiSky);
+  hemi.groundColor.setHex(t.hemiGround);
+  hemi.intensity = t.hemiIntensity;
+  sun.color.setHex(t.sunColor);
+  sun.intensity = t.sunIntensity;
+  sunOffset.set(t.sunOffset[0], t.sunOffset[1], t.sunOffset[2]);
+  const cam = sun.shadow.camera;
+  cam.left = -t.shadowExtent; cam.right = t.shadowExtent; cam.top = t.shadowExtent; cam.bottom = -t.shadowExtent;
+  cam.near = 1; cam.far = t.shadowFar;
+  cam.updateProjectionMatrix();
+  const bigShadow = t.shadowExtent > 30;
+  sun.shadow.bias = bigShadow ? -0.0007 : -0.0005;
+  sun.shadow.normalBias = bigShadow ? 0.04 : 0.03;
+  fill.color.setHex(t.fillColor);
+  fill.intensity = t.fillIntensity;
+  fill.position.set(t.fillPos[0], t.fillPos[1], t.fillPos[2]);
+  rimLight.color.setHex(t.rimColor);
+  rimLight.intensity = t.rimIntensity;
+  rimLight.position.set(t.rimPos[0], t.rimPos[1], t.rimPos[2]);
+  renderer.toneMappingExposure = t.exposure;
+  bloom.strength = t.bloomStrength;
+  bloom.radius = t.bloomRadius;
+  bloom.threshold = t.bloomThreshold;
+  scene.environmentIntensity = t.envIntensity;
+}
+
+// 沙漠关卡（加载完成前保持隐藏）
+const desertLevel = new DesertLevel();
+scene.add(desertLevel.group);
 
 // ---------------------------------------------------------------------------
 // 运行时状态（tank / effects 在模型加载后赋值）
@@ -614,7 +707,8 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
   const rdx = ray.direction.x;
   const rdy = ray.direction.y;
   const rdz = ray.direction.z;
-  const groundT = rdy < -1e-4 ? oy / -rdy : Infinity;
+  // 光标射线与地形的交点（沙漠关卡沿沙丘高度场行进求交；试炼场为平面 y=0）；未命中返回 -1
+  const groundT = rayGroundT(ox, oy, oz, rdx, rdy, rdz, AIM_MAX_RANGE + 200);
 
   // 1) 光标指向敌军单位时直接锁定其地面中心（敌坦 / 步兵）
   let bestT = Infinity;
@@ -627,7 +721,7 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
   const testTargets = (list: Array<{ x: number; z: number; y: number; r: number; vx?: number; vz?: number }>, kind: 'tank' | 'soldier'): void => {
     for (const e of list) {
       const th = raySphere(ox, oy, oz, rdx, rdy, rdz, e.x, e.y, e.z, e.r);
-      if (th > 0 && th < bestT && th <= groundT + 0.05) {
+      if (th > 0 && th < bestT && (groundT < 0 || th <= groundT + 0.4)) {
         bestT = th;
         picked = kind;
         pickedTank = kind === 'tank';
@@ -641,9 +735,9 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
   if (enemyTanks) testTargets(enemyTanks.getAimTargets(), 'tank');
   if (soldiers) testTargets(soldiers.getAimTargets(), 'soldier');
 
-  // 2) 未指向敌军：取光标射线与地面 y=0 的交点；地平线以上则沿水平投影取最大射程点
+  // 2) 未指向敌军：取光标射线与地面的交点（沙丘表面 / 平地 / 河床）；地平线以上则沿水平投影取最大射程点
   if (!picked) {
-    if (groundT < Infinity) {
+    if (groundT >= 0) {
       aimHit.copy(ray.origin).addScaledVector(ray.direction, groundT);
       tx = aimHit.x;
       tz = aimHit.z;
@@ -666,7 +760,8 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
     }
   }
 
-  // 3) 以实际炮口为起点：对给定瞄准点反解 炮塔方位（限位 ±135°）+ 弹道仰角（限位 −8°…+22°）
+  // 3) 以实际炮口为起点：反解 炮塔方位（限位 ±135°）+ 弹道仰角（限位 −8°…+22°），
+  //    使弹道精确经过鼠标所指的地形点（含沙丘高度起伏）
   const muzzle = t.getMuzzle();
   aimOrigin.copy(muzzle.origin);
   t.getTurretWorldPos(aimPivot);
@@ -688,30 +783,27 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
     // 方位限位后，落点投影到限位边界方向上的同距离点
     const targetX = aimPivot.x + dirX * dist;
     const targetZ = aimPivot.z + dirZ * dist;
-    const wantRange = Math.max(4, Math.hypot(targetX - aimOrigin.x, targetZ - aimOrigin.z));
-    const rangeFor = (elev: number): number => {
-      const ce = Math.cos(elev);
-      aimDir.set(dirX * ce, Math.sin(elev), dirZ * ce);
-      // 零分配射程解算（不构造落点 Vector3 / 不写入结果对象），单次仰角二分成本降约 2/3
-      return predictImpactRange(aimOrigin, aimDir);
-    };
-    const rLo = rangeFor(eLo);
-    const rHi = rangeFor(eHi);
+    // 沿实际射向、从炮口到目标地形点的水平距离与目标地形高度
+    const dh = Math.max(1, (targetX - aimOrigin.x) * dirX + (targetZ - aimOrigin.z) * dirZ);
+    const ty = groundAt(aimOrigin.x + dirX * dh, aimOrigin.z + dirZ * dh);
+    const wantRange = dh;
+    // 仰角反解：同一 240 Hz 欧拉 + 阻力弹道模型下，弹丸飞过水平距离 dh 时的高度随仰角单调递增（低伸段）
+    const hLo = trajectoryHeightAt(aimOrigin, dirX, dirZ, eLo, dh) - ty;
+    const hHi = trajectoryHeightAt(aimOrigin, dirX, dirZ, eHi, dh) - ty;
     let elev: number;
     let elevClamped = false;
-    if (wantRange <= rLo) {
+    if (hLo >= 0) {
       elev = eLo;
       elevClamped = true;
-    } else if (wantRange >= rHi) {
+    } else if (hHi <= 0) {
       elev = eHi;
       elevClamped = true;
     } else {
-      // 低伸弹道：射程随仰角单调递增，16 次二分（仰角精度约 0.0005°）
       let a = eLo;
       let b = eHi;
       for (let i = 0; i < 16; i++) {
         const m = (a + b) * 0.5;
-        if (rangeFor(m) < wantRange) a = m;
+        if (trajectoryHeightAt(aimOrigin, dirX, dirZ, m, dh) - ty < 0) a = m;
         else b = m;
       }
       elev = (a + b) * 0.5;
@@ -1080,7 +1172,7 @@ function fireMain(): void {
   const m = tank.getMuzzle();
   const origin: Vec3 = [m.origin.x, m.origin.y, m.origin.z];
   const dir: Vec3 = [m.dir.x, m.dir.y, m.dir.z];
-  const req = { origin, dir, muzzle_velocity: 260 };
+  const req: FireRequest = { origin, dir, muzzle_velocity: 260, terrain: currentLevel === 'desert' && desertAvailable ? 'desert' : 'flat' };
   const seq = ++fireSeq;
 
   // 0 帧延迟：同一调用栈内完成 炮口闪光 / 音效 / 后坐 / 弹道解算 / 弹丸发射 / HUD 更新
@@ -1223,16 +1315,171 @@ function toggleSound(): void {
   updateHud();
 }
 
-function resetCamera(): void {
+function resetCamera(quiet = false): void {
   if (!tank) return;
   const base = tank.root.position;
   tmpVec.copy(CAM_BEHIND_OFFSET).applyAxisAngle(new THREE.Vector3(0, 1, 0), tank.yaw);
-  camera.position.set(base.x + tmpVec.x, CAM_BEHIND_OFFSET.y, base.z + tmpVec.z);
-  controls.target.set(base.x, CAM_TARGET_Y, base.z);
+  camera.position.set(base.x + tmpVec.x, base.y + CAM_BEHIND_OFFSET.y, base.z + tmpVec.z);
+  controls.target.set(base.x, base.y + CAM_TARGET_Y, base.z);
   controls.update();
+  clampCameraAboveTerrain();
   aimDirty = true;
-  showToast('视角已复位（车后视角）');
+  if (!quiet) showToast('视角已复位（车后视角）');
 }
+
+/** 相机贴地保护：镜头不得沉入沙丘表面（低洼处 / 大俯仰角时保持离地 ≥ 1.15 m） */
+function clampCameraAboveTerrain(): void {
+  if (!hasRelief()) return;
+  const gy = groundAt(camera.position.x, camera.position.z);
+  if (camera.position.y < gy + 1.15) camera.position.y = gy + 1.15;
+}
+
+// ---------------------------------------------------------------------------
+// 关卡选择：赤漠棱镜（默认）/ 试炼场
+// ---------------------------------------------------------------------------
+type LevelId = 'desert' | 'trial';
+const LEVEL_STORAGE_KEY = 'ark9_level_v1';
+const LEVEL_META: Record<LevelId, { name: string; short: string; en: string }> = {
+  desert: { name: '赤漠棱镜', short: '赤漠', en: 'SCARLET DUNES · PRISM RIFT' },
+  trial: { name: '试炼场', short: '试炼', en: 'TRIAL RANGE' },
+};
+function resolveInitialLevel(): LevelId {
+  const q = (urlParams.get('level') || '').toLowerCase();
+  if (q === 'trial' || q === 'desert') return q;
+  try {
+    const saved = window.localStorage.getItem(LEVEL_STORAGE_KEY);
+    if (saved === 'trial' || saved === 'desert') return saved;
+  } catch { /* ignore */ }
+  return 'desert';
+}
+let currentLevel: LevelId = resolveInitialLevel();
+let desertAvailable = false;
+const levelToggleT = { last: 0 };
+
+function isLevelPanelOpen(): boolean {
+  return !$('level-panel').classList.contains('hidden');
+}
+function updateLevelUI(): void {
+  const meta = LEVEL_META[currentLevel];
+  const chip = $('level-chip-text');
+  if (chip) chip.textContent = `关卡 · ${meta.name}`;
+  const lbl = $('lbl-level');
+  if (lbl) lbl.textContent = `L · ${meta.short}`;
+  const chipBtn = $('level-chip');
+  if (chipBtn) chipBtn.title = `选择关卡 (L) · 当前：${meta.name}`;
+  document.querySelectorAll<HTMLButtonElement>('.level-card').forEach((card) => {
+    const id = card.dataset.level as LevelId;
+    card.classList.toggle('active', id === currentLevel);
+    if (id === 'desert') card.disabled = !desertAvailable;
+  });
+}
+function toggleLevelPanel(force?: boolean): void {
+  const panel = $('level-panel');
+  const shouldOpen = force ?? panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', !shouldOpen);
+  if (shouldOpen) {
+    if (isQualityPanelOpen()) toggleQualityPanel(false);
+    updateLevelUI();
+  } else {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  }
+}
+function applyLevelEnvironment(id: LevelId): void {
+  const desert = id === 'desert' && desertAvailable;
+  ground.visible = !desert;
+  farGround.visible = !desert;
+  groundMarks.visible = !desert;
+  desertLevel.setVisible(desert);
+  // 地面高度场切换：沙漠 = desertHeight（沙丘 + 河床浅谷）；试炼场 = 平面 0
+  setGroundProvider(desert ? desertHeight : null);
+  applyTheme(desert ? DESERT_SNAPSHOT : TRIAL_THEME);
+  sound.setEnvironment(desert ? 'desert' : 'trial');
+  if (tank) {
+    tank.bounds = desert
+      ? { xMin: -(DESERT_FLAT.xMax - 18), xMax: DESERT_FLAT.xMax - 18, zMin: DESERT_FLAT.zMin + 18, zMax: DESERT_FLAT.zMax - 18 }
+      : null;
+  }
+  updateLevelUI();
+}
+function resetBattleForLevel(): void {
+  if (!tank) return;
+  keys.clear();
+  hold.forward = hold.back = hold.left = hold.right = false;
+  document.querySelectorAll('.pad.active').forEach((b) => b.classList.remove('active'));
+  // 车体 / 炮塔复位
+  tank.pos.set(0, 0, 0);
+  tank.yaw = 0; tank.speed = 0; tank.yawRate = 0; tank.odometer = 0;
+  tank.turretYawAngle = 0; tank.turretYawTarget = 0;
+  tank.elev = 0; tank.elevTarget = 0;
+  tank.mouseAimEnabled = false; tank.mouseAimYaw = 0; tank.mouseAimElev = 0;
+  tank.root.position.set(0, 0, 0);
+  tank.root.rotation.set(0, 0, 0);
+  tank.rcwsHasTarget = false; tank.rcwsTarget = null;
+  // 立即贴合当前关卡地形（沙漠出生点沙丘高度），清除俯仰/侧倾
+  tank.snapToTerrain();
+  tank.syncWorld();
+  tank.aimPoint.set(0, groundAt(0, 320) + 1.1, 320);
+  prevTankPos.copy(tank.root.position);
+  // 战斗状态复位
+  ammo = 24; reloading = false; fireCooldown = 0;
+  playerArmor = 100; disabledTimer = 0; invulnerableUntil = 0;
+  rcwsBurstLeft = 0; rcwsCooldown = 0; rcwsBurstTimer = 0;
+  rcwsTargetId = null; rcwsTargetSoldier = null;
+  pendingHits.length = 0;
+  aimOverride = false; aimDirty = true;
+  lastPrediction = null; lastShotView = null;
+  localShots = [];
+  renderShotList(localShots);
+  effects.clearAll();
+  enemyTanks?.deploy(tank.pos, tank.yaw);
+  soldiers?.spawnWave(tank.pos, tank.yaw);
+  resetCamera(true);
+  updateHud();
+}
+function switchLevel(id: LevelId, opts: { silent?: boolean; reset?: boolean; persist?: boolean } = {}): void {
+  if (id === 'desert' && !desertAvailable) {
+    showToast('沙漠关卡不可用（素材加载失败）', 1600);
+    return;
+  }
+  const changed = id !== currentLevel;
+  currentLevel = id;
+  if (opts.persist !== false) {
+    try { window.localStorage.setItem(LEVEL_STORAGE_KEY, id); } catch { /* ignore */ }
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set('level', id);
+      window.history.replaceState(null, '', u.toString());
+    } catch { /* ignore */ }
+  }
+  applyLevelEnvironment(id);
+  if (opts.reset !== false && tank) resetBattleForLevel();
+  updateLevelUI();
+  if (!opts.silent) {
+    const m = LEVEL_META[id];
+    showToast(id === 'desert' ? `关卡 · ${m.name}（${m.en}）` : `关卡 · ${m.name}（${m.en}）`, 1700);
+  }
+  if (changed) sound.play('ui', { gain: 0.7 });
+}
+($('level-chip') as HTMLButtonElement | null)?.addEventListener('click', (e) => {
+  (e.currentTarget as HTMLElement).blur();
+  toggleLevelPanel();
+});
+($('level-close') as HTMLButtonElement | null)?.addEventListener('click', () => toggleLevelPanel(false));
+document.querySelectorAll<HTMLButtonElement>('.level-card').forEach((card) => {
+  card.addEventListener('click', () => {
+    const id = card.dataset.level as LevelId;
+    card.blur();
+    const now = performance.now();
+    if (now - levelToggleT.last < 350) return;
+    levelToggleT.last = now;
+    if (id === currentLevel) {
+      toggleLevelPanel(false);
+      return;
+    }
+    switchLevel(id, { reset: true });
+    toggleLevelPanel(false);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // 输入
@@ -1256,9 +1503,11 @@ window.addEventListener('keydown', (e) => {
   if (DRIVE_CODES.has(e.code)) e.preventDefault();
   if (e.repeat) return;
   keys.add(e.code);
+  if (e.code === 'Escape' && isLevelPanelOpen()) { toggleLevelPanel(false); return; }
   if (e.code === 'Escape' && isQualityPanelOpen()) { toggleQualityPanel(false); return; }
   if (e.code === 'Space') void fireMain();
   else if (e.code === 'KeyP') toggleQualityPanel();
+  else if (e.code === 'KeyL') toggleLevelPanel();
   else if (e.code === 'KeyX') toggleDeploy();
   else if (e.code === 'KeyG') reload();
   else if (e.code === 'KeyR') resetCamera();
@@ -1349,6 +1598,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
     else if (act === 'auto') toggleRcwsAuto();
     else if (act === 'sound') toggleSound();
     else if (act === 'quality') toggleQualityPanel();
+    else if (act === 'level') toggleLevelPanel();
     else if (act === 'reset') {
       const now = performance.now();
       if (now - lastResetAt > 400) {
@@ -1472,7 +1722,9 @@ function frame(): void {
         // 尚未移动鼠标：默认瞄准正前方 320 m 地面（远距离演示弹道）
         const fx = Math.sin(tank.yaw + tank.turretYawAngle);
         const fz = Math.cos(tank.yaw + tank.turretYawAngle);
-        tank.aimPoint.set(tank.root.position.x + fx * 320, 0, tank.root.position.z + fz * 320);
+        const ax = tank.root.position.x + fx * 320;
+        const az = tank.root.position.z + fz * 320;
+        tank.aimPoint.set(ax, groundAt(ax, az) + 1.1, az);
       }
     }
 
@@ -1573,7 +1825,10 @@ function frame(): void {
     }
   }
 
-  if (!freeCamera) controls.update();
+  if (!freeCamera) {
+    controls.update();
+    clampCameraAboveTerrain();
+  }
 
   // 特效更新 + 相机震动
   const fxShake = effects.update(dtSim * fxTimeScale);
@@ -1589,6 +1844,10 @@ function frame(): void {
   }
 
   sky.position.copy(camera.position);
+
+  // 沙漠关卡环境动画：沙暴幕滚动 / 风沙粒子 / 棱镜脉动 / 风声（使用真实帧间隔，模拟冻结时仍保持氛围流动）
+  if (desertLevel.ready) desertLevel.update(rawDt, camera);
+  sound.updateEnv(rawDt);
 
   // 指示器：仅保留弹道落点指示器（橙色落点环 + 脉冲环 + 图钉 + 标线，由实际炮口位姿按 240 Hz 弹道实时预测）
   if (tank && indicators) {
@@ -1659,7 +1918,24 @@ async function boot(): Promise<void> {
     const soldierUrl = `${baseUrl}models/enemy_soldier.glb`.replace(/([^:]\/)\/+/g, '$1');
     const soldierGltf = await loader.loadAsync(soldierUrl);
 
-    setLoad(90, '部署敌军：三三制步兵 ×9 / 敌坦 ×2 / 主动防御系统…');
+    setLoad(88, '加载沙漠关卡「赤漠棱镜」：Blender 素材 + PBR 贴图 + 沙暴幕…');
+    try {
+      await desertLevel.load(baseUrl, renderer);
+      desertAvailable = true;
+    } catch (err) {
+      console.warn('[ARK9] 沙漠关卡加载失败，将回退至试炼场：', err);
+      desertAvailable = false;
+    }
+    // 依据 URL / localStorage 决定初始关卡；若沙漠不可用则回退试炼场（不写入 localStorage）
+    if (currentLevel === 'desert' && !desertAvailable) currentLevel = 'trial';
+    applyLevelEnvironment(currentLevel);
+    // 出生即贴合地形（沙漠出生点位于沙丘脊侧），相机同步对齐车体高度
+    tank.snapToTerrain();
+    tank.syncWorld();
+    prevTankPos.copy(tank.root.position);
+    resetCamera(true);
+
+    setLoad(92, '部署敌军：三三制步兵 ×9 / 敌坦 ×2 / 主动防御系统…');
     enemyTanks = new EnemyTanks(scene, baseTankScene!, effects, {
       onPlayerDamage: (dmg, from, impact) => damagePlayer(dmg, from, impact),
     });
@@ -1670,18 +1946,21 @@ async function boot(): Promise<void> {
     soldiers.spawnWave(tank.pos, tank.yaw);
     aps = new ApsSystem(effects, enemyTanks, () => tank!.root.position);
 
-    // 模型与步兵贴图全部入场后，按当前（已保存/默认）画质强制刷新各向异性、阴影、泛光、热浪与粒子密度，再预热着色器
+    // 模型 / 步兵 / 沙漠贴图全部入场后，按当前（已保存/默认）画质强制刷新各向异性、阴影、泛光、热浪与粒子密度，再预热着色器
     appliedAniso = -1;
     setQuality(quality, false);
 
-    // 预热：先生成一套特效对象并让渲染器预编译全部着色器（含固定点光源池），开火时不再重编译
+    // 预热：先生成一套特效对象并让渲染器预编译全部着色器（含固定点光源池 + 沙漠关卡材质），开火/切关卡不再重编译
     setLoad(95, '预热特效池与着色器缓存…');
     effects.warmup();
+    const keepLevelVisible = desertAvailable ? currentLevel === 'desert' : false;
+    if (desertLevel.ready) desertLevel.setVisible(true);
     try {
       await renderer.compileAsync(scene, camera);
     } catch {
       renderer.compile(scene, camera);
     }
+    if (desertLevel.ready) desertLevel.setVisible(keepLevelVisible);
     effects.clearAll();
 
     setLoad(100, '就绪');
@@ -1721,7 +2000,7 @@ async function boot(): Promise<void> {
       aimAt: (x: number, z: number) => {
         if (tank) {
           tank.mouseAimEnabled = false;
-          tank.aimPoint.set(x, 0, z);
+          tank.aimPoint.set(x, groundAt(x, z) + 1.2, z);
           aimOverride = true;
         }
       },
@@ -1761,6 +2040,26 @@ async function boot(): Promise<void> {
       preset: (name: Exclude<QualityPresetName, 'custom'>) => selectQualityPreset(name),
       setQuality: (patch: Partial<QualitySettings>) => patchQuality(patch),
       openQuality: (on: boolean) => toggleQualityPanel(on),
+      // 关卡调试接口
+      level: () => ({
+        current: currentLevel,
+        meta: LEVEL_META[currentLevel],
+        available: { desert: desertAvailable, trial: true },
+        panelOpen: isLevelPanelOpen(),
+        desert: desertLevel.debugInfo(),
+        theme: {
+          exposure: Number(renderer.toneMappingExposure.toFixed(3)),
+          sunOffset: sunOffset.toArray().map((v) => Number(v.toFixed(2))),
+          shadowExtent: sun.shadow.camera.right,
+          shadowFar: sun.shadow.camera.far,
+          fog: scene.fog instanceof THREE.Fog ? [scene.fog.near, scene.fog.far] : null,
+          bloom: { strength: Number(bloom.strength.toFixed(2)), radius: Number(bloom.radius.toFixed(2)), threshold: Number(bloom.threshold.toFixed(2)) },
+          groundVisible: ground.visible,
+          desertVisible: desertLevel.group.visible,
+        },
+      }),
+      setLevel: (id: string, opts: { silent?: boolean; reset?: boolean; persist?: boolean } = {}) => switchLevel(id as LevelId, opts),
+      openLevel: (on: boolean) => toggleLevelPanel(on),
       sound: () => sound.debugState(),
       programs: () => renderer.info.programs?.length ?? 0,
       freeCam: (on: boolean) => {
@@ -1774,6 +2073,7 @@ async function boot(): Promise<void> {
         camera.lookAt(tx, ty, tz);
         controls.target.set(tx, ty, tz);
       },
+      groundY: (x: number, z: number) => groundAt(x, z),
       programKeys: () => (renderer.info.programs || []).map((p: { name?: string; cacheKey?: string }) => (p.name || '?') + '#' + String(p.cacheKey || '').length + ':' + String(p.cacheKey || '').slice(0, 140)),
       renderInfo: () => ({
         calls: renderer.info.render.calls,
@@ -1820,6 +2120,8 @@ async function boot(): Promise<void> {
         yaw: tank?.yaw,
         yawRate: tank?.yawRate,
         pos: tank ? tank.root.position.toArray() : [0, 0, 0],
+        ground: tank ? Number(groundAt(tank.root.position.x, tank.root.position.z).toFixed(2)) : 0,
+        tilt: tank ? [Number((tank.tiltPitch * 180 / Math.PI).toFixed(2)), Number((tank.tiltRoll * 180 / Math.PI).toFixed(2))] : [0, 0],
         odo: tank?.odometer,
         turretYaw: tank?.turretYawAngle,
         elev: tank?.elev,
@@ -1846,6 +2148,9 @@ async function boot(): Promise<void> {
         frameMs: Number(perfEmaMs.toFixed(1)),
         quality: quality.preset,
         qualityPanelOpen: isQualityPanelOpen(),
+        level: currentLevel,
+        desertReady: desertAvailable,
+        levelPanelOpen: isLevelPanelOpen(),
       }),
       stats,
     };
