@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { collectMeshesExcluding, mergeMeshesByMaterial } from './tank_opt';
 
 /** ARK-9 车辆运动学 + 可动部件绑定：车体行进/转向、轮系/履带、炮塔/火炮、后坐、姿态展开。 */
 
@@ -7,10 +8,21 @@ interface TrackSlot {
   quat: THREE.Quaternion;
 }
 
+interface TrackInstEntry {
+  link: number;
+  child: THREE.Matrix4;
+}
+
+interface TrackInstGroup {
+  inst: THREE.InstancedMesh;
+  entries: TrackInstEntry[];
+}
+
 interface TrackData {
   objs: THREE.Object3D[];
   slots: TrackSlot[];
   pitch: number;
+  insts?: TrackInstGroup[];
 }
 
 interface CarrierEntry {
@@ -43,12 +55,26 @@ export interface MuzzleState {
   dir: THREE.Vector3;
 }
 
+export interface TankRigOptions {
+  /** 敌方 LOD 模式：合并全部静态/履带/轮系为少量大网格，仅保留炮塔/火炮/后坐可动 */
+  simple?: boolean;
+  /** 是否启用软体天线（默认 simple=false 时启用） */
+  softAntenna?: boolean;
+}
+
 const MAX_FWD = 6.2;
 const MAX_REV = 3.4;
 const TRACK_HALF = 0.9;
 const RECOIL_STROKE = 0.32;
 const ELEV_MIN = -8 * Math.PI / 180;
 const ELEV_MAX = 22 * Math.PI / 180;
+
+const _aimLocal = new THREE.Vector3();
+const _rcwsLocal = new THREE.Vector3();
+const _q1 = new THREE.Quaternion();
+const _axisX = new THREE.Vector3(1, 0, 0);
+const _axisZ = new THREE.Vector3(0, 0, 1);
+const _instMat = new THREE.Matrix4();
 
 function shortestAngle(a: number): number {
   let x = a;
@@ -63,6 +89,7 @@ function clamp(v: number, lo: number, hi: number): number {
 
 export class TankRig {
   readonly root = new THREE.Group();
+  readonly simple: boolean;
 
   private trackL!: TrackData;
   private trackR!: TrackData;
@@ -105,6 +132,7 @@ export class TankRig {
   private prevSpeed = 0;
   private prevYawRate = 0;
   private antTime = 0;
+  private antNormalTick = 0;
 
   /** RCWS 自动索敌目标（世界坐标）。由主程序/战术系统设置 */
   rcwsTarget: THREE.Vector3 | null = null;
@@ -141,7 +169,9 @@ export class TankRig {
   deployTarget = 0;
   deploy = 0;
 
-  constructor(nodes: Map<string, THREE.Object3D>) {
+  constructor(nodes: Map<string, THREE.Object3D>, opts: TankRigOptions = {}) {
+    this.simple = !!opts.simple;
+    const softAntenna = opts.softAntenna ?? !this.simple;
     const get = (name: string): THREE.Object3D | undefined => nodes.get(name);
     const hull = get('ARK9_ROOT');
     if (!hull) throw new Error('GLB 中缺少 ARK9_ROOT 节点');
@@ -156,8 +186,10 @@ export class TankRig {
         const o = get(nm);
         if (!o) continue;
         this.root.add(o);
-        objs.push(o);
-        slots.push({ pos: o.position.clone(), quat: o.quaternion.clone() });
+        if (!this.simple) {
+          objs.push(o);
+          slots.push({ pos: o.position.clone(), quat: o.quaternion.clone() });
+        }
       }
       let pitch = 0.1888;
       if (slots.length > 1) {
@@ -185,60 +217,192 @@ export class TankRig {
     this.muzzleMarker.position.set(0, 0, 6.95);
     gr.add(this.muzzleMarker);
 
-    this.rcwsYaw = get('RIG_RCWS_Yaw') ?? null;
-    this.rcwsPitch = get('RIG_RCWS_Pitch') ?? null;
-    this.rcwsGun = get('ARK9_RCWS_Gun') ?? null;
-    if (this.rcwsPitch) {
-      // 机枪口近似位于 RCWS 俯仰轴前上方 1.55 m
-      this.rcwsMarker.position.set(0, 0.12, 1.55);
-      this.rcwsPitch.add(this.rcwsMarker);
-    }
+    if (!this.simple) {
+      this.rcwsYaw = get('RIG_RCWS_Yaw') ?? null;
+      this.rcwsPitch = get('RIG_RCWS_Pitch') ?? null;
+      this.rcwsGun = get('ARK9_RCWS_Gun') ?? null;
+      if (this.rcwsPitch) {
+        // 机枪口近似位于 RCWS 俯仰轴前上方 1.55 m
+        this.rcwsMarker.position.set(0, 0.12, 1.55);
+        this.rcwsPitch.add(this.rcwsMarker);
+      }
 
-    this.mastLift = get('RIG_Mast_Lift') ?? null;
-    this.mastSpin = get('RIG_Mast_Spin') ?? null;
-    if (this.mastLift) this.mastBaseY = this.mastLift.position.y;
-    this.bustleHatch = get('RIG_Bustle_Hatch') ?? null;
-    if (this.bustleHatch) this.bustleBaseQuat.copy(this.bustleHatch.quaternion);
+      this.mastLift = get('RIG_Mast_Lift') ?? null;
+      this.mastSpin = get('RIG_Mast_Spin') ?? null;
+      if (this.mastLift) this.mastBaseY = this.mastLift.position.y;
+      this.bustleHatch = get('RIG_Bustle_Hatch') ?? null;
+      if (this.bustleHatch) this.bustleBaseQuat.copy(this.bustleHatch.quaternion);
 
-    // 软体天线：克隆几何，记录顶点基准与高度范围（几何局部 +Y 向上）
-    for (const side of ['L', 'R'] as const) {
-      const mesh = get(`ARK9_ANTENNA_${side}`) as THREE.Mesh | undefined;
-      if (mesh && (mesh as THREE.Mesh).isMesh) {
-        mesh.geometry = mesh.geometry.clone();
-        const attr = mesh.geometry.attributes.position as THREE.BufferAttribute;
-        const orig = new Float32Array(attr.array as ArrayLike<number>);
-        let yMin = Infinity;
-        let yMax = -Infinity;
-        for (let i = 0; i < attr.count; i++) {
-          const y = orig[i * 3 + 1];
-          if (y < yMin) yMin = y;
-          if (y > yMax) yMax = y;
+      // 软体天线：克隆几何，记录顶点基准与高度范围（几何局部 +Y 向上）
+      if (softAntenna) {
+        for (const side of ['L', 'R'] as const) {
+          const mesh = get(`ARK9_ANTENNA_${side}`) as THREE.Mesh | undefined;
+          if (mesh && (mesh as THREE.Mesh).isMesh) {
+            mesh.geometry = mesh.geometry.clone();
+            const attr = mesh.geometry.attributes.position as THREE.BufferAttribute;
+            const orig = new Float32Array(attr.array as ArrayLike<number>);
+            let yMin = Infinity;
+            let yMax = -Infinity;
+            for (let i = 0; i < attr.count; i++) {
+              const y = orig[i * 3 + 1];
+              if (y < yMin) yMin = y;
+              if (y > yMax) yMax = y;
+            }
+            this.antennas.push({ mesh, orig, yMin, yMax: Math.max(yMax, yMin + 1e-4), side });
+          }
         }
-        this.antennas.push({ mesh, orig, yMin, yMax: Math.max(yMax, yMin + 1e-4), side });
       }
-      const tip = get(`ARK9_ANTENNA_TIP_${side}`);
-      if (tip) this.antennaTips.push({ obj: tip, base: tip.position.clone(), side });
+      for (const side of ['L', 'R'] as const) {
+        const tip = get(`ARK9_ANTENNA_TIP_${side}`);
+        if (tip) this.antennaTips.push({ obj: tip, base: tip.position.clone(), side });
+      }
+
+      for (const side of ['L', 'R'] as const) {
+        for (let i = 1; i <= 7; i++) {
+          const w = get(`ARK9_WHEEL_${side}_${String(i).padStart(2, '0')}`);
+          if (w) this.wheels.push({ obj: w, side, radius: 0.31 });
+          const c = get(`RIG_Susp_Carrier_${side}_${String(i).padStart(2, '0')}`);
+          if (c) this.carriers.push({ obj: c, base: c.position.clone(), side, idx: i });
+        }
+        const sp = get(`RIG_Sprocket_${side}`);
+        if (sp) this.sprockets.push({ obj: sp, side });
+        const id = get(`RIG_Idler_${side}`);
+        if (id) this.idlers.push({ obj: id, side });
+        for (let i = 1; i <= 4; i++) {
+          const r = get(`RIG_Roller_${side}_${String(i).padStart(2, '0')}`);
+          if (r) this.rollers.push({ obj: r, side });
+        }
+        for (let i = 1; i <= 6; i++) {
+          const s = get(`RIG_Skirt_${side}_${String(i).padStart(2, '0')}`);
+          if (s) this.skirts.push({ obj: s, baseQuat: s.quaternion.clone(), side, idx: i });
+        }
+      }
     }
 
-    for (const side of ['L', 'R'] as const) {
-      for (let i = 1; i <= 7; i++) {
-        const w = get(`ARK9_WHEEL_${side}_${String(i).padStart(2, '0')}`);
-        if (w) this.wheels.push({ obj: w, side, radius: 0.31 });
-        const c = get(`RIG_Susp_Carrier_${side}_${String(i).padStart(2, '0')}`);
-        if (c) this.carriers.push({ obj: c, base: c.position.clone(), side, idx: i });
+    if (this.simple) {
+      this.optimizeSimple();
+    } else {
+      // 履带链节实例化：592 个链节 primitive → 8 个 InstancedMesh
+      for (const data of [this.trackL, this.trackR]) {
+        this.buildTrackInstances(data);
       }
-      const sp = get(`RIG_Sprocket_${side}`);
-      if (sp) this.sprockets.push({ obj: sp, side });
-      const id = get(`RIG_Idler_${side}`);
-      if (id) this.idlers.push({ obj: id, side });
-      for (let i = 1; i <= 4; i++) {
-        const r = get(`RIG_Roller_${side}_${String(i).padStart(2, '0')}`);
-        if (r) this.rollers.push({ obj: r, side });
+      this.optimizePlayer(softAntenna);
+    }
+  }
+
+  /** 玩家坦克静态合并：只合并永不运动的分总成（车体/炮塔壳体/炮座/炮管），保留全部可动部件 */
+  private optimizePlayer(softAntenna: boolean): void {
+    this.root.updateMatrixWorld(true);
+    const hull = this.turretYaw.parent;
+    if (hull) {
+      const dynHull = new Set<THREE.Object3D>([this.turretYaw]);
+      for (const w of this.wheels) dynHull.add(w.obj);
+      for (const c of this.carriers) dynHull.add(c.obj);
+      for (const s of this.sprockets) dynHull.add(s.obj);
+      for (const s of this.idlers) dynHull.add(s.obj);
+      for (const r of this.rollers) dynHull.add(r.obj);
+      for (const s of this.skirts) dynHull.add(s.obj);
+      const hullMeshes = collectMeshesExcluding(hull, dynHull);
+      mergeMeshesByMaterial(hullMeshes, hull, { castShadow: true, receiveShadow: true });
+    }
+    const dynTurret = new Set<THREE.Object3D>([this.gunPitch]);
+    if (this.rcwsYaw) dynTurret.add(this.rcwsYaw);
+    if (this.mastLift) dynTurret.add(this.mastLift);
+    if (this.bustleHatch) dynTurret.add(this.bustleHatch);
+    for (const a of this.antennas) dynTurret.add(a.mesh);
+    for (const t of this.antennaTips) dynTurret.add(t.obj);
+    const turretMeshes = collectMeshesExcluding(this.turretYaw, dynTurret);
+    mergeMeshesByMaterial(turretMeshes, this.turretYaw, { castShadow: true, receiveShadow: true });
+
+    const pitchMeshes = collectMeshesExcluding(this.gunPitch, new Set([this.gunRecoil]));
+    mergeMeshesByMaterial(pitchMeshes, this.gunPitch, { castShadow: true, receiveShadow: true });
+    const recoilMeshes = collectMeshesExcluding(this.gunRecoil, new Set());
+    mergeMeshesByMaterial(recoilMeshes, this.gunRecoil, { castShadow: true, receiveShadow: true });
+    void softAntenna;
+  }
+
+  /** 敌方 LOD 合并：车体+轮系+履带 → 每材质 1 网格；炮塔 / 炮座 / 炮管 各自按材质合并 */
+  private optimizeSimple(): void {
+    this.root.updateMatrixWorld(true);
+    const hullMeshes = collectMeshesExcluding(this.root, new Set([this.turretYaw]));
+    mergeMeshesByMaterial(hullMeshes, this.root, { castShadow: false, receiveShadow: false });
+    const turretMeshes = collectMeshesExcluding(this.turretYaw, new Set([this.gunPitch]));
+    mergeMeshesByMaterial(turretMeshes, this.turretYaw, { castShadow: false, receiveShadow: false });
+    const pitchMeshes = collectMeshesExcluding(this.gunPitch, new Set([this.gunRecoil]));
+    mergeMeshesByMaterial(pitchMeshes, this.gunPitch, { castShadow: false, receiveShadow: false });
+    const recoilMeshes = collectMeshesExcluding(this.gunRecoil, new Set());
+    mergeMeshesByMaterial(recoilMeshes, this.gunRecoil, { castShadow: false, receiveShadow: false });
+  }
+
+  /** 把履带链节的子网格按 geometry+material 分组成 InstancedMesh；链节节点仍保留作运动学载体 */
+  private buildTrackInstances(data: TrackData): void {
+    const groups = new Map<
+      string,
+      { geo: THREE.BufferGeometry; mat: THREE.Material; entries: TrackInstEntry[] }
+    >();
+    for (let idx = 0; idx < data.objs.length; idx++) {
+      const o = data.objs[idx];
+      const walk = (node: THREE.Object3D, local: THREE.Matrix4): void => {
+        const mesh = node as THREE.Mesh;
+        if (mesh.isMesh) {
+          const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+          if (mesh.geometry && mat) {
+            const key = `${mesh.geometry.uuid}|${mat.uuid}`;
+            let g = groups.get(key);
+            if (!g) {
+              g = { geo: mesh.geometry, mat, entries: [] };
+              groups.set(key, g);
+            }
+            g.entries.push({ link: idx, child: local.clone() });
+          }
+          return;
+        }
+        for (const c of node.children) {
+          c.updateMatrix();
+          walk(c, local.clone().multiply(c.matrix));
+        }
+      };
+      for (const c of o.children) {
+        c.updateMatrix();
+        walk(c, c.matrix.clone());
       }
-      for (let i = 1; i <= 6; i++) {
-        const s = get(`RIG_Skirt_${side}_${String(i).padStart(2, '0')}`);
-        if (s) this.skirts.push({ obj: s, baseQuat: s.quaternion.clone(), side, idx: i });
+    }
+    if (groups.size === 0 || groups.size > 24) return;
+    const insts: TrackInstGroup[] = [];
+    for (const g of groups.values()) {
+      const inst = new THREE.InstancedMesh(g.geo, g.mat, g.entries.length);
+      inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      inst.castShadow = false; // 履带自阴影贡献极小，避免 592 个阴影 draw call
+      inst.receiveShadow = true;
+      inst.frustumCulled = false;
+      inst.name = 'TRACK_LINKS';
+      this.root.add(inst);
+      insts.push({ inst, entries: g.entries });
+    }
+    data.insts = insts;
+    // 移除链节节点下原始子网格（保留节点空壳用于位置/姿态更新）
+    for (const o of data.objs) {
+      const meshes: THREE.Mesh[] = [];
+      o.traverse((c) => {
+        if (c !== o && (c as THREE.Mesh).isMesh) meshes.push(c as THREE.Mesh);
+      });
+      for (const m of meshes) m.removeFromParent();
+    }
+    this.updateTrackInstances(data);
+  }
+
+  private updateTrackInstances(data: TrackData): void {
+    const insts = data.insts;
+    if (!insts) return;
+    for (const g of insts) {
+      const { entries, inst } = g;
+      for (let j = 0; j < entries.length; j++) {
+        const e = entries[j];
+        const o = data.objs[e.link];
+        _instMat.compose(o.position, o.quaternion, o.scale).multiply(e.child);
+        inst.setMatrixAt(j, _instMat);
       }
+      inst.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -249,12 +413,19 @@ export class TankRig {
   triggerRecoil(): void {
     this.recoilT = 0;
     // 后坐冲量激起天线软体摆动（车体后坐 → 天线前甩 + 随机侧摆）
-    this.antBend.vz += 1.25;
-    this.antBend.vx += (Math.random() - 0.5) * 0.55;
+    if (this.antennas.length > 0) {
+      this.antBend.vz += 1.25;
+      this.antBend.vx += (Math.random() - 0.5) * 0.55;
+    }
   }
 
   toggleDeploy(): void {
     this.deployTarget = this.deployTarget > 0.5 ? 0 : 1;
+  }
+
+  /** 同步世界矩阵（每帧主循环在 update 之后调用一次，getMuzzle 等只读缓存矩阵） */
+  syncWorld(): void {
+    this.root.updateMatrixWorld(true);
   }
 
   /** 主循环：dt 秒，input 为驾驶/手动微调输入 */
@@ -294,23 +465,32 @@ export class TankRig {
     // ---- 左右履带线速度 / 相位 ----
     const vL = this.speed + this.yawRate * TRACK_HALF;
     const vR = this.speed - this.yawRate * TRACK_HALF;
-    this.trackPhaseL += (vL * dt) / this.trackL.pitch;
-    this.trackPhaseR += (vR * dt) / this.trackR.pitch;
-    this.updateTrackSide(this.trackL, this.trackPhaseL);
-    this.updateTrackSide(this.trackR, this.trackPhaseR);
+    const trackMoving = Math.abs(vL) > 1e-4 || Math.abs(vR) > 1e-4;
+    if (this.trackL.slots.length > 0 && trackMoving) {
+      this.trackPhaseL += (vL * dt) / this.trackL.pitch;
+      this.trackPhaseR += (vR * dt) / this.trackR.pitch;
+      this.updateTrackSide(this.trackL, this.trackPhaseL);
+      this.updateTrackSide(this.trackR, this.trackPhaseR);
+      this.updateTrackInstances(this.trackL);
+      this.updateTrackInstances(this.trackR);
+    }
 
     // ---- 轮系滚转 ----
-    for (const w of this.wheels) w.obj.rotateX(((w.side === 'L' ? vL : vR) / w.radius) * dt);
-    for (const s of this.sprockets) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.30) * dt);
-    for (const s of this.idlers) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.34) * dt);
-    for (const r of this.rollers) r.obj.rotateX(((r.side === 'L' ? vL : vR) / 0.115) * dt);
+    if (this.wheels.length > 0 && trackMoving) {
+      for (const w of this.wheels) w.obj.rotateX(((w.side === 'L' ? vL : vR) / w.radius) * dt);
+      for (const s of this.sprockets) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.30) * dt);
+      for (const s of this.idlers) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.34) * dt);
+      for (const r of this.rollers) r.obj.rotateX(((r.side === 'L' ? vL : vR) / 0.115) * dt);
+    }
 
     // ---- 悬挂托架小幅度起伏（行驶/转向时轻微颠簸）----
-    const moving = Math.min(1, Math.abs(this.speed) / 3.2 + Math.abs(this.yawRate) / 0.8);
-    for (const c of this.carriers) {
-      const ph = c.idx * 1.15 + (c.side === 'L' ? 0.0 : 1.7);
-      const bob = (Math.sin(this.time * 9.5 + ph) * 0.011 + Math.sin(this.time * 17.3 + ph * 1.7) * 0.005) * moving;
-      c.obj.position.y = c.base.y + bob;
+    if (this.carriers.length > 0) {
+      const moving = Math.min(1, Math.abs(this.speed) / 3.2 + Math.abs(this.yawRate) / 0.8);
+      for (const c of this.carriers) {
+        const ph = c.idx * 1.15 + (c.side === 'L' ? 0.0 : 1.7);
+        const bob = (Math.sin(this.time * 9.5 + ph) * 0.011 + Math.sin(this.time * 17.3 + ph * 1.7) * 0.005) * moving;
+        c.obj.position.y = c.base.y + bob;
+      }
     }
 
     // ---- 后坐动画 ----
@@ -344,16 +524,16 @@ export class TankRig {
       this.turretYawTarget -= input.manualTurret * 1.15 * dt;
       this.elevTarget = clamp(this.elevTarget + input.manualElev * 0.65 * dt, ELEV_MIN, ELEV_MAX);
     } else if (this.mouseAimEnabled) {
-      // 鼠标直接操炮：水平位置 → 炮塔方位（±135°，右移为右旋即负方向），垂直位置 → 仰角（+22°…−8°）
       this.turretYawTarget = this.mouseAimYaw;
       this.elevTarget = clamp(this.mouseAimElev, ELEV_MIN, ELEV_MAX);
     } else {
-      // 鼠标瞄准点（世界坐标）→ 车体局部坐标 → 炮塔相对偏航 + 火炮仰角
-      const lt = this.root.worldToLocal(this.aimPoint.clone());
-      const dx = lt.x - this.turretYaw.position.x;
-      const dz = lt.z - this.turretYaw.position.z;
+      // 瞄准点（世界坐标）→ 车体局部坐标 → 炮塔相对偏航 + 火炮仰角（含抛物线落点补偿）
+      _aimLocal.copy(this.aimPoint);
+      this.root.worldToLocal(_aimLocal);
+      const dx = _aimLocal.x - this.turretYaw.position.x;
+      const dz = _aimLocal.z - this.turretYaw.position.z;
       const gunPivotY = this.pos.y + this.turretYaw.position.y + 0.43;
-      const dy = lt.y - gunPivotY;
+      const dy = _aimLocal.y - gunPivotY;
       const desiredYaw = Math.atan2(dx, dz);
       this.turretYawTarget = this.turretYawAngle + shortestAngle(desiredYaw - this.turretYawAngle);
       const groundDist = Math.max(0.5, Math.hypot(dx, dz));
@@ -373,10 +553,11 @@ export class TankRig {
     // RCWS：自动索敌时独立指向目标；否则随炮塔被动随动
     if (this.rcwsYaw && this.rcwsPitch) {
       if (this.rcwsHasTarget && this.rcwsTarget) {
-        const local = this.turretYaw.worldToLocal(this.rcwsTarget.clone()).sub(this.rcwsYaw.position);
-        const yawDesired = clamp(Math.atan2(local.x, local.z), -1.5, 1.5);
-        const horiz = Math.max(0.3, Math.hypot(local.x, local.z));
-        const pitchDesired = clamp(-Math.atan2(local.y, horiz), -0.6, 0.45);
+        _rcwsLocal.copy(this.rcwsTarget);
+        this.turretYaw.worldToLocal(_rcwsLocal).sub(this.rcwsYaw.position);
+        const yawDesired = clamp(Math.atan2(_rcwsLocal.x, _rcwsLocal.z), -1.5, 1.5);
+        const horiz = Math.max(0.3, Math.hypot(_rcwsLocal.x, _rcwsLocal.z));
+        const pitchDesired = clamp(-Math.atan2(_rcwsLocal.y, horiz), -0.6, 0.45);
         this.rcwsYaw.rotation.y += shortestAngle(yawDesired - this.rcwsYaw.rotation.y) * Math.min(1, dt * 7.5);
         this.rcwsPitch.rotation.x += (pitchDesired - this.rcwsPitch.rotation.x) * Math.min(1, dt * 7.5);
         this.rcwsAngles.yaw = this.rcwsYaw.rotation.y;
@@ -434,6 +615,7 @@ export class TankRig {
       }
       const bx = this.antBend.x;
       const bz = this.antBend.z;
+      const doNormals = (this.antNormalTick++ % 3) === 0;
       for (const a of this.antennas) {
         const attr = a.mesh.geometry.attributes.position as THREE.BufferAttribute;
         const arr = attr.array as Float32Array;
@@ -446,7 +628,8 @@ export class TankRig {
           arr[i * 3 + 2] = a.orig[i * 3 + 2] + bz * w;
         }
         attr.needsUpdate = true;
-        a.mesh.geometry.computeVertexNormals();
+        // 法线每 3 帧重算一次（远小于像素可辨差异，省去大量 CPU）
+        if (doNormals) a.mesh.geometry.computeVertexNormals();
       }
       for (const t of this.antennaTips) {
         t.obj.position.set(t.base.x + bx * 1.02, t.base.y, t.base.z + bz * 1.02);
@@ -460,14 +643,16 @@ export class TankRig {
     if (this.mastLift) this.mastLift.position.y = this.mastBaseY + e * 0.75;
     if (this.mastSpin && e > 0.05) this.mastSpin.rotateY(dt * 0.9 * e);
     if (this.bustleHatch) {
-      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -1.15 * e);
-      this.bustleHatch.quaternion.copy(this.bustleBaseQuat).multiply(q);
+      _q1.setFromAxisAngle(_axisX, -1.15 * e);
+      this.bustleHatch.quaternion.copy(this.bustleBaseQuat).multiply(_q1);
     }
-    for (const s of this.skirts) {
-      // 铰链轴 = 局部 Z（Blender Y）；左裙 -70°、右裙 +70°，向外上方外展
-      const ang = (s.side === 'L' ? -1.22 : 1.22) * e;
-      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), ang);
-      s.obj.quaternion.copy(s.baseQuat).multiply(q);
+    if (this.skirts.length > 0) {
+      for (const s of this.skirts) {
+        // 铰链轴 = 局部 Z（Blender Y）；左裙 -70°、右裙 +70°，向外上方外展
+        const ang = (s.side === 'L' ? -1.22 : 1.22) * e;
+        _q1.setFromAxisAngle(_axisZ, ang);
+        s.obj.quaternion.copy(s.baseQuat).multiply(_q1);
+      }
     }
   }
 
@@ -488,9 +673,13 @@ export class TankRig {
     }
   }
 
-  /** 主炮炮口世界坐标与炮管指向（开火时用于调用 Rust 弹道解算） */
+  /** 炮塔回转中心世界坐标（“鼠标指哪打哪”的方位基准）；读取缓存的矩阵，调用前确保 syncWorld() */
+  getTurretWorldPos(out: THREE.Vector3): THREE.Vector3 {
+    return this.turretYaw.getWorldPosition(out);
+  }
+
+  /** 主炮炮口世界坐标与炮管指向（读取缓存矩阵；每帧 syncWorld() 后/更新后调用） */
   getMuzzle(): MuzzleState {
-    this.root.updateMatrixWorld(true);
     const origin = new THREE.Vector3();
     const dir = new THREE.Vector3();
     this.muzzleMarker.getWorldPosition(origin);
@@ -500,7 +689,6 @@ export class TankRig {
 
   /** 遥控武器站枪口（用于 30mm 点射特效） */
   getRcwsMuzzle(): MuzzleState {
-    this.root.updateMatrixWorld(true);
     const origin = new THREE.Vector3();
     const dir = new THREE.Vector3();
     if (this.rcwsPitch) {
@@ -537,7 +725,7 @@ export class TankRig {
     tipR: number[];
     baseTipL: number[];
   } {
-    this.root.updateMatrixWorld(true);
+    this.syncWorld();
     const tipL = this.antennaTips.find((t) => t.side === 'L');
     const tipR = this.antennaTips.find((t) => t.side === 'R');
     const wl = tipL ? tipL.obj.getWorldPosition(new THREE.Vector3()).toArray() : [0, 0, 0];

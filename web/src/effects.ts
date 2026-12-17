@@ -77,12 +77,13 @@ interface FxParticle {
 }
 
 interface FxRing {
-  mesh: THREE.Mesh;
+  obj: THREE.Object3D;
+  isSprite: boolean;
   age: number;
   life: number;
   from: number;
   to: number;
-  mat: THREE.MeshBasicMaterial;
+  mat: THREE.MeshBasicMaterial | THREE.SpriteMaterial;
 }
 
 interface FxCone {
@@ -137,7 +138,9 @@ interface MgTracer {
   life: number;
 }
 
-const LIGHT_POOL_SIZE = 10;
+// 固定 3 盏点光源（原 10 盏会让所有 PBR 材质片元多跑 10 次点光源循环；3 盏足够覆盖炮口/爆炸/APS 重叠）
+const LIGHT_POOL_SIZE = 3;
+const UP_Y = new V3(0, 1, 0);
 
 export class Effects {
   private scene: THREE.Scene;
@@ -150,14 +153,27 @@ export class Effects {
   private particles: FxParticle[] = [];
   private rings: FxRing[] = [];
   private cones: FxCone[] = [];
+  // 对象池：避免每次开火/爆炸/机枪射击时反复 new SpriteMaterial / Mesh / Geometry 造成 GC 卡顿
+  private spritePool: Array<{ sprite: THREE.Sprite; mat: THREE.SpriteMaterial; key: string }> = [];
+  private ringMeshPool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
+  private conePool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
+  private unitRingGeo = new THREE.RingGeometry(0.78, 1.0, 56);
+  private unitConeGeo: THREE.ConeGeometry;
+  private shotPos = new V3();
   /** 固定点光源池：场景中常驻，仅调强度/位置/颜色，开火不再增删灯光（避免着色器重编译卡顿） */
   private lightPool: LightSlot[] = [];
   private shots: ActiveShot[] = [];
   private mgTracers: MgTracer[] = [];
   private nextShotId = 1;
   shake = 0;
+  /** 粒子密度倍率（画质菜单手动设定，0.25–1.5；仅缩放粒子数量，不改变单粒子质量/时长） */
+  density = 1;
   /** 外部只读计数（调试/验收） */
   stats = { lightsCreated: 0, shotsSpawned: 0, bursts: 0 };
+  /** 按密度缩放粒子数量（至少 1 个） */
+  private dn(n: number): number {
+    return Math.max(1, Math.round(n * Math.max(0.25, Math.min(1.5, this.density))));
+  }
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -182,6 +198,8 @@ export class Effects {
     this.smokeTex = makePuffTexture([176, 176, 176]);
     this.dustTex = makePuffTexture([150, 126, 96]);
     this.ringTex = makeRingTexture();
+    this.unitConeGeo = new THREE.ConeGeometry(0.55, 3.2, 18, 1, true);
+    this.unitConeGeo.translate(0, 1.6, 0);
 
     for (let i = 0; i < LIGHT_POOL_SIZE; i++) {
       const light = new THREE.PointLight(0xffa54a, 0, 40, 1.6);
@@ -189,6 +207,116 @@ export class Effects {
       this.scene.add(light);
       this.lightPool.push({ light, age: 1, life: 0, peak: 0 });
       this.stats.lightsCreated++;
+    }
+  }
+
+  /** 从精灵池取一个 Sprite/SpriteMaterial（同纹理+混合模式复用，只重置颜色/透明度/旋转） */
+  private acquireSprite(
+    tex: THREE.Texture,
+    opt?: { color?: number; blending?: THREE.Blending; opacity?: number; rot?: number; depthTest?: boolean }
+  ): { sprite: THREE.Sprite; mat: THREE.SpriteMaterial } {
+    const blending = opt?.blending ?? THREE.NormalBlending;
+    const depthTest = opt?.depthTest !== false;
+    const key = `${tex.uuid}|${blending}|${depthTest ? 1 : 0}`;
+    let entry: { sprite: THREE.Sprite; mat: THREE.SpriteMaterial; key: string } | undefined;
+    for (let i = this.spritePool.length - 1; i >= 0; i--) {
+      if (this.spritePool[i].key === key) {
+        entry = this.spritePool.splice(i, 1)[0];
+        break;
+      }
+    }
+    if (!entry) {
+      const mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+        blending,
+        depthTest,
+        fog: blending === THREE.AdditiveBlending ? false : true,
+      });
+      mat.userData.poolKey = key;
+      entry = { sprite: new THREE.Sprite(mat), mat, key };
+    }
+    const { sprite, mat } = entry;
+    mat.color.setHex(opt?.color ?? 0xffffff);
+    mat.opacity = opt?.opacity ?? 1;
+    mat.rotation = opt?.rot ?? 0;
+    sprite.visible = true;
+    return { sprite, mat };
+  }
+
+  private releaseSprite(sprite: THREE.Sprite): void {
+    const mat = sprite.material as THREE.SpriteMaterial;
+    this.scene.remove(sprite);
+    if (this.spritePool.length < 700 && mat.userData.poolKey) {
+      this.spritePool.push({ sprite, mat, key: mat.userData.poolKey as string });
+    } else {
+      mat.dispose();
+    }
+  }
+
+  private acquireCone(pos: V3, dir: V3): FxCone {
+    let entry = this.conePool.pop();
+    if (!entry) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffd28a,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        fog: false,
+      });
+      entry = { mesh: new THREE.Mesh(this.unitConeGeo, mat), mat };
+    }
+    entry.mat.opacity = 0.9;
+    entry.mesh.position.copy(pos);
+    entry.mesh.quaternion.setFromUnitVectors(UP_Y, dir);
+    entry.mesh.scale.set(1, 1, 1);
+    this.scene.add(entry.mesh);
+    const c: FxCone = { mesh: entry.mesh, age: 0, life: 0.11, mat: entry.mat };
+    this.cones.push(c);
+    return c;
+  }
+
+  private releaseCone(c: FxCone): void {
+    this.scene.remove(c.mesh);
+    if (this.conePool.length < 32) this.conePool.push({ mesh: c.mesh, mat: c.mat });
+    else c.mat.dispose();
+  }
+
+  private acquireRingMesh(pos: V3, life: number, from: number, to: number): FxRing {
+    let entry = this.ringMeshPool.pop();
+    if (!entry) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffcf9a,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        fog: false,
+      });
+      const mesh = new THREE.Mesh(this.unitRingGeo, mat);
+      mesh.rotation.x = -Math.PI / 2;
+      entry = { mesh, mat };
+    }
+    entry.mesh.position.set(pos.x, 0.12, pos.z);
+    entry.mesh.scale.setScalar(from);
+    entry.mat.opacity = 0.85;
+    this.scene.add(entry.mesh);
+    const r: FxRing = { obj: entry.mesh, isSprite: false, age: 0, life, from, to, mat: entry.mat };
+    this.rings.push(r);
+    return r;
+  }
+
+  private releaseRing(r: FxRing): void {
+    this.scene.remove(r.obj);
+    if (r.isSprite) {
+      this.releaseSprite(r.obj as THREE.Sprite);
+    } else {
+      if (this.ringMeshPool.length < 32) this.ringMeshPool.push({ mesh: r.obj as THREE.Mesh, mat: r.mat as THREE.MeshBasicMaterial });
+      else (r.mat as THREE.MeshBasicMaterial).dispose();
     }
   }
 
@@ -203,19 +331,14 @@ export class Effects {
     vel: V3,
     opt?: { color?: number; blending?: THREE.Blending; grav?: number; drag?: number; spin?: number; rot?: number }
   ): FxParticle {
-    const mat = new THREE.SpriteMaterial({
-      map: tex,
-      color: opt?.color ?? 0xffffff,
-      transparent: true,
+    const { sprite } = this.acquireSprite(tex, {
+      color: opt?.color,
+      blending: opt?.blending,
       opacity: op0,
-      depthWrite: false,
-      blending: opt?.blending ?? THREE.NormalBlending,
-      fog: opt?.blending === THREE.AdditiveBlending ? false : true,
+      rot: opt?.rot ?? Math.random() * Math.PI * 2,
     });
-    const sprite = new THREE.Sprite(mat);
     sprite.position.copy(pos);
     sprite.scale.setScalar(size0);
-    sprite.material.rotation = opt?.rot ?? Math.random() * Math.PI * 2;
     this.scene.add(sprite);
     const p: FxParticle = {
       sprite,
@@ -280,26 +403,12 @@ export class Effects {
       blending: THREE.AdditiveBlending,
     });
 
-    // 拉长的焰锥（沿炮管方向）
-    const geo = new THREE.ConeGeometry(0.55, 3.2, 18, 1, true);
-    geo.translate(0, 1.6, 0);
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0xffd28a,
-      transparent: true,
-      opacity: 0.9,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      fog: false,
-    });
-    const cone = new THREE.Mesh(geo, mat);
-    cone.position.copy(pos);
-    cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d);
-    this.scene.add(cone);
-    this.cones.push({ mesh: cone, age: 0, life: 0.11, mat });
+    // 拉长的焰锥（沿炮管方向，复用池化锥体）
+    this.acquireCone(pos, d);
 
     // 炮口前向硝烟
-    for (let i = 0; i < 7; i++) {
+    const smokeN = this.dn(7);
+    for (let i = 0; i < smokeN; i++) {
       const spread = new V3((Math.random() - 0.5) * 1.2, (Math.random() - 0.2) * 0.8, (Math.random() - 0.5) * 1.2);
       const vel = d.clone().multiplyScalar(4.5 + Math.random() * 7).add(spread);
       this.addSprite(this.smokeTex, pos.clone().addScaledVector(d, 0.6 + Math.random() * 1.2), 1.0, 4.2 + Math.random() * 2.5,
@@ -336,16 +445,12 @@ export class Effects {
     trail.frustumCulled = false;
     this.scene.add(trail);
 
-    const headMat = new THREE.SpriteMaterial({
-      map: this.glowTex,
+    const { sprite: head } = this.acquireSprite(this.glowTex, {
       color: kind === 'enemy' ? 0xffb0a0 : 0xffd9a0,
-      transparent: true,
-      opacity: 1,
-      depthWrite: false,
       blending: THREE.AdditiveBlending,
-      fog: false,
+      opacity: 1,
+      rot: 0,
     });
-    const head = new THREE.Sprite(headMat);
     head.scale.setScalar(kind === 'enemy' ? 2.0 : 2.4);
     head.position.copy(samples[0]);
     this.scene.add(head);
@@ -385,8 +490,7 @@ export class Effects {
     const idx = this.shots.findIndex((s) => s.id === id && !s.finished);
     if (idx < 0) return false;
     const s = this.shots[idx];
-    this.scene.remove(s.head);
-    s.head.material.dispose();
+    this.releaseSprite(s.head);
     this.releaseLight(s.light);
     this.scene.remove(s.trail);
     s.trailGeom.dispose();
@@ -398,16 +502,12 @@ export class Effects {
   /** 30mm 遥控武器站 / 步枪曳光（可选颜色/速度/尺寸） */
   spawnMgTracer(origin: V3, dir: V3, opts?: { color?: number; speed?: number; life?: number; scale?: number; flash?: boolean }): void {
     const d = dir.clone().normalize();
-    const mat = new THREE.SpriteMaterial({
-      map: this.glowTex,
+    const { sprite: sp, mat } = this.acquireSprite(this.glowTex, {
       color: opts?.color ?? 0xffcf80,
-      transparent: true,
-      opacity: 1,
-      depthWrite: false,
       blending: THREE.AdditiveBlending,
-      fog: false,
+      opacity: 1,
+      rot: 0,
     });
-    const sp = new THREE.Sprite(mat);
     sp.scale.setScalar(opts?.scale ?? 0.85);
     sp.position.copy(origin).addScaledVector(d, 1.2);
     this.scene.add(sp);
@@ -441,23 +541,20 @@ export class Effects {
       color: 0x7fd8ff,
       blending: THREE.AdditiveBlending,
     });
-    // 冲击环 billboard
-    const ringMat = new THREE.SpriteMaterial({
-      map: this.ringTex,
+    // 冲击环 billboard（池化 Sprite）
+    const { sprite: ring, mat: ringMat } = this.acquireSprite(this.ringTex, {
       color: 0xbfeaff,
-      transparent: true,
-      opacity: 0.95,
-      depthWrite: false,
       blending: THREE.AdditiveBlending,
-      fog: false,
+      opacity: 0.95,
+      rot: 0,
     });
-    const ring = new THREE.Sprite(ringMat);
     ring.position.copy(base);
     ring.scale.setScalar(2.0);
     this.scene.add(ring);
-    this.rings.push({ mesh: ring as unknown as THREE.Mesh, age: 0, life: 0.4, from: 2.0, to: 13.5, mat: ringMat as unknown as THREE.MeshBasicMaterial });
+    this.rings.push({ obj: ring, isSprite: true, age: 0, life: 0.4, from: 2.0, to: 13.5, mat: ringMat });
     // 破片火花
-    for (let i = 0; i < 20; i++) {
+    const sparkN = this.dn(20);
+    for (let i = 0; i < sparkN; i++) {
       const dir = new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
       const sp = 14 + Math.random() * 26;
       this.addSprite(this.glowTex, base, 0.55, 0.12, 1.0, 0.0, 0.28 + Math.random() * 0.32, dir.multiplyScalar(sp), {
@@ -468,7 +565,8 @@ export class Effects {
       });
     }
     // 硝烟
-    for (let i = 0; i < 4; i++) {
+    const smokeN = this.dn(4);
+    for (let i = 0; i < smokeN; i++) {
       const off = new V3((Math.random() - 0.5) * 1.6, (Math.random() - 0.5) * 1.6, (Math.random() - 0.5) * 1.6);
       this.addSprite(this.smokeTex, base.clone().add(off), 1.1, 4.8, 0.42, 0.0, 0.7 + Math.random() * 0.5, off.clone().multiplyScalar(0.9), {
         color: 0x8e9aa4,
@@ -482,7 +580,8 @@ export class Effects {
 
   /** 金属命中火花（炮弹命中坦克装甲 / 机枪命中） */
   sparkBurst(pos: V3, color = 0xffc070, count = 10): void {
-    for (let i = 0; i < count; i++) {
+    const n = this.dn(count);
+    for (let i = 0; i < n; i++) {
       const dir = new V3(Math.random() - 0.5, Math.random() * 0.9, Math.random() - 0.5).normalize();
       this.addSprite(this.glowTex, pos, 0.45, 0.1, 1.0, 0.0, 0.2 + Math.random() * 0.25, dir.multiplyScalar(5 + Math.random() * 12), {
         color,
@@ -502,7 +601,8 @@ export class Effects {
       blending: THREE.AdditiveBlending,
     });
     // 火球
-    for (let i = 0; i < 5; i++) {
+    const fireN = this.dn(5);
+    for (let i = 0; i < fireN; i++) {
       const off = new V3((Math.random() - 0.5) * 3.2, 0.8 + Math.random() * 2.4, (Math.random() - 0.5) * 3.2).multiplyScalar(scale);
       const vel = new V3((Math.random() - 0.5) * 3.5, 2.4 + Math.random() * 3.2, (Math.random() - 0.5) * 3.5);
       this.addSprite(this.fireTex, base.clone().add(off), 3.2 * scale, 10.5 * scale, 0.95, 0.0, 0.42 + Math.random() * 0.22, vel, {
@@ -512,7 +612,8 @@ export class Effects {
       });
     }
     // 黑烟
-    for (let i = 0; i < 9; i++) {
+    const smokeN = this.dn(9);
+    for (let i = 0; i < smokeN; i++) {
       const off = new V3((Math.random() - 0.5) * 5.0, 0.8 + Math.random() * 2.2, (Math.random() - 0.5) * 5.0).multiplyScalar(scale);
       const vel = new V3((Math.random() - 0.5) * 2.6, 2.2 + Math.random() * 2.8, (Math.random() - 0.5) * 2.6);
       this.addSprite(this.smokeTex, base.clone().add(off), 3.6 * scale, 13 * scale, 0.62, 0.0, 2.2 + Math.random() * 1.6, vel, {
@@ -523,7 +624,8 @@ export class Effects {
       });
     }
     // 尘土
-    for (let i = 0; i < 7; i++) {
+    const dustN = this.dn(7);
+    for (let i = 0; i < dustN; i++) {
       const a = Math.random() * Math.PI * 2;
       const r = 1.2 + Math.random() * 1.8;
       const off = new V3(Math.cos(a) * r, 0.3, Math.sin(a) * r).multiplyScalar(scale);
@@ -534,25 +636,11 @@ export class Effects {
         spin: 0.3,
       });
     }
-    // 冲击波环
-    const ringGeo = new THREE.RingGeometry(0.78, 1.0, 56);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0xffcf9a,
-      transparent: true,
-      opacity: 0.85,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      fog: false,
-    });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(base.x, 0.12, base.z);
-    this.scene.add(ring);
-    this.rings.push({ mesh: ring, age: 0, life: 0.65, from: 2.0 * scale, to: 24 * scale, mat: ringMat });
+    // 冲击波环（共享单位环几何 + 池化 Mesh）
+    this.acquireRingMesh(base, 0.65, 2.0 * scale, 24 * scale);
 
     // 地面泥土颗粒（用已预热的精灵粒子实现，避免运行时首次编译 PointsMaterial 造成卡顿）
-    const clods = 26;
+    const clods = this.dn(26);
     for (let i = 0; i < clods; i++) {
       const p0 = new V3(
         base.x + (Math.random() - 0.5) * 1.4 * scale,
@@ -613,42 +701,30 @@ export class Effects {
     this.heatPuff(new V3(0, 2, 0), new V3(0, 1, 0), 1);
   }
 
-  /** 清空所有在途特效（保留常驻点光源池） */
+  /** 清空所有在途特效（对象回收到池中，保留常驻点光源池与已编译材质） */
   clearAll(): void {
-    for (const p of this.particles) {
-      this.scene.remove(p.sprite);
-      p.sprite.material.dispose();
-    }
+    for (const p of this.particles) this.releaseSprite(p.sprite);
     this.particles.length = 0;
     for (const r of this.rings) {
-      this.scene.remove(r.mesh);
-      if ((r.mesh as unknown as THREE.Sprite).isSprite) {
-        r.mat.dispose();
-      } else {
-        r.mesh.geometry.dispose();
-        r.mat.dispose();
+      if (r.isSprite) this.releaseSprite(r.obj as THREE.Sprite);
+      else {
+        this.scene.remove(r.obj);
+        if (this.ringMeshPool.length < 32) this.ringMeshPool.push({ mesh: r.obj as THREE.Mesh, mat: r.mat as THREE.MeshBasicMaterial });
+        else (r.mat as THREE.MeshBasicMaterial).dispose();
       }
     }
     this.rings.length = 0;
-    for (const c of this.cones) {
-      this.scene.remove(c.mesh);
-      c.mesh.geometry.dispose();
-      c.mat.dispose();
-    }
+    for (const c of this.cones) this.releaseCone(c);
     this.cones.length = 0;
     for (const s of this.shots) {
-      this.scene.remove(s.head);
-      s.head.material.dispose();
+      this.releaseSprite(s.head);
       this.scene.remove(s.trail);
       s.trailGeom.dispose();
       s.trailMat.dispose();
       this.releaseLight(s.light);
     }
     this.shots.length = 0;
-    for (const m of this.mgTracers) {
-      this.scene.remove(m.sprite);
-      m.mat.dispose();
-    }
+    for (const m of this.mgTracers) this.releaseSprite(m.sprite);
     this.mgTracers.length = 0;
     for (const slot of this.lightPool) this.releaseLight(slot);
     this.shake = 0;
@@ -662,8 +738,7 @@ export class Effects {
       p.age += dt;
       const t = Math.min(1, p.age / p.life);
       if (p.age >= p.life) {
-        this.scene.remove(p.sprite);
-        p.sprite.material.dispose();
+        this.releaseSprite(p.sprite);
         this.particles.splice(i, 1);
         continue;
       }
@@ -682,18 +757,12 @@ export class Effects {
       r.age += dt;
       const t = Math.min(1, r.age / r.life);
       if (r.age >= r.life) {
-        this.scene.remove(r.mesh);
-        if ((r.mesh as unknown as THREE.Sprite).isSprite) {
-          r.mat.dispose();
-        } else {
-          r.mesh.geometry.dispose();
-          r.mat.dispose();
-        }
+        this.releaseRing(r);
         this.rings.splice(i, 1);
         continue;
       }
       const s = r.from + (r.to - r.from) * (1 - Math.pow(1 - t, 2.2));
-      r.mesh.scale.setScalar(s);
+      r.obj.scale.setScalar(s);
       r.mat.opacity = 0.85 * (1 - t) * (1 - t);
     }
     // 焰锥
@@ -702,9 +771,7 @@ export class Effects {
       c.age += dt;
       const t = Math.min(1, c.age / c.life);
       if (c.age >= c.life) {
-        this.scene.remove(c.mesh);
-        c.mesh.geometry.dispose();
-        c.mat.dispose();
+        this.releaseCone(c);
         this.cones.splice(i, 1);
         continue;
       }
@@ -738,7 +805,7 @@ export class Effects {
         const i0 = Math.floor(fi);
         const i1 = Math.min(s.total - 1, i0 + 1);
         const f = fi - i0;
-        const pos = s.samples[i0].clone().lerp(s.samples[i1], f);
+        const pos = this.shotPos.copy(s.samples[i0]).lerp(s.samples[i1], f);
         s.head.position.copy(pos);
         s.light.light.position.copy(pos);
         // 飞行过程中维持弹体灯光强度（life 留有余量，避免被池衰减系统熄灭）
@@ -757,8 +824,7 @@ export class Effects {
             if (s.autoExplode) this.explosion(s.impact, 1.0);
             s.onImpact?.(s.impact.clone());
           }
-          this.scene.remove(s.head);
-          s.head.material.dispose();
+          this.releaseSprite(s.head);
           this.releaseLight(s.light);
         }
       } else {
@@ -777,8 +843,7 @@ export class Effects {
       const m = this.mgTracers[i];
       m.age += dt;
       if (m.age >= m.life) {
-        this.scene.remove(m.sprite);
-        m.mat.dispose();
+        this.releaseSprite(m.sprite);
         this.mgTracers.splice(i, 1);
         continue;
       }

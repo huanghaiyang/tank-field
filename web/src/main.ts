@@ -9,7 +9,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import './style.css';
 import { TankRig, type DriveInput } from './tank';
 import { Effects } from './effects';
-import { Indicators, type BallisticPrediction } from './indicators';
+import { Indicators, predictImpact, predictImpactRange, type BallisticPrediction } from './indicators';
 import { applyArk9Materials } from './materials';
 import { sound } from './audio';
 import { HeatHazePass } from './heatHaze';
@@ -35,10 +35,12 @@ const baseUrl = import.meta.env.BASE_URL || '/';
 const urlParams = new URLSearchParams(window.location.search);
 const fxTimeScale = Math.max(0.08, Math.min(1, Number.parseFloat(urlParams.get('fxscale') || '1') || 1));
 let aimOverride = false;
-// 鼠标直接操炮映射：光标横向 ±85% 屏幅 → 炮塔 ±135°；纵向 ±80% 屏幅 → 仰角 +22°…−8°
+// 鼠标指哪打哪：光标射线优先拾取敌军（敌坦/步兵），否则取射线与地面交点作为期望落点，
+// 再反解炮塔方位（限位 ±135°）与火炮仰角（−8°…+22°，240 Hz 弹道模型二分），使弹着点尽量落在鼠标所指位置
 const MOUSE_YAW_LIMIT = (135 * Math.PI) / 180;
 const MOUSE_ELEV_UP = (22 * Math.PI) / 180;
 const MOUSE_ELEV_DOWN = (8 * Math.PI) / 180;
+const AIM_MAX_RANGE = 3100;
 // 默认视角：位于车体后方（左侧 2.6 m、高 3.6 m、后 11.5 m）—— 进入场景即从车后向前看
 const CAM_BEHIND_OFFSET = new THREE.Vector3(2.6, 3.6, -11.5);
 const CAM_TARGET_Y = 1.35;
@@ -54,14 +56,81 @@ function setLoad(pct: number, text: string): void {
 // ---------------------------------------------------------------------------
 // 场景 / 渲染器
 // ---------------------------------------------------------------------------
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// 后期管线用离屏 RenderTarget，画布 MSAA 无效；关闭画布 antialias 省显存/带宽（高画质可用超采样 DPR 补偿）
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+const MAX_ANISO = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+
+// ---------------------------------------------------------------------------
+// 画质分级设置（全部手动；**不存在任何自动降低画质的逻辑**）
+// ---------------------------------------------------------------------------
+type QualityPresetName = 'low' | 'medium' | 'high' | 'ultra' | 'custom';
+type ShadowQuality = 0 | 1024 | 2048 | 4096;
+interface QualitySettings {
+  preset: QualityPresetName;
+  dpr: number; // 固定渲染像素比 0.6–2.0
+  shadows: ShadowQuality; // 0 = 关闭
+  bloom: boolean;
+  heat: boolean;
+  fxDensity: number; // 0.25–1.5
+  anisotropy: 1 | 2 | 4 | 8 | 16;
+}
+const QUALITY_STORAGE_KEY = 'ark9_quality_v2';
+const nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
+const QUALITY_PRESETS: Record<Exclude<QualityPresetName, 'custom'>, QualitySettings> = {
+  low: { preset: 'low', dpr: 0.75, shadows: 0, bloom: false, heat: false, fxDensity: 0.5, anisotropy: 2 },
+  medium: { preset: 'medium', dpr: 1.0, shadows: 1024, bloom: true, heat: true, fxDensity: 0.75, anisotropy: 4 },
+  high: { preset: 'high', dpr: Math.min(nativeDpr, 1.5), shadows: 2048, bloom: true, heat: true, fxDensity: 1.0, anisotropy: 8 },
+  ultra: { preset: 'ultra', dpr: 2.0, shadows: 4096, bloom: true, heat: true, fxDensity: 1.5, anisotropy: 16 },
+};
+const SHADOW_VALUES: ShadowQuality[] = [0, 1024, 2048, 4096];
+const ANISO_VALUES: Array<1 | 2 | 4 | 8 | 16> = [1, 2, 4, 8, 16];
+
+function sanitizeQuality(raw: unknown): QualitySettings {
+  const base = { ...QUALITY_PRESETS.high };
+  if (!raw || typeof raw !== 'object') return base;
+  const r = raw as Record<string, unknown>;
+  const dprNum = Number(r.dpr);
+  const dpr = Number.isFinite(dprNum) ? Math.round(Math.min(2, Math.max(0.6, dprNum)) * 100) / 100 : base.dpr;
+  const shNum = Number(r.shadows);
+  const shadows = (SHADOW_VALUES as number[]).includes(shNum) ? (shNum as ShadowQuality) : base.shadows;
+  const fxNum = Number(r.fxDensity);
+  const fxDensity = Number.isFinite(fxNum) ? Math.round(Math.min(1.5, Math.max(0.25, fxNum)) * 100) / 100 : base.fxDensity;
+  const anNum = Number(r.anisotropy);
+  // 取不超过 GPU 上限的最大可选档位；记录用户原始选择档位（若 GPU 上限较低，实际生效值在 applyAnisotropy 中钳制）
+  const aniso = (ANISO_VALUES as number[]).includes(anNum) ? (anNum as 1 | 2 | 4 | 8 | 16) : base.anisotropy;
+  const presetName = r.preset;
+  const preset: QualityPresetName =
+    presetName === 'low' || presetName === 'medium' || presetName === 'high' || presetName === 'ultra' || presetName === 'custom'
+      ? presetName
+      : 'custom';
+  return {
+    preset,
+    dpr,
+    shadows,
+    bloom: typeof r.bloom === 'boolean' ? r.bloom : base.bloom,
+    heat: typeof r.heat === 'boolean' ? r.heat : base.heat,
+    fxDensity,
+    anisotropy: aniso,
+  };
+}
+function loadQuality(): QualitySettings {
+  try {
+    const raw = window.localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (raw) return sanitizeQuality(JSON.parse(raw));
+  } catch { /* localStorage 不可用时使用默认「高」 */ }
+  return { ...QUALITY_PRESETS.high };
+}
+let quality: QualitySettings = loadQuality();
+let curDpr = quality.dpr; // 唯一像素比来源：仅由画质菜单手动修改，帧率再低也不自动调整
+renderer.setPixelRatio(curDpr);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.94;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+// 手动 reset：渲染统计累计整帧（主场景 + 阴影 + 泛光/热浪/输出后期）
+renderer.info.autoReset = false;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x080c12);
@@ -130,8 +199,9 @@ scene.add(hemi);
 const sunOffset = new THREE.Vector3(17, 25, 11);
 const sun = new THREE.DirectionalLight(0xfff0da, 1.9);
 sun.position.copy(sunOffset);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.castShadow = quality.shadows > 0;
+// 只让玩家坦克投射阴影（合并后约 200 个网格）；阴影贴图尺寸由画质菜单手动设定（默认「高」2048，低端可关或 1024，极致 4096）
+sun.shadow.mapSize.set(quality.shadows > 0 ? quality.shadows : 1024, quality.shadows > 0 ? quality.shadows : 1024);
 sun.shadow.camera.left = -15;
 sun.shadow.camera.right = 15;
 sun.shadow.camera.top = 15;
@@ -212,7 +282,7 @@ function makeGroundTexture(): THREE.CanvasTexture {
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(64, 64);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
   return tex;
 }
 
@@ -233,31 +303,48 @@ farGround.rotation.x = -Math.PI / 2;
 farGround.position.y = -0.08;
 scene.add(farGround);
 
-// 原点试验场标线（停机环 + 方位刻度）
-function addGroundRing(inner: number, outer: number, color: number, opacity: number, thetaStart = 0, thetaLength = Math.PI * 2): void {
-  const m = new THREE.Mesh(
-    new THREE.RingGeometry(inner, outer, Math.max(8, Math.ceil((thetaLength / (Math.PI * 2)) * 128)), 1, thetaStart, thetaLength),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide })
-  );
-  m.rotation.x = -Math.PI / 2;
-  m.position.y = 0.015;
-  scene.add(m);
+// 原点试验场标线（停机环 + 方位刻度）：烘焙到 1 张 1024 画布贴图的单个平面（75 draw call → 1）
+function makeGroundMarksTexture(): THREE.CanvasTexture {
+  const size = 1024;
+  const span = 30; // 覆盖 -15…+15 m
+  const px = size / span;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+  ctx.translate(size / 2, size / 2);
+  const circle = (r: number, widthM: number, color: string): void => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(1, widthM * px);
+    ctx.beginPath();
+    ctx.arc(0, 0, r * px, 0, Math.PI * 2);
+    ctx.stroke();
+  };
+  circle(8.69, 0.18, 'rgba(111,216,255,0.34)');
+  circle(11.86, 0.12, 'rgba(255,138,60,0.42)');
+  circle(14.23, 0.06, 'rgba(191,211,230,0.22)');
+  for (let i = 0; i < 72; i++) {
+    const a = (i / 72) * Math.PI * 2;
+    const major = i % 6 === 0;
+    const r0 = major ? 12.8 : 13.4;
+    ctx.strokeStyle = major ? 'rgba(255,211,184,0.55)' : 'rgba(157,182,204,0.32)';
+    ctx.lineWidth = (14.2 - r0) * px;
+    ctx.beginPath();
+    ctx.arc(0, 0, ((r0 + 14.2) / 2) * px, a, a + (major ? 0.022 : 0.010));
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  return tex;
 }
-addGroundRing(8.6, 8.78, 0x6fd8ff, 0.34);
-addGroundRing(11.8, 11.92, 0xff8a3c, 0.42);
-addGroundRing(14.2, 14.26, 0xbfd3e6, 0.22);
-for (let i = 0; i < 72; i++) {
-  const a = (i / 72) * Math.PI * 2;
-  const major = i % 6 === 0;
-  const r0 = major ? 12.8 : 13.4;
-  const m = new THREE.Mesh(
-    new THREE.RingGeometry(r0, 14.2, 2, 1, a, major ? 0.022 : 0.010),
-    new THREE.MeshBasicMaterial({ color: major ? 0xffd3b8 : 0x9db6cc, transparent: true, opacity: major ? 0.55 : 0.32, depthWrite: false, side: THREE.DoubleSide })
-  );
-  m.rotation.x = -Math.PI / 2;
-  m.position.y = 0.016;
-  scene.add(m);
-}
+const groundMarks = new THREE.Mesh(
+  new THREE.PlaneGeometry(30, 30),
+  new THREE.MeshBasicMaterial({ map: makeGroundMarksTexture(), transparent: true, depthWrite: false })
+);
+groundMarks.rotation.x = -Math.PI / 2;
+groundMarks.position.y = 0.015;
+scene.add(groundMarks);
 
 // 后期：泛光 + 尾部热浪折射 + 色调映射
 const composer = new EffectComposer(renderer);
@@ -272,10 +359,10 @@ function onResize(): void {
   const w = window.innerWidth, h = window.innerHeight;
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  renderer.setPixelRatio(curDpr);
   renderer.setSize(w, h);
+  composer.setPixelRatio(curDpr);
   composer.setSize(w, h);
-  bloom.setSize(w, h);
-  heatPass.setSize(w, h);
 }
 window.addEventListener('resize', onResize);
 
@@ -286,6 +373,163 @@ let tank: TankRig | null = null;
 let indicators: Indicators | null = null;
 let lastPrediction: BallisticPrediction | null = null;
 const effects = new Effects(scene);
+
+// ---------------------------------------------------------------------------
+// 画质系统运行时：所有画质项都由用户手动设定（或手动选择预设），没有任何按帧率自动降档的逻辑
+// ---------------------------------------------------------------------------
+const QUALITY_LABEL: Record<QualityPresetName, string> = { low: '低', medium: '中', high: '高', ultra: '极致', custom: '自定义' };
+let appliedAniso = -1;
+const TEX_SLOTS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap'] as const;
+
+function applyPixelRatio(pr: number): void {
+  const next = Math.round(Math.max(0.6, Math.min(2.0, pr)) * 100) / 100;
+  curDpr = next;
+  renderer.setPixelRatio(next);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setPixelRatio(next);
+  composer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function applyShadowQuality(level: number): void {
+  const on = level > 0;
+  const size = Math.round(level > 0 ? level : 1024);
+  const toggleChanged = sun.castShadow !== on;
+  const sizeChanged = sun.shadow.mapSize.x !== size;
+  if (toggleChanged) {
+    sun.castShadow = on;
+    // 平行光阴影数量变化会切换着色器变体：仅用户手动切换阴影开关时重标材质（一次性，不自动发生）
+    scene.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) if (m) m.needsUpdate = true;
+    });
+  }
+  if (sizeChanged) sun.shadow.mapSize.set(size, size);
+  if (toggleChanged || sizeChanged) sun.shadow.dispose();
+  renderer.shadowMap.needsUpdate = true;
+}
+
+function applyAnisotropy(level: number, force = false): void {
+  const eff = Math.max(1, Math.min(level, MAX_ANISO));
+  if (!force && eff === appliedAniso) return;
+  const seen = new Set<THREE.Texture>();
+  scene.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      if (!mat) continue;
+      const rec = mat as unknown as Record<string, unknown>;
+      for (const slot of TEX_SLOTS) {
+        const t = rec[slot] as THREE.Texture | undefined;
+        if (t && t.isTexture) seen.add(t);
+      }
+    }
+  });
+  for (const t of seen) {
+    if (t.anisotropy !== eff) {
+      t.anisotropy = eff;
+      t.needsUpdate = true;
+    }
+  }
+  appliedAniso = eff;
+}
+
+function updateQualityPanel(): void {
+  const panel = $('quality-panel');
+  if (!panel) return;
+  panel.querySelectorAll<HTMLButtonElement>('.q-preset').forEach((b) => b.classList.toggle('active', b.dataset.preset === quality.preset));
+  const dprInput = $<HTMLInputElement>('q-dpr');
+  dprInput.value = String(quality.dpr);
+  $('q-dpr-val').textContent = `${quality.dpr.toFixed(2)}×`;
+  const rw = Math.round(window.innerWidth * curDpr);
+  const rh = Math.round(window.innerHeight * curDpr);
+  $('q-dpr-note').textContent = `固定渲染 ${rw}×${rh}（窗口 ${window.innerWidth}×${window.innerHeight} × ${curDpr.toFixed(2)}）· 不随帧率自动变化`;
+  $<HTMLSelectElement>('q-shadows').value = String(quality.shadows);
+  const anSel = $<HTMLSelectElement>('q-aniso');
+  anSel.querySelectorAll<HTMLOptionElement>('option').forEach((opt) => { opt.disabled = Number(opt.value) > MAX_ANISO; });
+  const effAniso = Math.max(1, Math.min(quality.anisotropy, MAX_ANISO));
+  anSel.value = String(effAniso);
+  const fxInput = $<HTMLInputElement>('q-fx');
+  fxInput.value = String(quality.fxDensity);
+  $('q-fx-val').textContent = `${quality.fxDensity.toFixed(2)}×`;
+  $<HTMLInputElement>('q-bloom').checked = quality.bloom;
+  $<HTMLInputElement>('q-heat').checked = quality.heat;
+  const effShadow = quality.shadows > 0 ? String(Math.min(quality.shadows, Math.round(quality.shadows))) : '关闭';
+  $('q-status').textContent = `当前：${QUALITY_LABEL[quality.preset]} · 渲染 ${curDpr.toFixed(2)}×（${rw}×${rh}）· 阴影 ${effShadow} · 泛光 ${quality.bloom ? '开' : '关'} · 热浪 ${quality.heat ? '开' : '关'} · 粒子 ${quality.fxDensity.toFixed(2)}× · 各向异性 ${effAniso}×（GPU 上限 ${MAX_ANISO}×）｜ 全部手动设定，不会自动降低画质`;
+  $('quality-chip-text').textContent = `画质 · ${QUALITY_LABEL[quality.preset]}`;
+  $('quality-chip').classList.toggle('custom', quality.preset === 'custom');
+  const lbl = $('lbl-quality');
+  if (lbl) lbl.textContent = `P · ${QUALITY_LABEL[quality.preset]}`;
+}
+
+function persistQuality(): void {
+  try { window.localStorage.setItem(QUALITY_STORAGE_KEY, JSON.stringify(quality)); } catch { /* ignore */ }
+}
+
+function setQuality(next: QualitySettings, persist = true): void {
+  quality = sanitizeQuality(next);
+  applyPixelRatio(quality.dpr);
+  applyShadowQuality(quality.shadows);
+  applyAnisotropy(quality.anisotropy);
+  bloom.enabled = quality.bloom;
+  heatPass.enabled = quality.heat;
+  effects.density = quality.fxDensity;
+  if (persist) persistQuality();
+  updateQualityPanel();
+}
+
+function patchQuality(patch: Partial<QualitySettings>): void {
+  setQuality({ ...quality, ...patch, preset: patch.preset ?? 'custom' });
+}
+
+function selectQualityPreset(name: Exclude<QualityPresetName, 'custom'>): void {
+  setQuality({ ...QUALITY_PRESETS[name], preset: name });
+  showToast(`画质预设 · ${QUALITY_LABEL[name]}（已手动锁定，不会自动降画质）`, 1400);
+}
+
+function isQualityPanelOpen(): boolean {
+  return !$('quality-panel').classList.contains('hidden');
+}
+
+function toggleQualityPanel(force?: boolean): void {
+  const panel = $('quality-panel');
+  const shouldOpen = force ?? panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', !shouldOpen);
+  if (shouldOpen) updateQualityPanel();
+  else (document.activeElement as HTMLElement | null)?.blur?.();
+}
+
+document.querySelectorAll<HTMLButtonElement>('.q-preset').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const name = btn.dataset.preset as Exclude<QualityPresetName, 'custom'>;
+    btn.blur();
+    selectQualityPreset(name);
+  });
+});
+const qDprEl = $<HTMLInputElement>('q-dpr');
+qDprEl.addEventListener('input', () => { $('q-dpr-val').textContent = `${Number(qDprEl.value).toFixed(2)}×`; });
+qDprEl.addEventListener('change', () => { patchQuality({ dpr: Number(qDprEl.value) }); qDprEl.blur(); });
+const qShadowsEl = $<HTMLSelectElement>('q-shadows');
+qShadowsEl.addEventListener('change', () => { patchQuality({ shadows: Number(qShadowsEl.value) as ShadowQuality }); qShadowsEl.blur(); });
+const qAnisoEl = $<HTMLSelectElement>('q-aniso');
+qAnisoEl.addEventListener('change', () => { patchQuality({ anisotropy: Number(qAnisoEl.value) as QualitySettings['anisotropy'] }); qAnisoEl.blur(); });
+const qFxEl = $<HTMLInputElement>('q-fx');
+qFxEl.addEventListener('input', () => { $('q-fx-val').textContent = `${Number(qFxEl.value).toFixed(2)}×`; });
+qFxEl.addEventListener('change', () => { patchQuality({ fxDensity: Number(qFxEl.value) }); qFxEl.blur(); });
+const qBloomEl = $<HTMLInputElement>('q-bloom');
+qBloomEl.addEventListener('change', () => { patchQuality({ bloom: qBloomEl.checked }); qBloomEl.blur(); });
+const qHeatEl = $<HTMLInputElement>('q-heat');
+qHeatEl.addEventListener('change', () => { patchQuality({ heat: qHeatEl.checked }); qHeatEl.blur(); });
+$('q-reset').addEventListener('click', (e) => { (e.currentTarget as HTMLElement).blur(); selectQualityPreset('high'); });
+$('q-apply-close').addEventListener('click', () => toggleQualityPanel(false));
+$('quality-close').addEventListener('click', () => toggleQualityPanel(false));
+$('quality-chip').addEventListener('click', () => toggleQualityPanel());
+
+// 启动即按已保存画质应用（此时场景尚无模型贴图；boot 加载完成后会再次强制刷新各向异性）
+setQuality(quality, false);
+
 let backendOnline = false;
 let healthInfo: HealthInfo | null = null;
 let specInfo: VehicleSpec | null = null;
@@ -307,6 +551,9 @@ let pointerMoved = false;
 let viewDragging = false;
 let freeCamera = false; // 调试/截图用：冻结跟随相机，由 setView 直接控制
 let simFrozen = false; // 调试/截图用：冻结模拟步进，仅渲染当前画面
+let aimDirty = true; // 鼠标/视角变化时置真，立即重解瞄准
+let aimAccum = 0; // 瞄准解算节流（静止时 30 Hz）
+let fireSeq = 0;
 
 let ammo = 24;
 let reloading = false;
@@ -320,6 +567,184 @@ let hudAcc = 0;
 const prevTankPos = new THREE.Vector3();
 const tmpVec = new THREE.Vector3();
 const tmpVec2 = new THREE.Vector3();
+
+// ---- “鼠标指哪打哪”瞄准解算 ----
+const aimRaycaster = new THREE.Raycaster();
+const aimHit = new THREE.Vector3();
+const aimPivot = new THREE.Vector3();
+const aimOrigin = new THREE.Vector3();
+const aimDir = new THREE.Vector3();
+interface AimInfo {
+  picked: 'tank' | 'soldier' | 'ground' | 'sky' | null;
+  targetX: number;
+  targetZ: number;
+  yawDeg: number;
+  elevDeg: number;
+  wantRange: number;
+  clamped: boolean;
+}
+let lastAimInfo: AimInfo = { picked: null, targetX: 0, targetZ: 0, yawDeg: 0, elevDeg: 0, wantRange: 0, clamped: false };
+function wrapPi(a: number): number {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
+/** 射线与球求交，返回最近正根；无交返回 −1 */
+function raySphere(ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, cx: number, cy: number, cz: number, r: number): number {
+  const mx = ox - cx;
+  const my = oy - cy;
+  const mz = oz - cz;
+  const b = mx * dx + my * dy + mz * dz;
+  const c = mx * mx + my * my + mz * mz - r * r;
+  const disc = b * b - c;
+  if (disc < 0) return -1;
+  const s = Math.sqrt(disc);
+  const t1 = -b - s;
+  if (t1 > 0) return t1;
+  const t2 = -b + s;
+  return t2 > 0 ? t2 : -1;
+}
+/** 鼠标位置 → 拾取目标（敌坦/步兵优先，其次地面交点）→ 炮塔方位 + 弹道仰角（限位内精确命中） */
+function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimInfo, 'yawDeg' | 'elevDeg'> } {
+  aimRaycaster.setFromCamera(pointerNdc, camera);
+  const ray = aimRaycaster.ray;
+  const ox = ray.origin.x;
+  const oy = ray.origin.y;
+  const oz = ray.origin.z;
+  const rdx = ray.direction.x;
+  const rdy = ray.direction.y;
+  const rdz = ray.direction.z;
+  const groundT = rdy < -1e-4 ? oy / -rdy : Infinity;
+
+  // 1) 光标指向敌军单位时直接锁定其地面中心（敌坦 / 步兵）
+  let bestT = Infinity;
+  let picked: AimInfo['picked'] = null;
+  let tx = 0;
+  let tz = 0;
+  let bestVx = 0;
+  let bestVz = 0;
+  let pickedTank = false;
+  const testTargets = (list: Array<{ x: number; z: number; y: number; r: number; vx?: number; vz?: number }>, kind: 'tank' | 'soldier'): void => {
+    for (const e of list) {
+      const th = raySphere(ox, oy, oz, rdx, rdy, rdz, e.x, e.y, e.z, e.r);
+      if (th > 0 && th < bestT && th <= groundT + 0.05) {
+        bestT = th;
+        picked = kind;
+        pickedTank = kind === 'tank';
+        tx = e.x;
+        tz = e.z;
+        bestVx = e.vx ?? 0;
+        bestVz = e.vz ?? 0;
+      }
+    }
+  };
+  if (enemyTanks) testTargets(enemyTanks.getAimTargets(), 'tank');
+  if (soldiers) testTargets(soldiers.getAimTargets(), 'soldier');
+
+  // 2) 未指向敌军：取光标射线与地面 y=0 的交点；地平线以上则沿水平投影取最大射程点
+  if (!picked) {
+    if (groundT < Infinity) {
+      aimHit.copy(ray.origin).addScaledVector(ray.direction, groundT);
+      tx = aimHit.x;
+      tz = aimHit.z;
+      picked = 'ground';
+    } else {
+      let hx = rdx;
+      let hz = rdz;
+      const hl = Math.hypot(hx, hz);
+      if (hl < 1e-4) {
+        const f = t.yaw + t.turretYawAngle;
+        hx = Math.sin(f);
+        hz = Math.cos(f);
+      } else {
+        hx /= hl;
+        hz /= hl;
+      }
+      tx = t.root.position.x + hx * AIM_MAX_RANGE;
+      tz = t.root.position.z + hz * AIM_MAX_RANGE;
+      picked = 'sky';
+    }
+  }
+
+  // 3) 以实际炮口为起点：对给定瞄准点反解 炮塔方位（限位 ±135°）+ 弹道仰角（限位 −8°…+22°）
+  const muzzle = t.getMuzzle();
+  aimOrigin.copy(muzzle.origin);
+  t.getTurretWorldPos(aimPivot);
+  const eLo = -MOUSE_ELEV_DOWN;
+  const eHi = MOUSE_ELEV_UP;
+  const solveFor = (px: number, pz: number) => {
+    const ddx = px - aimPivot.x;
+    const ddz = pz - aimPivot.z;
+    let dist = Math.hypot(ddx, ddz);
+    if (dist < 1) dist = 1;
+    if (dist > AIM_MAX_RANGE) dist = AIM_MAX_RANGE;
+    const desiredWorldYaw = Math.atan2(ddx, ddz);
+    const relRaw = wrapPi(desiredWorldYaw - t.yaw);
+    const yawClamped = Math.abs(relRaw) > MOUSE_YAW_LIMIT + 1e-4;
+    const relYaw = Math.max(-MOUSE_YAW_LIMIT, Math.min(MOUSE_YAW_LIMIT, relRaw));
+    const worldYaw = t.yaw + relYaw;
+    const dirX = Math.sin(worldYaw);
+    const dirZ = Math.cos(worldYaw);
+    // 方位限位后，落点投影到限位边界方向上的同距离点
+    const targetX = aimPivot.x + dirX * dist;
+    const targetZ = aimPivot.z + dirZ * dist;
+    const wantRange = Math.max(4, Math.hypot(targetX - aimOrigin.x, targetZ - aimOrigin.z));
+    const rangeFor = (elev: number): number => {
+      const ce = Math.cos(elev);
+      aimDir.set(dirX * ce, Math.sin(elev), dirZ * ce);
+      // 零分配射程解算（不构造落点 Vector3 / 不写入结果对象），单次仰角二分成本降约 2/3
+      return predictImpactRange(aimOrigin, aimDir);
+    };
+    const rLo = rangeFor(eLo);
+    const rHi = rangeFor(eHi);
+    let elev: number;
+    let elevClamped = false;
+    if (wantRange <= rLo) {
+      elev = eLo;
+      elevClamped = true;
+    } else if (wantRange >= rHi) {
+      elev = eHi;
+      elevClamped = true;
+    } else {
+      // 低伸弹道：射程随仰角单调递增，16 次二分（仰角精度约 0.0005°）
+      let a = eLo;
+      let b = eHi;
+      for (let i = 0; i < 16; i++) {
+        const m = (a + b) * 0.5;
+        if (rangeFor(m) < wantRange) a = m;
+        else b = m;
+      }
+      elev = (a + b) * 0.5;
+    }
+    return {
+      yaw: relYaw,
+      elev,
+      targetX,
+      targetZ,
+      wantRange,
+      dirX,
+      dirZ,
+      clamped: yawClamped || elevClamped,
+    };
+  };
+  let sol = solveFor(tx, tz);
+
+  // 4) 移动敌坦提前量：按当前解算飞行时间迭代 2 次，把落点前移到弹着时刻的敌坦位置
+  if (pickedTank && (bestVx !== 0 || bestVz !== 0)) {
+    for (let it = 0; it < 2; it++) {
+      const ce = Math.cos(sol.elev);
+      aimDir.set(sol.dirX * ce, Math.sin(sol.elev), sol.dirZ * ce);
+      const probe = predictImpact(aimOrigin, aimDir);
+      const tof = probe ? probe.tof : 0;
+      sol = solveFor(tx + bestVx * tof, tz + bestVz * tof);
+    }
+  }
+  return {
+    yaw: sol.yaw,
+    elev: sol.elev,
+    info: { picked, targetX: sol.targetX, targetZ: sol.targetZ, wantRange: sol.wantRange, clamped: sol.clamped },
+  };
+}
 let toastTimer = 0;
 
 // 玩家装甲 / 主动防御 / RCWS 自动索敌状态
@@ -633,7 +1058,9 @@ function updateWeapons(dtSim: number): void {
 // ---------------------------------------------------------------------------
 // 开火 / 装填 / 姿态 / 开关
 // ---------------------------------------------------------------------------
-async function fireMain(): Promise<void> {
+// 主炮开火：**同步出膛**。本地先用与 Rust 服务端完全一致的 240 Hz 半隐式欧拉弹道立即生成弹丸/曳光/落点回调，
+// 不等任何网络往返；Rust `/api/fire` 仅作后台权威遥测回填（刷新火控记录面板与 HUD 读数），不再控制可视弹丸。
+function fireMain(): void {
   if (!tank) return;
   if (disabledTimer > 0) {
     showToast('车辆瘫痪中…');
@@ -653,24 +1080,20 @@ async function fireMain(): Promise<void> {
   const m = tank.getMuzzle();
   const origin: Vec3 = [m.origin.x, m.origin.y, m.origin.z];
   const dir: Vec3 = [m.dir.x, m.dir.y, m.dir.z];
+  const req = { origin, dir, muzzle_velocity: 260 };
+  const seq = ++fireSeq;
+
+  // 0 帧延迟：同一调用栈内完成 炮口闪光 / 音效 / 后坐 / 弹道解算 / 弹丸发射 / HUD 更新
   effects.muzzleFlash(m.origin, m.dir);
   sound.play('cannon', { gain: 1.1, rate: 0.97 + Math.random() * 0.06 });
   tank.triggerRecoil();
-  updateHud();
 
-  let sol: FireSolution;
-  let usedBackend = true;
-  try {
-    sol = await apiFire({ origin, dir, muzzle_velocity: 260 });
-    backendOnline = true;
-  } catch {
-    sol = localFallbackFire({ origin, dir, muzzle_velocity: 260 });
-    usedBackend = false;
-    backendOnline = false;
-    setBackendPill();
-  }
-  sol.fallback = !usedBackend;
-  effects.spawnShot(sol, {
+  const solLocal = localFallbackFire(req);
+  solLocal.fallback = false;
+  // 在 Rust 回填前，若后端已知在线则按在线样式显示（求解器名待回填为 rust-euler-240Hz）
+  if (backendOnline) solLocal.solver = 'euler-240Hz';
+
+  effects.spawnShot(solLocal, {
     kind: 'player',
     autoExplode: true,
     onImpact: (impact) => {
@@ -684,20 +1107,55 @@ async function fireMain(): Promise<void> {
       if (infKilled > 0) showToast(`主炮覆盖 · 歼灭步兵 ×${infKilled}`, 1400);
     },
   });
-  lastShotView = { ...sol, backend: usedBackend };
+  lastShotView = { ...solLocal, backend: backendOnline };
+  const localId = solLocal.shot_id;
   localShots.unshift({
-    id: sol.shot_id,
+    id: localId,
     at: Date.now() / 1000,
-    range: sol.range,
-    tof: sol.time_of_flight,
-    apex: sol.apex,
-    speed: sol.muzzle_velocity,
-    impact: sol.impact,
+    range: solLocal.range,
+    tof: solLocal.time_of_flight,
+    apex: solLocal.apex,
+    speed: solLocal.muzzle_velocity,
+    impact: solLocal.impact,
   });
   localShots = localShots.slice(0, 12);
   renderShotList(localShots);
-  if (backendOnline) void refreshShotList();
   updateHud();
+
+  // 后台权威回填（不阻塞画面；只采纳仍在场的最新一次射击，避免旧响应覆盖新射击）
+  apiFire(req)
+    .then((sol) => {
+      backendOnline = true;
+      sol.fallback = false;
+      if (seq === fireSeq) {
+        lastShotView = { ...sol, backend: true };
+        // HUD 显示用 Rust 权威解算；可视弹丸仍由同步本地解算驱动（同一物理模型，落点差 <0.1 m）
+        updateHud();
+      }
+      // 用服务端 shot_id 替换本地占位记录
+      const entry = {
+        id: sol.shot_id,
+        at: Date.now() / 1000,
+        range: sol.range,
+        tof: sol.time_of_flight,
+        apex: sol.apex,
+        speed: sol.muzzle_velocity,
+        impact: sol.impact,
+      };
+      const idx = localShots.findIndex((s) => s.id === localId);
+      if (idx >= 0) localShots[idx] = entry;
+      else localShots.unshift(entry);
+      localShots = localShots.slice(0, 12);
+      renderShotList(localShots);
+      void refreshShotList();
+    })
+    .catch(() => {
+      if (backendOnline) {
+        backendOnline = false;
+        setBackendPill();
+        updateHud();
+      }
+    });
 }
 
 function mgBurst(): void {
@@ -772,6 +1230,7 @@ function resetCamera(): void {
   camera.position.set(base.x + tmpVec.x, CAM_BEHIND_OFFSET.y, base.z + tmpVec.z);
   controls.target.set(base.x, CAM_TARGET_Y, base.z);
   controls.update();
+  aimDirty = true;
   showToast('视角已复位（车后视角）');
 }
 
@@ -788,10 +1247,18 @@ window.addEventListener('pointerdown', unlockAudio, { capture: true });
 window.addEventListener('keydown', unlockAudio, { capture: true });
 
 window.addEventListener('keydown', (e) => {
+  // 画质面板内输入控件（滑块/下拉框）保留原生键盘行为，避免方向键/空格误触发驾驶或开火
+  const tgt = e.target as HTMLElement | null;
+  if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'SELECT' || tgt.tagName === 'TEXTAREA')) {
+    if (e.code === 'Escape') tgt.blur();
+    return;
+  }
   if (DRIVE_CODES.has(e.code)) e.preventDefault();
   if (e.repeat) return;
   keys.add(e.code);
+  if (e.code === 'Escape' && isQualityPanelOpen()) { toggleQualityPanel(false); return; }
   if (e.code === 'Space') void fireMain();
+  else if (e.code === 'KeyP') toggleQualityPanel();
   else if (e.code === 'KeyX') toggleDeploy();
   else if (e.code === 'KeyG') reload();
   else if (e.code === 'KeyR') resetCamera();
@@ -810,6 +1277,7 @@ window.addEventListener('blur', () => {
 
 // 指针：鼠标位置直接控炮；左/右键拖动都交给 OrbitControls 绕坦克旋转视角（禁平移）；左键轻点开火
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('wheel', () => { aimDirty = true; }, { passive: true });
 canvas.addEventListener('pointermove', (e) => {
   pointerInside = true;
   pointerClient.x = e.clientX;
@@ -817,6 +1285,7 @@ canvas.addEventListener('pointermove', (e) => {
   pointerNdc.x = (e.clientX / window.innerWidth) * 2 - 1;
   pointerNdc.y = -(e.clientY / window.innerHeight) * 2 + 1;
   aimOverride = false;
+  aimDirty = true;
   if (pointerDragging && Math.hypot(e.clientX - dragDownPos.x, e.clientY - dragDownPos.y) > 6) pointerMoved = true;
 });
 canvas.addEventListener('pointerleave', () => {
@@ -833,6 +1302,7 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 window.addEventListener('pointerup', (e) => {
   viewDragging = false;
+  aimDirty = true;
   reticleEl.classList.remove('locked');
   aimReadout.classList.remove('locked');
   if (e.button !== 0 || !pointerDragging) return;
@@ -878,6 +1348,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
     else if (act === 'aps') toggleAps();
     else if (act === 'auto') toggleRcwsAuto();
     else if (act === 'sound') toggleSound();
+    else if (act === 'quality') toggleQualityPanel();
     else if (act === 'reset') {
       const now = performance.now();
       if (now - lastResetAt > 400) {
@@ -894,19 +1365,51 @@ document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
 const clock = new THREE.Clock();
 let started = false;
 
+// 性能统计（帧间隔真实墙钟计时，不受 dt 上限影响）——仅用于显示/调试，**不参与任何画质自动调整**
+let perfFrames = 0;
+let perfWallAcc = 0; // 秒
+let perfEmaMs = 16.7;
+let perfFps = 0;
+let lastFrameStamp = 0;
+
+// 准星 DOM 写入缓存：位置/文案无变化时不触碰样式与布局
+let retX = NaN, retY = NaN, retShow: boolean | null = null, retLocked: boolean | null = null, retText = '';
+
 function updateReticleDom(): void {
   const show = pointerInside;
-  reticleEl.classList.toggle('visible', show);
-  aimReadout.classList.toggle('visible', show);
-  reticleEl.style.transform = `translate3d(${pointerClient.x}px, ${pointerClient.y}px, 0)`;
-  aimReadout.style.transform = `translate3d(${pointerClient.x}px, ${pointerClient.y}px, 0)`;
+  if (show !== retShow) {
+    retShow = show;
+    reticleEl.classList.toggle('visible', show);
+    aimReadout.classList.toggle('visible', show);
+  }
+  if (pointerClient.x !== retX || pointerClient.y !== retY) {
+    retX = pointerClient.x;
+    retY = pointerClient.y;
+    const tf = `translate3d(${retX}px, ${retY}px, 0)`;
+    reticleEl.style.transform = tf;
+    aimReadout.style.transform = tf;
+  }
+  if (viewDragging !== retLocked) {
+    retLocked = viewDragging;
+    reticleEl.classList.toggle('locked', viewDragging);
+    aimReadout.classList.toggle('locked', viewDragging);
+  }
   if (tank) {
+    let text: string;
     if (viewDragging) {
-      aimReadout.textContent = '视角旋转中 · 炮管锁定';
+      text = '视角旋转中 · 炮管锁定';
     } else {
       const yawDeg = (tank.mouseAimYaw * 180) / Math.PI;
       const elevDeg = (tank.mouseAimElev * 180) / Math.PI;
-      aimReadout.textContent = `炮塔 ${yawDeg >= 0 ? '+' : ''}${yawDeg.toFixed(0)}° · 仰角 ${elevDeg >= 0 ? '+' : ''}${elevDeg.toFixed(1)}°`;
+      let tail = lastPrediction ? ` · 落点 ${lastPrediction.range.toFixed(0)} m` : '';
+      if (lastAimInfo.picked === 'tank') tail = ' · 锁定 敌坦';
+      else if (lastAimInfo.picked === 'soldier') tail = ' · 锁定 步兵';
+      if (lastAimInfo.clamped) tail += ' · 限位';
+      text = `炮塔 ${yawDeg >= 0 ? '+' : ''}${yawDeg.toFixed(0)}° · 仰角 ${elevDeg >= 0 ? '+' : ''}${elevDeg.toFixed(1)}°${tail}`;
+    }
+    if (text !== retText) {
+      retText = text;
+      aimReadout.textContent = text;
     }
   }
 }
@@ -914,6 +1417,16 @@ function updateReticleDom(): void {
 function frame(): void {
   requestAnimationFrame(frame);
   if (!started) return;
+  const nowStamp = performance.now();
+  const wallMs = lastFrameStamp > 0 ? Math.min(2000, nowStamp - lastFrameStamp) : 0;
+  lastFrameStamp = nowStamp;
+  if (wallMs > 0) {
+    perfEmaMs = perfEmaMs * 0.88 + wallMs * 0.12;
+    perfFps = 1000 / Math.max(1e-3, perfEmaMs);
+    perfFrames++;
+    perfWallAcc += wallMs / 1000;
+    // 注意：此处不做也不允许做任何自动画质/分辨率降档——画质只由用户在画质菜单手动设定
+  }
   const rawDt = Math.min(0.4, clock.getDelta());
   const dt = Math.min(0.05, rawDt);
   const steps = Math.max(1, Math.min(8, Math.ceil(rawDt / 0.05)));
@@ -936,16 +1449,25 @@ function frame(): void {
   }
 
   if (tank) {
-    // 鼠标直接操炮（水平 → 炮塔方位，垂直 → 火炮仰角并限制在 −8°…+22°；拖动旋转视角时不改变炮口指向）
+    // 鼠标指哪打哪：光标射线拾取敌军或地面落点 → 炮塔方位（±135°）+ 仰角（+22°…−8°）按 240 Hz 弹道自动反解，
+// 落点指示器按实际炮口位姿实时显示弹着点；拖动旋转视角时冻结瞄准，不改变炮口指向
     if (!aimOverride) {
+      aimAccum += rawDt;
       if (pointerInside && !viewDragging) {
-        const nx = Math.max(-1, Math.min(1, pointerNdc.x / 0.85));
-        const nyUp = Math.max(0, Math.min(1, pointerNdc.y / 0.8));
-        const nyDn = Math.max(-1, Math.min(0, pointerNdc.y / 0.8));
-        tank.mouseAimEnabled = true;
-        // 鼠标右移 (nx > 0) → 炮塔转向车体右侧（rotation.y 负方向，驾驶员视角顺时针）
-        tank.mouseAimYaw = -nx * MOUSE_YAW_LIMIT;
-        tank.mouseAimElev = nyUp * MOUSE_ELEV_UP + nyDn * MOUSE_ELEV_DOWN;
+        // 鼠标移动/滚轮时立即重解；静止时降到 30 Hz（原每帧 60–240 Hz 全量二分）
+        if (aimDirty || aimAccum >= 1 / 30) {
+          aimDirty = false;
+          aimAccum = 0;
+          const solved = solveMouseAim(tank);
+          tank.mouseAimEnabled = true;
+          tank.mouseAimYaw = solved.yaw;
+          tank.mouseAimElev = solved.elev;
+          lastAimInfo = {
+            ...solved.info,
+            yawDeg: (solved.yaw * 180) / Math.PI,
+            elevDeg: (solved.elev * 180) / Math.PI,
+          };
+        }
       } else if (!tank.mouseAimEnabled) {
         // 尚未移动鼠标：默认瞄准正前方 320 m 地面（远距离演示弹道）
         const fx = Math.sin(tank.yaw + tank.turretYawAngle);
@@ -978,17 +1500,26 @@ function frame(): void {
       }
     }
 
-    // 低帧率时子步进，保证模拟速度仍接近实时
-    if (!simFrozen) for (let s = 0; s < steps; s++) {
-      tank.update(dt, input);
-      if (soldiers) soldiers.update(dt, tank, camera.position);
-      if (enemyTanks) enemyTanks.update(dt, tank, camera.position);
-      if (aps && enemyTanks) {
-        const got = aps.update(dt, enemyTanks.getThreats());
-        if (got) {
-          showToast('主动防御 APS · 拦截成功', 1200);
+    if (!simFrozen) {
+      // 玩家单车物理：20 Hz 子步（最多 8 步），随后同步一次世界矩阵供炮口/指示器/武器使用
+      for (let s = 0; s < steps; s++) tank.update(dt, input);
+      tank.syncWorld();
+      // 步兵 / 敌坦 / APS：低帧率时最多拆成 2 个子步，不再随玩家子步数（最多 8）成倍重复执行；
+      // 步兵传入 camera 以启用视锥显隐（画外步兵跳过骨骼动画与持枪姿态更新，AI 照常推进）
+      const wSteps = Math.min(steps, 2);
+      const wdt = dtSim / wSteps;
+      for (let s = 0; s < wSteps; s++) {
+        if (soldiers) soldiers.update(wdt, tank, camera);
+        if (enemyTanks) enemyTanks.update(wdt, tank, camera.position);
+        if (aps && enemyTanks) {
+          const got = aps.update(wdt, enemyTanks.getThreats());
+          if (got) {
+            showToast('主动防御 APS · 拦截成功', 1200);
+          }
         }
       }
+    } else {
+      tank.syncWorld();
     }
     updateWeapons(dtSim);
 
@@ -1010,34 +1541,35 @@ function frame(): void {
     // 履带扬尘
     const motionAmt = Math.min(1, Math.abs(tank.speed) / 3.6) + Math.abs(tank.yawRate) / 1.4;
     if (motionAmt > 0.12) {
-      dustAcc += dtSim * (6 + motionAmt * 15);
+      dustAcc += dtSim * (6 + motionAmt * 15) * quality.fxDensity;
       while (dustAcc >= 1) {
         dustAcc -= 1;
         const sideSign = Math.random() > 0.5 ? 1 : -1;
-        const local = new THREE.Vector3(sideSign * (0.85 + Math.random() * 0.15), 0.14, -3.0 - Math.random() * 0.8);
-        const world = tank.root.localToWorld(local.clone());
-        const velLocal = new THREE.Vector3(sideSign * 0.4, 0.9 + Math.random() * 0.8, -1.2 - Math.random() * 1.4);
-        const velW = velLocal.applyQuaternion(tank.root.quaternion);
+        const world = tank.root.localToWorld(tmpVec.set(sideSign * (0.85 + Math.random() * 0.15), 0.14, -3.0 - Math.random() * 0.8));
+        const velW = tmpVec2.set(sideSign * 0.4, 0.9 + Math.random() * 0.8, -1.2 - Math.random() * 1.4).applyQuaternion(tank.root.quaternion);
         effects.dust(world, velW, 0.75 + Math.random() * 0.7);
       }
     } else {
       dustAcc = 0;
     }
 
-    // 尾部散热：空气热浪粒子 + 屏幕空间折射扰动
-    const heatIntensity = 0.58 + Math.min(0.42, Math.abs(tank.speed) / 6.2 * 0.3 + Math.abs(input.throttle) * 0.12);
-    const exhaustWorld = tank.root.localToWorld(tmpVec2.set(0, 1.9, -3.2));
-    heatPass.updateSource(exhaustWorld, camera, tank.time, heatIntensity);
-    heatAcc += dtSim * (12 + heatIntensity * 20);
-    let heatGuard = 0;
-    while (heatAcc >= 1 && heatGuard < 12) {
-      heatGuard++;
-      heatAcc -= 1;
-      const sideSign = Math.random() > 0.5 ? 1 : -1;
-      const p = tank.root.localToWorld(new THREE.Vector3(sideSign * (0.3 + Math.random() * 0.55), 1.58 + Math.random() * 0.1, -2.7 - Math.random() * 0.55));
-      const vl = new THREE.Vector3((Math.random() - 0.5) * 0.4 + sideSign * 0.12, 1.3 + Math.random() * 1.1, -0.8 - Math.random() * 0.7);
-      const vw = vl.applyQuaternion(tank.root.quaternion);
-      effects.heatPuff(p, vw, 0.7 + Math.random() * 0.55);
+    // 尾部散热：空气热浪粒子 + 屏幕空间折射扰动（可在画质菜单手动关闭）
+    if (quality.heat) {
+      const heatIntensity = 0.58 + Math.min(0.42, Math.abs(tank.speed) / 6.2 * 0.3 + Math.abs(input.throttle) * 0.12);
+      const exhaustWorld = tank.root.localToWorld(tmpVec2.set(0, 1.9, -3.2));
+      heatPass.updateSource(exhaustWorld, camera, tank.time, heatIntensity);
+      heatAcc += dtSim * (12 + heatIntensity * 20) * quality.fxDensity;
+      let heatGuard = 0;
+      while (heatAcc >= 1 && heatGuard < 18) {
+        heatGuard++;
+        heatAcc -= 1;
+        const sideSign = Math.random() > 0.5 ? 1 : -1;
+        const p = tank.root.localToWorld(tmpVec.set(sideSign * (0.3 + Math.random() * 0.55), 1.58 + Math.random() * 0.1, -2.7 - Math.random() * 0.55));
+        const vw = tmpVec2.set((Math.random() - 0.5) * 0.4 + sideSign * 0.12, 1.3 + Math.random() * 1.1, -0.8 - Math.random() * 0.7).applyQuaternion(tank.root.quaternion);
+        effects.heatPuff(p, vw, 0.7 + Math.random() * 0.55);
+      }
+    } else {
+      heatAcc = 0;
     }
   }
 
@@ -1058,7 +1590,7 @@ function frame(): void {
 
   sky.position.copy(camera.position);
 
-  // 指示器：炮口瞄准准星 + 预测弹药落点（与 Rust 弹道同模型）
+  // 指示器：仅保留弹道落点指示器（橙色落点环 + 脉冲环 + 图钉 + 标线，由实际炮口位姿按 240 Hz 弹道实时预测）
   if (tank && indicators) {
     lastPrediction = indicators.update(dt, tank.getMuzzle(), camera);
   }
@@ -1071,6 +1603,8 @@ function frame(): void {
     updateHud();
   }
 
+  // 统计整帧（主场景 + 阴影 + 泛光 + 热浪 + 输出）的 draw call / 三角形数
+  renderer.info.reset();
   composer.render();
 }
 
@@ -1112,6 +1646,7 @@ async function boot(): Promise<void> {
     });
     tank = new TankRig(nodes);
     scene.add(tank.root);
+    tank.syncWorld();
     indicators = new Indicators(scene);
     prevTankPos.copy(tank.root.position);
 
@@ -1134,6 +1669,10 @@ async function boot(): Promise<void> {
     });
     soldiers.spawnWave(tank.pos, tank.yaw);
     aps = new ApsSystem(effects, enemyTanks, () => tank!.root.position);
+
+    // 模型与步兵贴图全部入场后，按当前（已保存/默认）画质强制刷新各向异性、阴影、泛光、热浪与粒子密度，再预热着色器
+    appliedAniso = -1;
+    setQuality(quality, false);
 
     // 预热：先生成一套特效对象并让渲染器预编译全部着色器（含固定点光源池），开火时不再重编译
     setLoad(95, '预热特效池与着色器缓存…');
@@ -1168,6 +1707,7 @@ async function boot(): Promise<void> {
       toggleSound,
       mgBurst,
       indicator: () => indicators?.debugState ?? null,
+      aim: () => lastAimInfo,
       prediction: () =>
         lastPrediction
           ? {
@@ -1198,10 +1738,29 @@ async function boot(): Promise<void> {
       killAllInfantry: () => soldiers?.forceKillAll('debug'),
       antenna: () => tank?.getAntennaDebug() ?? null,
       heat: () => ({
-        strength: Number(heatPass.strength.toFixed(3)),
+        enabled: quality.heat,
+        strength: Number((quality.heat ? heatPass.strength : 0).toFixed(3)),
         hotspot: [Number((heatPass.uniforms.uSource.value as THREE.Vector2).x.toFixed(3)), Number((heatPass.uniforms.uSource.value as THREE.Vector2).y.toFixed(3))],
         radius: [(heatPass.uniforms.uRadius.value as THREE.Vector2).x, (heatPass.uniforms.uRadius.value as THREE.Vector2).y],
       }),
+      // 画质调试接口：读取当前画质（含生效值）、切换预设或手动修改单项，打开/关闭画质面板
+      quality: () => ({
+        ...quality,
+        effectiveAnisotropy: Math.max(1, Math.min(quality.anisotropy, MAX_ANISO)),
+        maxAnisotropy: MAX_ANISO,
+        pixelRatio: curDpr,
+        resolution: [Math.round(window.innerWidth * curDpr), Math.round(window.innerHeight * curDpr)],
+        shadowEnabled: sun.castShadow,
+        shadowMapSize: sun.castShadow ? sun.shadow.mapSize.x : 0,
+        bloomEnabled: bloom.enabled,
+        heatEnabled: heatPass.enabled,
+        fxDensityApplied: effects.density,
+        autoAdjust: false,
+        panelOpen: isQualityPanelOpen(),
+      }),
+      preset: (name: Exclude<QualityPresetName, 'custom'>) => selectQualityPreset(name),
+      setQuality: (patch: Partial<QualitySettings>) => patchQuality(patch),
+      openQuality: (on: boolean) => toggleQualityPanel(on),
       sound: () => sound.debugState(),
       programs: () => renderer.info.programs?.length ?? 0,
       freeCam: (on: boolean) => {
@@ -1221,6 +1780,41 @@ async function boot(): Promise<void> {
         triangles: renderer.info.render.triangles,
         programs: renderer.info.programs?.length ?? 0,
       }),
+      // 性能面板/自动化探针：帧率（真实墙钟 EMA）、DPR、整帧 draw call / 三角形数、常驻显存对象计数
+      perf: () => {
+        let meshes = 0;
+        let visibleMeshes = 0;
+        let skinned = 0;
+        scene.traverseVisible((o) => {
+          const me = o as THREE.Mesh;
+          if (me.isMesh) {
+            visibleMeshes++;
+            if ((me as THREE.SkinnedMesh).isSkinnedMesh) skinned++;
+          }
+        });
+        scene.traverse((o) => { if ((o as THREE.Mesh).isMesh) meshes++; });
+        return {
+          fps: Number(perfFps.toFixed(2)),
+          frameMs: Number(perfEmaMs.toFixed(1)),
+          dpr: Number(curDpr.toFixed(2)),
+          quality: quality.preset,
+          autoAdjust: false,
+          shadowEnabled: sun.castShadow,
+          shadowMapSize: sun.castShadow ? sun.shadow.mapSize.x : 0,
+          bloomEnabled: bloom.enabled,
+          heatEnabled: heatPass.enabled,
+          fxDensity: effects.density,
+          frames: perfFrames,
+          calls: renderer.info.render.calls,
+          triangles: renderer.info.render.triangles,
+          programs: renderer.info.programs?.length ?? 0,
+          meshes,
+          visibleMeshes,
+          skinned,
+          geometries: renderer.info.memory.geometries,
+          textures: renderer.info.memory.textures,
+        };
+      },
       state: () => ({
         speed: tank?.speed,
         yaw: tank?.yaw,
@@ -1236,6 +1830,7 @@ async function boot(): Promise<void> {
         camera: camera.position.toArray(),
         target: controls.target.toArray(),
         indicator: indicators?.debugState ?? null,
+        aim: lastAimInfo,
         shots: localShots.length,
         armor: Number(playerArmor.toFixed(1)),
         rcwsAuto: rcwsAutoEnabled,
@@ -1246,6 +1841,11 @@ async function boot(): Promise<void> {
         programs: renderer.info.programs?.length ?? 0,
         viewDragging,
         pointerInside,
+        dpr: curDpr,
+        fps: Number(perfFps.toFixed(1)),
+        frameMs: Number(perfEmaMs.toFixed(1)),
+        quality: quality.preset,
+        qualityPanelOpen: isQualityPanelOpen(),
       }),
       stats,
     };

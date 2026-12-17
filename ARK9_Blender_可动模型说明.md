@@ -9,6 +9,12 @@
 >
 > **v4.1 预览站交互更新**：左键/右键拖动均以坦克为中心轨道旋转（`enablePan=false`，不再平移舞台）；鼠标水平瞄准方向修正（右移 → 炮塔转向车体右侧，`rotation.y` 负方向；`Q/E` 同步）；新增青色 3D 瞄准准星 + 炮口指向线与橙色弹药落点指示器（贴地环 + 脉冲环 + 菱形图钉 + 竖直标线），按与 Rust 相同的 240 Hz 弹道模型实时预测，HUD 新增“预测落点”行。详见 13.3 / 13.5。
 >
+> **v5.4 禁止自动降低画质 + 手动画质分级菜单（最新）**：彻底移除 v5.3 的自动动态分辨率（DRS），帧率只用于显示，永不再自动改写任何画质参数（`__ARK9__.quality().autoAdjust` 恒为 `false`）。顶部状态条新增「画质 · 高/中/低/极致/自定义」chip、右下动作栏新增「画质 P」按钮（键盘 `P` 开关、`Esc` 关闭），弹出「画质设置」窗口：**4 档预设**（低 / 中 / 高（默认）/ 极致）＋ **6 项独立手动调节**（渲染分辨率倍率 0.6×–2.0× 固定像素比、阴影质量 关/1024/2048/4096、各向异性过滤 1×–16×、特效粒子密度 0.25×–1.50×、泛光 Bloom 开关、尾部空气热浪开关）；任一项改动预设变「自定义」，即时生效并持久化到 `localStorage['ark9_quality_v2']`，刷新自动恢复；模型与步兵贴图全部加载后强制刷新各向异性与阴影。无头验收（Edge 1280×720 SwiftShader）：默认「高」DPR 1.0 / 阴影 2048 / 各向异性 8×（PBR 贴图实测生效）/ Bloom 与热浪开 / 粒子 1.0×；约 1 fps 下连续运行 5.77 s（≥4 帧）全部项保持不变；切「低」后 960×540、阴影关、Bloom/热浪关、各向异性 2×、粒子 0.5×，整帧 draw call **695 → 367**；逐项自定义（DPR 1.25 → 1600×900、阴影 2048、各向异性 8×、粒子 1.40×）刷新后完整恢复；`Esc` 关闭、W 行驶、主炮同步出膛正常，控制台 0 错误。界面截图 `renders/web_preview/final_01_boot.png`（已按 v5.4 重拍，顶部「画质 · 高」chip 与动作栏「画质 P · 高」可见）、`final_06_quality_menu.png`、`final_07_quality_custom.png`。详见 14.6 与 `web/README.md` 8.4。
+>
+> **v5.3 零延迟开火 + 性能优化（上一版）**：主炮开火改为**同步出膛**——`fireMain()` 同一调用栈内用与 Rust 一致的 240 Hz 弹道本地解算并立即生成弹丸/曳光/炮口焰/后坐/HUD（同步耗时 5.1 ms，返回瞬间 `fx() = {kind:"player", elapsed:0, progress:0}`，下一帧正常推进），Rust `/api/fire` 仅后台回填权威解算（`lastShot.solver` 最终为 `rust-euler-240Hz`，射程与本地一致 313.37 m；后端离线自动回退本地且不延迟）。性能：场景 Mesh **3311 → 381**、整帧三角形 3.61M → 2.62M、常驻点光源 10 → 3、履带 592 primitive → 8 InstancedMesh、玩家静态件按材质合并、敌坦 simple 合并、特效 Sprite/Ring/Cone 全面池化、地面标线 75 → 1、关闭画布 MSAA、瞄准解算零分配并节流 30 Hz、步兵视锥剔除 + 远距隔帧动画；无头 SwiftShader 同条件 **0.4 → 1.67 fps（约 4.2×）**，boot 9053 → 8154 ms，控制台 0 错误（v5.3 曾加入 DRS 自动动态分辨率与 1024 阴影，v5.4 已移除 DRS、默认「高」阴影恢复 2048）。`final_01_boot.png` 与 `final_05_drive_fire.png` 已按 v5.3 重拍。详见 14.5 与 `web/README.md` 8.3。
+>
+> **v5.2 鼠标指哪打哪**：鼠标射线直接拾取地面点或敌军（敌坦/步兵包围球），炮塔方位（±135°）与火炮仰角（−8°…+22°）由 240 Hz 弹道模型自动反解（仰角 18 次二分、移动敌坦 2 次提前量迭代），超出限位时投影到边界并标注“限位”；落点指示器与实际弹着点一致（地面预测误差 0.16–0.28 m，Rust 实际弹着点与鼠标地面点误差 0.06 m，步兵目标 0.03 m）。场景仅保留跟随鼠标的 64 px 青色 SVG 准星 + 读数（炮塔 / 仰角 / 落点 xx m · 锁定 敌坦/步兵 · 限位）与橙色弹道落点指示器；隐藏系统光标，右键拖动视野期间炮管锁定。`final_01_boot.png` 与 `final_05_drive_fire.png` 已按新构建重拍，控制台 0 错误。详见 14.4。
+>
 > **v5 战场升级（本轮 10 项）**：默认进入场景镜头位于车后 3/4；主动防御系统 APS 自动拦截来袭炮弹；RCWS 30 mm 在 520 m 内自动索敌（仅步兵）并 4 发点射；随机三三制敌军步兵 ×9 改用 **Grab3D CC0 写实高模**（279k 三角面、头盔/战术背心、2K PBR 三通道贴图、24 骨骼）并重定向 6 段 Mixamo 步枪动画；敌军坦克 ×2 带状态机 AI（advance/hold/flank/evade/suppressed/dead）、240 Hz 弹道解法器与血条；自绘瞄准准星跟随鼠标并隐藏系统光标，右键拖动视野期间炮管锁定；开火卡顿修复（固定 10 点光源池 + `renderer.compileAsync` 预热 + 精灵泥土粒子，开火前后着色器程序数 45/45）；尾部散热空气热浪（自定义屏幕空间折射 ShaderPass + 热气流粒子）；软体天线（弹簧-阻尼弯曲，匹配行驶/转向/后坐）；程序化 WebAudio 音效。**Blender 主工程 `ARK9_MASTER.blend` 未改动**（仍为 v4 空心炮管 + 写实 PBR v2），本轮改动全部位于 Web 预览站与新增步兵资产管线。详见第 14 节与 `web/README.md` 第 8 节。
 
 > **v3 更新摘要（响应用户“建模过于方正，丢失了倾斜面等细节”的反馈）**：车体、炮塔、侧裙、重型侧甲、尾舱、炮盾、RCWS、桅杆等全部由方盒/平板改为大倾角楔形、折面与多截面放样结构，新增翼子板斜肩眉板、V 形首下楔首、三块异形首上甲、箭簇炮塔壳体、斜面陶瓷附加甲、船尾式尾舱与八角炮管护套等；**全部 69 个驱动器 / 69 个 Action 与 55 个控件保持原枢轴、原行程不变**；整车包络仍为 **11.300 × 3.600 × 2.650 m**。几何明细见第 5 节。
@@ -344,7 +350,7 @@ node .\web\scripts\verify_site.mjs                                              
 |---|---|---|
 | `W` / `S` | 前进 / 制动并倒车 | 前进 6.2 m/s（22.3 km/h）、倒车 3.4 m/s；加速、制动、转向随速度变化 |
 | `A` / `D` | 左转 / 右转（原地差速） | **方向已修正**：Three.js 中 `rotation.y` 正方向会把车头 +Z 转向 +X（驾驶员左侧），因此 `targetYawRate = −steer·(0.68 + 0.10·|v|/6.2)`；`D` 使 yaw 减小（右转）、`A` 使 yaw 增大（左转）；`vL = v + ω·0.9`、`vR = v − ω·0.9`（右转时左侧履带快、右侧慢）；履带 74 节按相位循环 `lerp/slerp`；负重轮 14 / 主动轮 2 / 诱导轮 2 / 托带轮 8 按 `v/r` 滚转；托架微幅起伏；履带扬尘粒子 |
-| 鼠标移动 | **鼠标直接调炮管角度** | 光标横向：`nx = clamp(pointerNdc.x / 0.85, −1, 1)` → `mouseAimYaw = −nx·135°`（**方向已修正**：光标右移 → 炮塔转向车体右侧/驾驶员顺时针，`rotation.y` 负方向；左移为正）；光标纵向：`nyUp = clamp(y/0.8, 0, 1) → +22°`、`nyDn = clamp(y/0.8, −1, 0) → −8°`，`elevTarget` 经 `clamp(…, ELEV_MIN, ELEV_MAX)` 限位；`TankRig.mouseAimEnabled` 为真时忽略 `aimPoint`；尚未移动鼠标时保持原落点补偿自动瞄准正前方 320 m；左/右键拖动旋转视角期间（`viewDragging`）冻结鼠标控炮，炮口指向保持不变 |
+| 鼠标移动 | **鼠标指哪打哪，自动计算弹道** | `solveMouseAim(t)`：`THREE.Raycaster.setFromCamera(pointerNdc, camera)` 生成光标射线；先与敌坦包围球（`y=1.45, r=5.6`，含速度）和步兵包围球（`y=0.95, r=1.05`）解析求交（交点须不晚于地面交点），命中则锁定该敌军地面中心，否则取射线与 `y=0` 平面交点（指向地平线以上则沿水平投影取 3100 m 远点）。`solveFor(px, pz)` 以 `tank.getTurretWorldPos()` 为方位基准，相对车体炮塔方位钳制 ±135°（越界时落点投影到同距离边界方位并标记 `clamped`）；以 `tank.getMuzzle().origin` 为起点，用 `predictImpact`（与 Rust 相同的 240 Hz 半隐式欧拉 + 二次阻力）对仰角 `−8°…+22°` 做 18 次二分使射程等于目标水平距离，过近/过远钳制并标记 `clamped`；移动敌坦用 `tof` 迭代 2 次提前量。`viewDragging` 期间不更新瞄准目标（炮管锁定）；尚未移动鼠标时保持正前方 320 m 落点补偿自动瞄准 |
 | `Q` / `E` | 手动炮塔左/右转 | 1.15 rad/s，`turretYawTarget −= manualTurret·1.15·dt`（E=+1 → yaw 减小 = 右旋；Q=左旋），`manualTimer` 0.9 s 后回到鼠标控炮（或自动瞄准） |
 | `C` / `Z` | 手动压低 / 抬高炮口 | 范围 −8°…+22°（与鼠标仰角共用同一垂直限位），0.65 rad/s |
 | `空格` / 点击场景 / 「开火」 | 主炮发射 | 炮口焰 + 烟 + 点光 + 镜头震动、`RIG_Gun_Recoil` 沿 −Z 后坐 0.32 m；`POST /api/fire`（初速 260 m/s）→ 按 `samples` 生成曳光与轨迹线，按 `time_of_flight` 飞行，落点触发爆炸（闪光/火球/黑烟/尘土/冲击波环/泥土粒子/点光/震动） |
@@ -353,7 +359,7 @@ node .\web\scripts\verify_site.mjs                                              
 | `G` / 「装填」 | 装填 | 1.6 s 后 24 发就绪 |
 | `R` / 「视角复位」 | 相机复位 | OrbitControls 相机回到车体右前 3/4；车体移动时相机与目标同步平移跟随 |
 | 左键 / 右键拖动 / 滚轮 / `H` | **绕坦克旋转视角** / 缩放 / 隐藏键位条 | `OrbitControls.enablePan = false`，`mouseButtons = { LEFT: ROTATE, MIDDLE: DOLLY, RIGHT: ROTATE }`；`controls.target` 始终锁定车体中心上方 (pos + 0, 1.25, 0) 并随车体平移，**右键拖动不会再平移舞台**；左键轻点（未移动且 < 380 ms）仍触发开火；**垂直视角限位**：`minPolarAngle = 0.10π`（18°）、`maxPolarAngle = 0.49π`（88.2°），防止翻顶与穿地；距离 4.5–170 m |
-| 指示器（`indicators.ts`） | **瞄准指示器 + 弹药落点指示器** | ① 瞄准：青色准星 Sprite（Canvas 程序化绘制：四段外弧 + 内虚线圈 + 十字刻度 + 四角菱标）位于炮口轴线前方 480 m（俯角时停在轴线与地面交点上方 0.25 m），青线从炮口指向准星，Sprite 缩放 `max(2.5, camDist·0.058)` 保持屏幕尺寸恒定；② 落点：`predictImpact(origin, dir)` 用 v0=260 m/s、g=9.81、drag=0.00018、240 Hz 半隐式欧拉、最长 40 s，与地面 y=0 线性插值求落点；贴地双层虚线环（半径 `4.2+0.011·range`，缓慢旋转）+ 扩散脉冲环 + 抬升 `0.06+0.0012·range` 防深度闪烁 + 橙色菱形悬浮图钉（`camDist·0.046` 恒定屏幕大小）+ 竖直标线；遥测面板“预测落点”显示 `range · tof` |
+| 指示器（`indicators.ts`） | **瞄准指示器 + 弹药落点指示器（仅保留鼠标准星 + 橙色落点指示器）** | ① v4.1 原 3D 青色准星精灵 + 炮口指向线已移除；鼠标瞄准指示器为跟随指针的 64 px 青色 SVG 准星（`#cursor-reticle`，隐藏系统光标）与实时读数（`#aim-readout`：`炮塔 ±x° · 仰角 ±x° · 落点 xxx m`，锁定敌军显示 `锁定 敌坦/步兵`，限位追加 `· 限位`）；② 落点：`predictImpact(origin, dir)` 用 v0=260 m/s、g=9.81、drag=0.00018、240 Hz 半隐式欧拉、最长 40 s，与地面 y=0 线性插值求落点；贴地双层虚线环（半径 `4.2+0.011·range`，缓慢旋转）+ 扩散脉冲环 + 抬升 `0.06+0.0012·range` 防深度闪烁 + 橙色菱形悬浮图钉（`camDist·0.046` 恒定屏幕大小）+ 竖直标线；遥测面板“预测落点”显示 `range · tof` |
 
 右上角状态胶囊显示 "Rust 火控在线 · v1.0.0 / 后端离线 · 本地弹道回退"；后端不可用时前端自动退回 `api.ts` 内同算法的 TS 弹道（`ts-fallback-euler-240Hz`），交互不中断。URL 加 `?fxscale=0.3` 可慢放特效（截图/演示）。
 
@@ -401,7 +407,7 @@ node .\web\scripts\verify_site.mjs                                              
 | 主动防御 APS | `aps.ts` + `main.ts`：来袭炮弹按剩余飞行时间排序，进入 42 m 或剩余 ≤0.17 s 时在弹前触发冷白脉冲空爆（`effects.apsBurst` + 点光池脉冲 + 音效），`cancelShot` 取消炮弹并让来源敌坦入 `suppressed` 倒车 3.6 s；1.7 s 冷却；默认开启，`F` 切换 |
 | RCWS 自动索敌（仅步兵） | `enemy_soldier.ts`：`pickRcwsTarget(520 m)` 只返回存活步兵，写入 `tank.rcwsTarget`；`tank.ts` 驱动 RCWS 偏航/俯仰独立指向目标胸部，4 发点射（0.075 s 间隔、0.42–0.86 命中率），击杀后转火 |
 | 敌军坦克 + AI | `enemy_tanks.ts`：`baseTankScene` 克隆玩家 GLB（必须在 `new TankRig` 前保存）并染赤红、叠加 200×48 Canvas 血条 Sprite（缩放 6.0×1.44）；2 辆（α 310 m / β 355 m）；状态机 `advance / hold / flank / evade / suppressed / dead`；`solveAimDir()` 用与弹丸模拟一致的 240 Hz 半隐式欧拉 + 二次阻力（`SHELL_V=260, G=9.81, DRAG=0.00018`）对仰角 20 次二分求低伸弹道，`fireAtPlayer()` 瞄准玩家脚下地面并迭代 3 次提前量、加散布；被重创倒车放烟反击、死亡爆炸成残骸 22 s 后随机重生 |
-| 指示器跟随鼠标 + 隐藏光标 + 右键不改变炮管 | `style.css`：`#scene { cursor: none !important }` 覆盖 OrbitControls 写入的内联 `cursor:auto`；`index.html`/`main.ts`：64 px 青色 SVG 准星 `#cursor-reticle` + `#aim-readout` 实时读数；`viewDragging` 期间冻结 `mouseAimYaw / mouseAimElev`，只让 OrbitControls 绕车旋转，松开恢复；左键轻点仍触发开火 |
+| 仅保留鼠标瞄准指示器 + 弹道落点指示器；鼠标指哪打哪；隐藏光标；右键拖动不改变炮管 | `indicators.ts`：删除 3D 瞄准准星 Sprite 与炮口指向线，仅保留橙色落点指示器（地面环/脉冲环/图钉/标线）；`main.ts`：光标射线拾取地面/敌坦/步兵包围球 → 炮塔 ±135° 与仰角 −8°…+22° 由 240 Hz 弹道二分反解（移动敌坦做提前量），越界钳制并标注“限位”；`tank.ts` 新增 `getTurretWorldPos()`，`enemy_tanks.ts` / `enemy_soldier.ts` 新增 `getAimTargets()`；`style.css`：`#scene { cursor: none !important }`；`index.html`/`main.ts`：64 px 青色 SVG 准星 `#cursor-reticle` + `#aim-readout` 读数（落点/锁定/限位）；`viewDragging` 期间冻结瞄准目标，只让 OrbitControls 绕车旋转，松开恢复；左键轻点仍触发开火 | 见 14.4：地面预测误差 0.16–0.28 m；Rust 实际弹着点与鼠标地面点误差 0.06 m；步兵目标 0.03 m 并击杀；敌坦锁定直击 100→28；近距 −8° / 方位 +135° 限位读数“限位”；拖动期间读数锁定、残余转动 ≤0.07° |
 | 修复开火卡顿 | `effects.ts`：10 盏常驻 `PointLight` 池（仅改强度/位置）；`warmup()` 在远处预演所有特效并由 `renderer.compileAsync` 预编译；原 `THREE.Points` + `PointsMaterial` 泥土粒子（运行时首次编译 `points` 程序导致卡顿）改为 26 个已预热的尘土精灵粒子；实测开火前后着色器程序 45/45、灯光 10/10 |
 | 尾部散热空气热浪 | `heatHaze.ts`：自定义 `ShaderPass` 在 Bloom 之后读取 `tDiffuse`，将尾排口世界坐标投影到屏幕 UV，椭圆羽流 + 上升湍流噪声对 UV 做色散折射扰动；主循环另从发动机甲板后部发射热气流精灵粒子；强度随车速/开火增强 |
 | 软体天线 | `tank.ts`：`ARK9_ANTENNA_L/R` 克隆几何改可弯曲网格，按车体纵向/横向加速度、偏航角加速度、速度² 后掠与风扰建立弹簧-阻尼（K=105、C=7.2、子步 ≤8 ms）求解，顶点按 t² 弯曲；主炮后坐注入冲量 |
@@ -422,3 +428,109 @@ node .\web\scripts\verify_site.mjs                                              
   - 玩家主炮在 75 m 处命中敌坦 α：HP 100 → 28，状态转 `evade`（炮塔方位收敛误差 0.0165）。
 - 交付截图（`renders/web_preview/`，1280×720）：`final_01_boot.png`、`final_02_soldier_closeup.png`、`final_03_enemy_tank_closeup.png`、`final_04_infantry_squad.png`、`final_05_drive_fire.png`。
 - 清理：临时验收/调试脚本、无头浏览器 profile、调试截图已删除；步兵源模型与许可归位至 `blender/assets/`，`build_enemy_soldier.py` 中 `GLB_SRC` 已更新为 `blender/assets/soldier-rigged.glb`。旧版 `web_01…07_*.png` 为上一轮（v4.1）截图，保留作历史记录。
+
+### 14.4 v5.2 鼠标指哪打哪（最新，取代 v5.1 的归一化位置映射）
+
+- **v5.1 历史（已废弃）**：曾用 `pointerNdc` 归一化映射（横向 ±85% → 炮塔 ±135°、纵向 ±80% → 仰角 +22°…−8°）由鼠标屏幕位置直接决定角度；该方案光标位置并不对应炮弹落点，现已被下述“射线拾取 + 弹道反解”取代。
+- **指示器**：`web/src/indicators.ts` 仅保留橙色弹道落点指示器（`impactMesh` 双层虚线圈 + `impactPulse` 扩散环 + `pinSprite` 悬浮菱形图钉 + `stemLine` 竖直标线）及 `predictImpact()`；`debugState` 为 `{ impactVisible, predRange, predTof }`；原 3D 青色瞄准准星与炮口指向线保持移除。
+- **光标射线拾取**（`main.ts` `solveMouseAim`）：`pointerInside && !viewDragging` 时用 `THREE.Raycaster.setFromCamera(pointerNdc, camera)` 生成射线：
+  - 先与敌坦包围球（`enemyTanks.getAimTargets()`：中心高 1.45 m、半径 5.6 m，含 `vx/vz`）和步兵包围球（`enemySoldiers.getAimTargets()`：中心高 0.95 m、半径 1.05 m）做解析射线-球求交（`raySphere()`，要求交点不晚于地面交点 `groundT+0.05`）；命中即锁定该敌军地面中心；
+  - 否则取射线与 `y=0` 平面交点；若射线指向地平线以上（`dir.y ≥ −1e-4`），沿水平投影取 3100 m 远点。
+- **弹道反解**（`solveFor`）：以 `tank.getTurretWorldPos()` 为方位基准计算相对车体炮塔方位，钳制在 ±135°（越界时把落点投影到同距离的边界方位并标记 `clamped`）；再以实际炮口 `tank.getMuzzle().origin` 为起点，用 `predictImpact`（与 Rust `/api/fire` 相同的 240 Hz 半隐式欧拉 + 二次阻力：v0=260 m/s、g=9.81、drag=0.00018）对仰角在 `[−8°, +22°]` 内做 18 次二分，使射程等于目标水平距离；过近或过远时钳制到 −8°/+22° 并标记 `clamped`；移动敌坦用当前解的 `tof` 迭代 2 次提前量 `(vx·tof, vz·tof)`。`viewDragging` 期间不更新瞄准目标，松开恢复。
+- **读数与调试**：`#aim-readout` 显示 `炮塔 ±x° · 仰角 ±x° · 落点 xxx m`，锁定敌军时改为 `· 锁定 敌坦/步兵`，限位追加 `· 限位`；`__ARK9__.aim()` 与 `state().aim` 返回 `{picked, targetX, targetZ, wantRange, clamped, yawDeg, elevDeg}`；`index.html` 键位提示改为“鼠标 指哪打哪（自动解算炮塔 / 仰角 / 弹道）”。
+- **无头验收**（Edge 1280×720 + SwiftShader，`?fxscale=0.3`，真实 `pointermove`；结束时临时脚本/profile 已清理）：
+  - 地面点：(480,240) 鼠标地面点 `[-0.63, 47.86]`，预测 `[-0.65, 0, 48.03]`，**误差 0.16 m**，炮塔 −0.8° / 仰角 −2.12°，读数“炮塔 -1° · 仰角 -2.1° · 落点 40 m”；(600,280) 鼠标地面点 `[-3.62, 22.67]`，预测 `[-3.39, 0, 22.5]`，**误差 0.28 m**，读数“炮塔 -9° · 仰角 -4.5° · 落点 15 m”；准星 `translate3d` 逐点跟随，`cursor = none`；
+  - 开火实测：(600,280) 对应地面点开火，Rust `rust-euler-240Hz` 返回 `impact [-3.6, 0, 22.73]`、range 15.2 m，**与鼠标地面点误差 0.06 m**、与预测误差 0.31 m；
+  - 地平线以上：(640,100) → `picked=sky`，仰角 +21.52°、预测射程 3092.7 m，读数“炮塔 -13° · 仰角 +21.5° · 落点 3093 m”；
+  - 近距限位：(400,600) 压在车体下方 → `picked=ground`、`wantRange 4 m`、`clamped=true`，炮塔方位 +135°（边界）、仰角 −8°（下限），预测 6.7 m，读数“炮塔 +135° · 仰角 -8.0° · 落点 7 m · 限位”；
+  - 锁定步兵：将目标置于屏幕中心 → `picked=soldier`，目标 `[-147.87, 199.32]`，预测 `[-147.48, 0, 199.72]`（误差 0.56 m），Rust 弹着 `[-147.85, 0, 199.34]`，**距目标 0.03 m**，存活 8→6；
+  - 锁定敌坦：`picked=tank`，目标 `[143.13, 274.94]`，预测 `[142.6, 275.2]`（误差 0.6 m），Rust 弹着 `[143.05, 274.97]`；静止时直击 HP 100→28 并触发 `evade`，另一次开火前静止、飞行中 AI 转机动只造成溅射 HP 100→74；
+  - 右键拖动视野：`viewDragging = true`、读数“视角旋转中 · 炮管锁定”、`locked = true`，瞄准目标角冻结，炮管残余转动 ≤0.002 rad（约 0.07°，收敛阈值内尾差）；控制台/pageerror 0。
+- **界面与截图**：重拍 `renders/web_preview/final_01_boot.png`（默认车后视角，光标 (556,246) → 读数“炮塔 -6° · 仰角 -2.5° · 落点 34 m”，青色准星 + 橙色图钉/标线/虚线环同框）与 `final_05_drive_fire.png`（行驶 16.4 km/h，光标 (648,218) → “炮塔 -13° · 仰角 -1.0° · 落点 77 m”，开火 `shot_id 20`、Rust range 73.737 m / TOF 0.2856 s，命中橙光与火控记录 #20 同框）。构建产物 `dist/assets/index-D3xBmb8k.js` 772.17 kB（gzip 201.51 kB）、`index-C_kwe-eU.css` 12.38 kB。
+### 14.5 v5.3 零延迟开火与性能优化（v5.3；其中 DRS 已在 v5.4 移除）
+
+本轮仅改 Web 预览站源码（`web/src/`），**Blender 主工程与 GLB 资产未改动**；改动文件：`indicators.ts`、`tank_opt.ts`（新增）、`tank.ts`、`enemy_tanks.ts`、`enemy_soldier.ts`、`effects.ts`、`main.ts`。
+
+**A. 炮弹延迟发射修复**
+
+- **根因（v5.2）**：`main.ts` 的 `async fireMain()` 先做炮口焰/音效/后坐，再 `await apiFire()`（Rust `/api/fire` 往返 + 主线程阻塞期间实测约 45 ms，低帧率时更久），拿到响应后才 `effects.spawnShot(sol)`；阻塞期间玩家弹丸/曳光尚未生成，`A.fire()` 后立即 `A.fx()` 看到的是上一条敌方炮弹。
+- **修复（v5.3）**：
+  1. `fireMain()` 改为同步函数：同一调用栈内依次完成 `effects.muzzleFlash` → `sound.play('cannon')` → `tank.triggerRecoil` → `localFallbackFire(req)`（与 Rust `solve_projectile` 完全一致的 240 Hz 半隐式欧拉 + 二次阻力）→ `effects.spawnShot(solLocal, { kind:'player', autoExplode, onImpact })` → 写入 `lastShotView / localShots / renderShotList / updateHud`；可视弹丸从生成到飞行完全不再等待网络。
+  2. 后台异步 `apiFire(req)` 仅作权威遥测回填：用递增 `fireSeq` 守卫，只采纳最新一次射击的响应来刷新 `lastShotView`（`solver: "rust-euler-240Hz"`, `backend: true`）与 HUD；将火控记录中的本地占位 `shot_id` 替换为服务端 `shot_id` 后 `refreshShotList()`；后端离线时 `.catch` 切 `backendOnline=false` 并更新顶部状态指示，保留本地解算结果。
+- **实测（无头 Edge 1280×720 + SwiftShader）**：
+  - `A.fire()` 同步调用耗时 **5.1 ms**；返回瞬间 `A.fx() = { id, kind: "player", progress: 0, elapsed: 0, exploded: false, finished: false, tof: 1.240 }`，`state().lastShot = { solver: "euler-240Hz", range: 313.37, backend: true }`；下一帧 `elapsed: 0.4, progress: 0.323`；Rust 回填后 `solver: "rust-euler-240Hz", range: 313.37, tof: 1.24, impact: [0, 0, 321.17]`（本地与 Rust 射程完全一致）。
+  - 56.6 m 目标（TOF 0.219 s，`?fxscale=0.3`）：`fire()` 立即 `fx() = { kind:"player", elapsed:0, progress:0, exploded:false, tof:0.219 }`；1 帧后 `elapsed:0.12, progress:0.548, exploded:false`（飞行中途）；Rust 回填 `rust-euler-240Hz, range 56.634, tof 0.219`；`final_05_drive_fire.png` 即在该中途帧截取（炮口焰 + 冲击波环 + 火控记录 #88 同框）。
+  - 近距（6.7 m）开火后 `exploded: true`，爆炸回调正常触发（步兵击杀 / RCWS 击杀计数继续增长）；全程控制台与 pageerror 为 0。
+
+**B. 性能优化明细**
+
+| 优化项 | 内容 | 文件 |
+|---|---|---|
+| 履带实例化 | 148 链节 × 4 材质 = 592 primitive/辆 → `InstancedMesh`（每侧 1 个，玩家共 8 个实例网格）；行驶/转向按实例矩阵滚动 | `tank.ts` |
+| 静态件按材质合并 | 玩家车体/炮塔静态网格按材质合并（仅保留 position/normal/uv，处理 indexed/non-indexed）；保留全部空 Group/动态节点、炮口标记与可动子节点 | `tank_opt.ts`, `tank.ts` |
+| 敌坦轻量化 | `new TankRig(nodes, { simple: true })`：吸收车体+轮系+履带+炮塔静态件按材质合并，跳过软体天线/裙板/轮系/悬挂；保留 `RIG_Turret_Yaw / RIG_Gun_Pitch / RIG_Gun_Recoil` 可动与炮口标记；关闭阴影 | `tank.ts`, `enemy_tanks.ts` |
+| 矩阵同步 | `getMuzzle / getTurretWorldPos / getRcwsMuzzle` 不再各自 `updateMatrixWorld(true)`；主循环/开火前统一 `tank.syncWorld()`，敌坦 `fireWithCheck` 前 `rig.syncWorld()` | `tank.ts`, `main.ts`, `enemy_tanks.ts` |
+| 灯光池缩减 | 常驻 `PointLight` 池 10 → 3（场景共 7 灯），PBR 片元点光循环显著减少 | `effects.ts` |
+| 特效对象池 | `Sprite/SpriteMaterial` 按 `tex.uuid｜blending｜depthTest` 复用；`Ring`/`Cone` 共享单位几何的 Mesh 池；`clearAll()` 与过期回收只回池、不再运行时 new/dispose | `effects.ts` |
+| 地面标线烘焙 | 75 个 `RingGeometry` Mesh + 75 材质 → 1 张 1024² CanvasTexture 的 30 m 平面（−74 draw call） | `main.ts` |
+| 渲染设置 | `antialias:false`（离屏后期 RenderTarget 下画布 MSAA 无效）；阴影贴图 2048 → 1024；敌坦/步兵 `castShadow/receiveShadow=false`；`renderer.info.autoReset=false` 每帧手动 reset 统计整帧 | `main.ts`, `enemy_tanks.ts`, `enemy_soldier.ts` |
+| 步兵渲染/动画 | 步枪 7 primitive 合并为 1 个顶点色 Mesh（9×7 → 9×1）；SkinnedMesh 关闭阴影；`update(dt, tank, camera)` 视锥整组显隐（球心 y=1.1、r=3.4；隐藏跳 mixer/poseRifle，AI 照常）；>170 m 隔帧动画；`poseRifle` 零分配 scratch；类字段复用临时向量 | `enemy_soldier.ts`, `main.ts` |
+| 模拟步进 | 玩家单车仍 20 Hz×最多 8 子步；步兵/敌坦/APS 低帧率时最多拆 2 子步（不再随玩家 8 倍重复执行） | `main.ts` |
+| 瞄准解算 | `predictImpact` 标量零分配；新增 `predictImpactRange()`；仰角二分 18 → 16；鼠标移动立即重解、静止限流 30 Hz；敌坦 `solveAimDir` 20 → 11 次二分 + sqrt，玩家静止跳过 3 轮提前量 | `indicators.ts`, `main.ts`, `enemy_tanks.ts` |
+| 动态分辨率 DRS（v5.3 曾引入） | 连续 1.5 s < 40 fps 时 DPR −0.15（最低 0.55），> 57 fps 且冷却结束升档（上限 min(devicePixelRatio,1.75)）；`__ARK9__.perf()` 暴露实测帧率/DPR/calls/三角形/显存对象计数。**v5.4 已彻底删除该逻辑并改为手动画质分级菜单（见 14.6）** | `main.ts` |
+| 其他 | 准星 DOM 写入缓存（仅变化时写 transform/textContent/class）；扬尘与热浪粒子复用 scratch 向量；天线法线每 3 次更新重算一次；履带/轮系仅运动时更新 | `main.ts`, `tank.ts` |
+
+**C. 优化前后对比（v5.3 历史记录：同一无头 Edge 1280×720 + SwiftShader，DPR=1，固定分辨率；v5.4 已移除 DRS，默认「高」恢复 2048 阴影）**
+
+| 指标 | v5.2 基线 | v5.3 | 变化 |
+|---|---|---|---|
+| `bootMs` | 9053 ms | 8154 ms | −10% |
+| 场景 Mesh 总数 / 可见 | 3311 / 3311 | **381 / 375** | **−88.5%** |
+| SkinnedMesh | 9（全不可剔除） | 9 总数 / 6 可见（视锥剔除） | 画外不渲染 |
+| 整帧三角形 | 约 3.61M | **2.62M**（含阴影/后期） | −27% |
+| 整帧 draw call | —（未手动累计） | **687**（开火帧 697） | — |
+| 着色器程序 | 45 | 48 | +3（合并后变体） |
+| 常驻点光源 | 10 | 3（总灯 7） | −70% |
+| 软件渲染帧率 | **0.4 fps**（2576.6 ms/帧，p95 4833.2 ms） | **1.67 fps**（600.6 ms/帧） | **约 4.2×** |
+| 开火出膛延迟 | `await apiFire` ≈ 45 ms 后才 spawnShot | **5.1 ms 同步调用内出膛** | 0 帧延迟 |
+| DRS（v5.3 曾引入） | 无 | 3 帧 / 9.4 s 内 DPR 1 → 0.55 | **v5.4 已移除**，改为手动菜单，永不自动降档 |
+
+**D. 功能回归（v5.3 无头实测）**
+
+- 行驶/转向：`W+D` 5 s → `speed 3.84 m/s`、`yaw 0 → −0.4618 rad`、`pos [0,0,0] → [−0.46, 0, 1.55]`、里程 1.632 m；天线顶位移 1.3644（软体弯曲正常）。
+- 鼠标瞄准/指示器：真实 `pointermove` (793.6, 504) → `picked=ground, clamped=true, yaw −135°, elev −8°`，`indicator.predRange 6.73 m` 与 `prediction.range 6.73 m` 一致，落点图钉可见。
+- 敌军与 APS：步兵 9 人 3×3 存活推进；敌坦 α/β 状态机正常（hold → suppressed / flank）；敌坦被强制连射时 APS 拦截 **2 发**（α、β 各 1），发射方进入 `suppressed`，玩家装甲 74%；RCWS 仅击杀步兵。
+- 截图（`renders/web_preview/`，1280×720，`?drs=0&fxscale=0.3` 采集）：`final_01_boot.png`（默认车后视角，光标 (556,244) → 读数“炮塔 -6° · 仰角 -2.4° · 落点 36 m”，HUD 预测 36 m · 0.14 s）；`final_05_drive_fire.png`（行驶 22.3 km/h，目标 56.6 m，读数“炮塔 -9° · 仰角 -1.5° · 落点 55 m”，HUD 预测 55 m · 0.21 s，Rust `rust-euler-240Hz` 射程 56.6 m / TOF 0.219 s / 落点 (−10.2, 79.6)，开火 1 帧后弹丸 progress 0.548 飞行中，炮口焰 + 冲击波环 + 火控记录 #88 同框）。
+- 构建产物：`dist/assets/index-Uj_zqxZL.js` 784.97 kB（gzip 205.33 kB）、`index-C_kwe-eU.css` 12.38 kB；`tsc --noEmit` 0 错误。
+- 限制说明：无头 SwiftShader 为纯 CPU 软件渲染，帧率数字仅用于同条件对比，真实 GPU 浏览器可流畅运行，画质/性能取舍由用户在画质菜单中手动选择（不再自动降档，见 14.6）；步兵 27.9 万三角写实高模为满足“禁止卡通低模”保留，仍是三角形负载主体（约 1.67M/6 名可见步兵），若需更激进降载可加显式 LOD 或减少同屏人数（本轮未做）。
+
+### 14.6 v5.4 禁止自动降低画质 + 手动画质分级菜单（最新）
+
+本轮仅改 Web 预览站（`web/index.html`、`web/src/style.css`、`web/src/main.ts`、`web/src/effects.ts`），**Blender 主工程、GLB 与贴图资产未改动**。
+
+**A. 改动明细**
+
+| 项 | 实现 |
+|---|---|
+| 彻底移除 DRS | 删除 `DRS_ENABLED / baseDpr / drsTimer / drsCooldown` 与主循环中全部按帧率自动降档/升档代码；`perfFrames / perfEmaMs / perfFps` 只用于显示与调试，不再改写任何画质参数；`?drs=0` 废弃；源码与页面无任何自动降画质路径 |
+| 入口 | 顶部 chip `#quality-chip`（「画质 · 高/中/低/极致/自定义」）、动作栏按钮「画质 P」、键盘 `P` 开关、`Esc` / `×` / 「完成」关闭；弹窗居中覆盖战场，打开时场景鼠标操作被面板遮挡不误触 |
+| 4 档预设 | 低：0.75× / 阴影关 / 各向异性 2× / 粒子 0.50× / Bloom 关 / 热浪关；中：1.0× / 1024 / 4× / 0.75× / 开 / 开；高（默认与「恢复默认（高）」）：`min(devicePixelRatio,1.5)` / 2048 / 8× / 1.0× / 开 / 开；极致：2.0× / 4096 / 16× / 1.5× / 开 / 开 |
+| 6 项独立手调 | `#q-dpr` 0.6–2.0（步进 0.05，固定，不自动变化）、`#q-shadows` 关/1024/2048/4096、`#q-aniso` 1/2/4/8/16（超出 GPU 上限的 option 禁用）、`#q-fx` 0.25–1.50（步进 0.05）、`#q-bloom`、`#q-heat`；任一改动预设变 `custom`；`range` 输入时只更新读数，`change` 才真正应用并失焦 |
+| 应用机制 | `applyPixelRatio()` 固定调用 `renderer.setPixelRatio` 并同步 `onResize`（后期 RenderTarget 跟随）；`applyShadowQuality()` 切换太阳 `castShadow` 时遍历材质 `needsUpdate=true` 一次、改变尺寸或开关时 `sun.shadow.dispose()` 下帧重建；`applyAnisotropy()` 遍历全部 Mesh 材质的 `map/normalMap/roughnessMap/metalnessMap/aoMap/emissiveMap` 写入 `anisotropy` + `needsUpdate=true`；`bloom.enabled / heatPass.enabled / effects.density` 即时切换；`boot()` 在全部模型与步兵贴图加载后 `appliedAniso=-1; setQuality(quality,false)` 强制刷新再预热着色器 |
+| 持久化 | `localStorage['ark9_quality_v2']` 存 `{preset,dpr,shadows,bloom,heat,fxDensity,anisotropy}`，`sanitizeQuality()` 范围/白名单校验，失败或损坏回退默认「高」 |
+| 热浪与粒子密度 | 仅当 `quality.heat` 为真时更新热浪羽流/热气流粒子，关闭时 `heatPass.enabled=false`、`heatAcc=0`、`heat()` 返回 `enabled:false, strength:0`；`Effects.density` + `dn(n)=max(1, round(n×clamp(density,0.25,1.5)))` 缩放炮口硝烟 7、空爆火花 20/硝烟 4、爆炸火球 5/黑烟 9/尘土 7/泥块 26，主循环扬尘与热气生成率同乘 `quality.fxDensity` |
+| 输入隔离 | 全局 `keydown` 对 `INPUT/SELECT/TEXTAREA` 聚焦直接 return（`Escape` 先失焦），在画质控件上操作不误触发空格开火/W 行驶等航天键 |
+| 调试接口 | 新增 `__ARK9__.quality()`（含 `resolution`、`effectiveAnisotropy`、`shadowEnabled/shadowMapSize`、`bloomEnabled/heatEnabled`、`fxDensityApplied`、`autoAdjust:false`、`panelOpen`）、`preset(name)`、`setQuality(patch)`、`openQuality(bool)`；`perf()/state()` 新增画质字段并移除 `baseDpr/drs` |
+
+**B. 无头验收（Edge 1280×720 + SwiftShader，新 profile；临时脚本/截图已清理）**
+
+| 检查项 | 实测 |
+|---|---|
+| 默认「高」 | `dpr=1.00`（1280×720）、阴影 2048、各向异性 8×（`M_ARK9_Armor_CeramicWhite.map.anisotropy=8`，模型/步兵入场后已刷新）、Bloom/热浪开、粒子 1.0×、`autoAdjust=false`；整帧 calls 690–695、2.62M tris |
+| 禁止自动降画质 | 约 1 fps 下持续 **5.77 s / ≥4 帧**（frames 2→6），全部画质项保持默认不变，`autoAdjust=false`、calls 仍 695 |
+| 面板与预设切换 | 真实点击 `#quality-chip` → 面板打开；真实点击「低」→ `dpr 0.75 / 960×540 / 阴影关 / Bloom 关 / 热浪关（strength 0）/ 各向异性 2×（贴图实测 2）/ 粒子 0.5×`，整帧 calls **695 → 367**、tris 2.42M→2.41M；`Esc` → 面板关闭 |
+| 单项手调 | DOM `input/change`：DPR 1.25 → 1600×900、阴影 2048、各向异性 8×（贴图实测 8）、粒子 1.40×、Bloom/热浪开 → `preset=custom`、calls≈705（含 Bloom/热浪后期通道） |
+| 「极致」参数 | `dpr 2.0 / 2560×1440 / 4096 / 16× / 1.5× / Bloom+热浪开`（读状态后立即切回「高」） |
+| 持久化 | 自定义设置后 `page.reload()`：恢复 `preset=custom`、1600×900、2048 阴影、Bloom/热浪开、粒子 1.4×、各向异性 8× |
+| 操作回归 | 关闭面板后 `W` 两帧：`speed 2.40 m/s, odo 0.66 m`；`A.fire()` 同步返回 `fx={kind:"player", elapsed:0, progress:0}`、`lastShot.solver="euler-240Hz"`；控制台 / pageerror **0** |
+| 构建与截图 | `tsc --noEmit` 0 错误；`dist/assets/index-UhGBXsy_.js` 791.18 kB（gzip 207.39 kB）、`index-DdVhOd9_.css` 15.42 kB；Rust `127.0.0.1:8787` HTTP 200 托管新 bundle；`final_01_boot.png` 已按 v5.4 重拍；新增 `renders/web_preview/final_06_quality_menu.png`（默认「高」面板）与 `final_07_quality_custom.png`（自定义 1.25× 面板 + 顶部 chip 同步）；`P` 键开面板、「恢复默认（高）」重置、「完成 ESC」关闭均回归通过 |

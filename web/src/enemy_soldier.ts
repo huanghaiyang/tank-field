@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { sound } from './audio';
 import type { Effects } from './effects';
 import type { TankRig } from './tank';
@@ -67,33 +68,62 @@ function shortestAngle(a: number): number {
   return x;
 }
 
-/** 手持步枪道具（单位：cm，挂到手部骨骼会随根缩放 0.01 → 米） */
+/** 合并步枪 7 个 primitive → 1 个带顶点色的网格（每名步兵 7 draw call → 1） */
+let rifleGeoCache: THREE.BufferGeometry | null = null;
+let rifleMatCache: THREE.MeshStandardMaterial | null = null;
 function makeRifle(): THREE.Group {
   const g = new THREE.Group();
-  const metal = new THREE.MeshStandardMaterial({ color: 0x16191c, roughness: 0.5, metalness: 0.65 });
-  const polymer = new THREE.MeshStandardMaterial({ color: 0x22261f, roughness: 0.85, metalness: 0.05 });
-  const receiver = new THREE.Mesh(new THREE.BoxGeometry(5.5, 7.5, 44), metal);
-  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(1.25, 1.25, 52, 8), metal);
-  barrel.rotation.x = Math.PI / 2;
-  barrel.position.set(0, 1.6, 44);
-  const handguard = new THREE.Mesh(new THREE.BoxGeometry(6, 6.5, 30), polymer);
-  handguard.position.set(0, 0.8, 30);
-  const stock = new THREE.Mesh(new THREE.BoxGeometry(5, 10, 18), polymer);
-  stock.position.set(0, -1.5, -30);
-  const mag = new THREE.Mesh(new THREE.BoxGeometry(4.5, 15, 9), metal);
-  mag.position.set(0, -10, 3);
-  mag.rotation.x = 0.22;
-  const grip = new THREE.Mesh(new THREE.BoxGeometry(4.5, 11, 7), polymer);
-  grip.position.set(0, -8, -12);
-  grip.rotation.x = -0.28;
-  const sight = new THREE.Mesh(new THREE.BoxGeometry(3, 4.5, 12), metal);
-  sight.position.set(0, 6.4, 4);
-  for (const m of [receiver, barrel, handguard, stock, mag, grip, sight]) {
-    m.castShadow = true;
-    g.add(m);
+  if (!rifleGeoCache) {
+    const parts: THREE.BufferGeometry[] = [];
+    const add = (geo: THREE.BufferGeometry, color: number, px: number, py: number, pz: number, rx = 0): void => {
+      const m = new THREE.Matrix4().makeRotationX(rx);
+      m.setPosition(px, py, pz);
+      geo.applyMatrix4(m);
+      const n = geo.attributes.position.count;
+      const col = new Float32Array(n * 3);
+      const c = new THREE.Color(color);
+      for (let i = 0; i < n; i++) {
+        col[i * 3] = c.r;
+        col[i * 3 + 1] = c.g;
+        col[i * 3 + 2] = c.b;
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      parts.push(geo);
+    };
+    const METAL = 0x16191c, POLY = 0x22261f;
+    add(new THREE.BoxGeometry(5.5, 7.5, 44), METAL, 0, 0, 0);
+    add(new THREE.CylinderGeometry(1.25, 1.25, 52, 8), METAL, 0, 1.6, 44, Math.PI / 2);
+    add(new THREE.BoxGeometry(6, 6.5, 30), POLY, 0, 0.8, 30);
+    add(new THREE.BoxGeometry(5, 10, 18), POLY, 0, -1.5, -30);
+    add(new THREE.BoxGeometry(4.5, 15, 9), METAL, 0, -10, 3, 0.22);
+    add(new THREE.BoxGeometry(4.5, 11, 7), POLY, 0, -8, -12, -0.28);
+    add(new THREE.BoxGeometry(3, 4.5, 12), METAL, 0, 6.4, 4);
+    const norm = parts.map((p) => (p.index ? p.toNonIndexed() : p));
+    rifleGeoCache = mergeGeometries(norm, false) ?? parts[0];
+    rifleMatCache = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.62, metalness: 0.5 });
   }
+  const mesh = new THREE.Mesh(rifleGeoCache, rifleMatCache!);
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.frustumCulled = false;
+  g.add(mesh);
   return g;
 }
+
+const _prHp = new THREE.Vector3();
+const _prFwd = new THREE.Vector3();
+const _prUp = new THREE.Vector3(0, 1, 0);
+const _prAim = new THREE.Vector3();
+const _prZ = new THREE.Vector3();
+const _prX = new THREE.Vector3();
+const _prY = new THREE.Vector3();
+const _prOrigin = new THREE.Vector3();
+const _prQ = new THREE.Quaternion();
+const _prHq = new THREE.Quaternion();
+const _prM = new THREE.Matrix4();
+const _frustum = new THREE.Frustum();
+const _projScreen = new THREE.Matrix4();
+const _sphere = new THREE.Sphere();
 
 export class EnemySoldiers {
   private scene: THREE.Scene;
@@ -112,6 +142,11 @@ export class EnemySoldiers {
   private waveRngSeed = 7741;
   private waveStartPos = new THREE.Vector3();
   private waveStartYaw = 0;
+  private frameIdx = 0;
+  private tmpChest = new THREE.Vector3();
+  private tmpMuzzle = new THREE.Vector3();
+  private tmpTarget = new THREE.Vector3();
+  private tmpDir = new THREE.Vector3();
 
   constructor(scene: THREE.Scene, gltf: GLTF, effects: Effects, callbacks: SoldierCallbacks) {
     this.scene = scene;
@@ -196,9 +231,10 @@ export class EnemySoldiers {
     model.traverse((o) => {
       const mesh = o as THREE.SkinnedMesh;
       if (!mesh.isMesh) return;
-      // 保留 GLB 自带的 2K PBR 材质（基色/金属粗糙度/法线贴图），仅开启阴影
-      mesh.castShadow = true;
+      // 保留 GLB 自带的 2K PBR 材质（基色/金属粗糙度/法线贴图）；不进入玩家阴影通道（步兵距车 200m+，在阴影相机外）
+      mesh.castShadow = false;
       mesh.receiveShadow = false;
+      // 关闭逐网格视锥剔除（骨骼包围盒不准），改为整根节点按包围球显隐（见 update）
       mesh.frustumCulled = false;
     });
     root.add(model);
@@ -378,8 +414,9 @@ export class EnemySoldiers {
     return best;
   }
 
-  /** 每帧更新 */
-  update(dt: number, tank: TankRig, cameraPos: THREE.Vector3): void {
+  /** 每帧更新；camera 可为相机（启用视锥显隐）或旧接口相机位置 Vector3 */
+  update(dt: number, tank: TankRig, camera: THREE.Camera | THREE.Vector3): void {
+    this.frameIdx++;
     const tankPos = tank.root.position;
     // 波次清空后随机重生
     if (this.aliveCount === 0) {
@@ -389,14 +426,25 @@ export class EnemySoldiers {
         this.spawnWave(tankPos, tank.yaw);
       }
     }
-    const tmpChest = new THREE.Vector3();
-    const tmpMuzzle = new THREE.Vector3();
-    const tmpTarget = new THREE.Vector3();
-    const tmpDir = new THREE.Vector3();
+    const tmpChest = this.tmpChest;
+    const tmpMuzzle = this.tmpMuzzle;
+    const tmpTarget = this.tmpTarget;
+    const tmpDir = this.tmpDir;
+    const cam = (camera as THREE.Camera).isCamera
+      ? (camera as THREE.Camera)
+      : (camera as THREE.Camera | null);
+    let haveFrustum = false;
+    if (cam && cam.projectionMatrix) {
+      cam.updateMatrixWorld();
+      _projScreen.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      _frustum.setFromProjectionMatrix(_projScreen);
+      haveFrustum = true;
+    }
 
     for (const s of this.soldiers) {
-      // 死亡：播放倒地动作，计时后隐藏，等待波次重生时清理
+      // 死亡：播放倒地动作，计时后隐藏（隐藏后彻底停止骨骼/动画更新），等待波次重生时清理
       if (!s.alive) {
+        if (!s.root.visible) continue;
         s.mixer.update(dt);
         if (s.hips) {
           s.hips.position.x = s.hipsRest.x;
@@ -406,6 +454,15 @@ export class EnemySoldiers {
         if (s.deadTimer <= 0) s.root.visible = false;
         continue;
       }
+
+      // 整组视锥剔除：屏幕外士兵不渲染、不更新骨骼动画/步枪姿态（AI 逻辑仍照常推进）
+      let visible = true;
+      if (haveFrustum) {
+        _sphere.center.set(s.pos.x, 1.1, s.pos.z);
+        _sphere.radius = 3.4;
+        visible = _frustum.intersectsSphere(_sphere);
+      }
+      s.root.visible = visible;
 
       const dx = tankPos.x - s.pos.x;
       const dz = tankPos.z - s.pos.z;
@@ -478,7 +535,9 @@ export class EnemySoldiers {
             sound.play('rifle', {
               gain: 0.55,
               rate: 0.94 + this.rnd() * 0.12,
-              distance: tmpMuzzle.distanceTo(cameraPos),
+              distance: tmpMuzzle.distanceTo(
+                (camera as THREE.Vector3).isVector3 ? (camera as THREE.Vector3) : (camera as THREE.Camera).position
+              ),
             });
             // 命中率：距离越近命中越高，对玩家造成少量装甲损伤
             const p = clamp(0.22 - dist / 1400, 0.04, 0.2);
@@ -491,13 +550,19 @@ export class EnemySoldiers {
 
       s.root.position.set(s.pos.x, 0, s.pos.z);
       s.root.rotation.y = s.yaw;
-      s.mixer.update(dt);
-      // 去除 Mixamo 根运动水平位移（原地动画 + 代码位移）
-      if (s.hips) {
-        s.hips.position.x = s.hipsRest.x;
-        s.hips.position.z = s.hipsRest.z;
+      if (visible) {
+        // 远距离（>170m）动画/持枪姿态每 2 帧更新一次（屏幕占高 <25px，肉眼无差异）
+        const far = dist > 170;
+        if (!(far && (this.frameIdx & 1) === 1)) {
+          s.mixer.update(dt);
+          // 去除 Mixamo 根运动水平位移（原地动画 + 代码位移）
+          if (s.hips) {
+            s.hips.position.x = s.hipsRest.x;
+            s.hips.position.z = s.hipsRest.z;
+          }
+          this.poseRifle(s, tankPos);
+        }
       }
-      this.poseRifle(s, tankPos);
     }
   }
 
@@ -508,28 +573,23 @@ export class EnemySoldiers {
   private poseRifle(s: Soldier, tankPos: THREE.Vector3): void {
     if (!s.rightHand) return;
     s.root.updateMatrixWorld(true);
-    const hp = s.rightHand.getWorldPosition(new THREE.Vector3());
-    const fwd = new THREE.Vector3(Math.sin(s.yaw), 0, Math.cos(s.yaw));
-    const up = new THREE.Vector3(0, 1, 0);
-    let aimDir: THREE.Vector3;
+    const hp = s.rightHand.getWorldPosition(_prHp);
     if (s.state === 'engage') {
-      aimDir = new THREE.Vector3(tankPos.x - hp.x, 1.5 - hp.y, tankPos.z - hp.z).normalize();
+      _prAim.set(tankPos.x - hp.x, 1.5 - hp.y, tankPos.z - hp.z).normalize();
     } else {
       // 行进间持枪：枪口指向斜前下方约 8°
-      aimDir = fwd.clone();
-      aimDir.y = -0.09;
-      aimDir.normalize();
+      _prAim.set(Math.sin(s.yaw), -0.09, Math.cos(s.yaw)).normalize();
     }
-    const zAxis = aimDir.clone().normalize();
-    let xAxis = new THREE.Vector3().crossVectors(up, zAxis);
+    const zAxis = _prZ.copy(_prAim).normalize();
+    const xAxis = _prX.crossVectors(_prUp, zAxis);
     if (xAxis.lengthSq() < 1e-6) xAxis.set(1, 0, 0);
     xAxis.normalize();
-    const yAxis = new THREE.Vector3().crossVectors(zAxis, xAxis).normalize();
-    const m = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
-    const qWorld = new THREE.Quaternion().setFromRotationMatrix(m);
+    const yAxis = _prY.crossVectors(zAxis, xAxis).normalize();
+    _prM.makeBasis(xAxis, yAxis, zAxis);
+    const qWorld = _prQ.setFromRotationMatrix(_prM);
     // 右手握住握把：枪身原点（机匣中心）相对手部 = 枪管方向前 12cm + 上方 7cm
-    const originWorld = hp.clone().addScaledVector(zAxis, 0.12).addScaledVector(yAxis, 0.07).addScaledVector(xAxis, -0.02);
-    const hq = s.rightHand.getWorldQuaternion(new THREE.Quaternion()).invert();
+    const originWorld = _prOrigin.copy(hp).addScaledVector(zAxis, 0.12).addScaledVector(yAxis, 0.07).addScaledVector(xAxis, -0.02);
+    const hq = s.rightHand.getWorldQuaternion(_prHq).invert();
     s.rifle.quaternion.copy(hq.multiply(qWorld));
     const localPos = s.rightHand.worldToLocal(originWorld);
     s.rifle.position.copy(localPos);
@@ -543,6 +603,16 @@ export class EnemySoldiers {
     }
     this.soldiers.length = 0;
     this.targetId = null;
+  }
+
+  /** 鼠标指向拾取：存活步兵的瞄准包围球（地面中心 x,z、球心高度 y、半径 r） */
+  getAimTargets(): Array<{ x: number; z: number; y: number; r: number }> {
+    const out: Array<{ x: number; z: number; y: number; r: number }> = [];
+    for (const s of this.soldiers) {
+      if (!s.alive) continue;
+      out.push({ x: s.pos.x, z: s.pos.z, y: 0.95, r: 1.05 });
+    }
+    return out;
   }
 
   debug(tankPos: THREE.Vector3): SoldiersDebug {

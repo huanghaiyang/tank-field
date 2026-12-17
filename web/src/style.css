@@ -221,7 +221,6 @@ kbd {
 .act-fire b { font-size: 15px; font-weight: 800; color: #1b0d04; letter-spacing: 0.1em; }
 .act-fire small { color: rgba(40, 18, 4, 0.78); font-weight: 700; }
 .act-fire:hover { border-color: #ffd2a6; }
-.act[data-action='reset'] { grid-column: 1 / -1; }
 .act.disabled { opacity: 0.45; pointer-events: none; }
 
 /* ---------- Toast ---------- */
@@ -267,3 +266,62 @@ kbd {
   .topbar { padding: 10px 12px; }
   .brand-mark { font-size: 16px; padding: 6px 8px; }
 }
+/* ---------- 画质分级菜单（全手动设定，无自动降画质） ---------- */
+.chip-quality {
+  cursor: pointer; color: #c9f2ff; border-color: rgba(88, 220, 255, 0.48);
+  background: linear-gradient(165deg, rgba(20, 48, 62, 0.82), rgba(10, 22, 32, 0.82));
+  font-weight: 600; transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.chip-quality:hover { border-color: var(--cyan); box-shadow: 0 0 14px rgba(88, 220, 255, 0.28); }
+.chip-quality.custom { color: #ffd2a6; border-color: rgba(255, 138, 60, 0.55); }
+
+.quality-panel {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  z-index: 45; width: min(430px, calc(100vw - 28px)); max-height: calc(100vh - 40px); overflow-y: auto;
+  padding: 15px 16px 14px; pointer-events: auto; cursor: default;
+  background: linear-gradient(165deg, rgba(9, 16, 25, 0.96) 0%, rgba(13, 22, 33, 0.96) 100%);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.66), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.quality-panel.hidden { display: none; }
+.quality-panel .panel-head { margin-bottom: 12px; }
+.q-close {
+  margin-left: 10px; width: 24px; height: 24px; border-radius: 7px; cursor: pointer;
+  color: #cfe2f2; font-size: 12px; line-height: 1; padding: 0;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid var(--line);
+}
+.q-close:hover { border-color: var(--line-strong); color: #fff; }
+.q-presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 12px; }
+.q-preset {
+  cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+  padding: 8px 9px; border-radius: 9px; text-align: left; color: #e8f1fa; font-family: var(--sans);
+  background: rgba(255, 255, 255, 0.045); border: 1px solid var(--line); transition: all 0.12s ease;
+}
+.q-preset b { font-size: 13px; font-weight: 700; letter-spacing: 0.04em; }
+.q-preset small { font-family: var(--mono); font-size: 9px; color: var(--muted); white-space: nowrap; }
+.q-preset:hover { border-color: var(--line-strong); }
+.q-preset.active {
+  border-color: var(--cyan); background: linear-gradient(165deg, rgba(22, 58, 76, 0.92), rgba(10, 28, 40, 0.9));
+  box-shadow: 0 0 16px rgba(88, 220, 255, 0.22);
+}
+.q-preset.active small { color: var(--cyan); }
+.q-row { padding: 8px 0; border-top: 1px dashed rgba(255, 255, 255, 0.08); }
+.q-row label { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; color: #c6d6e6; margin-bottom: 7px; }
+.q-row label b { color: var(--cyan); font-size: 12px; }
+.q-row small { display: block; margin-top: 5px; font-family: var(--mono); font-size: 10px; color: var(--muted); }
+.q-row input[type='range'] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
+.q-row.q-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.q-row.q-inline label { margin: 0; flex: 1; }
+.q-row select {
+  cursor: pointer; font-family: var(--sans); font-size: 12px; color: #eaf3fb; min-width: 128px;
+  padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line); background: rgba(14, 24, 36, 0.95);
+}
+.q-toggles { display: flex; gap: 18px; padding: 10px 0 4px; border-top: 1px dashed rgba(255, 255, 255, 0.08); }
+.q-check { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: #c6d6e6; cursor: pointer; }
+.q-check input { accent-color: var(--cyan); width: 15px; height: 15px; cursor: pointer; }
+.q-status {
+  margin-top: 10px; padding: 8px 10px; border-radius: 8px; font-family: var(--mono); font-size: 10.5px; line-height: 1.55;
+  color: #a9d9ea; background: rgba(88, 220, 255, 0.07); border: 1px solid rgba(88, 220, 255, 0.2);
+}
+.q-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 11px; }
+.q-actions .act { justify-content: center; padding: 8px 10px; }
+.act.act-primary { border-color: rgba(88, 220, 255, 0.55); background: linear-gradient(165deg, rgba(24, 64, 84, 0.92), rgba(10, 30, 44, 0.9)); }

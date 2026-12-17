@@ -89,10 +89,10 @@ function integrateShell(origin: V3, dir: V3): { samples: Vec3[]; tof: number; im
   let step = 0;
   let impact: Vec3 = [px, py, pz];
   while (t < 28) {
-    const vm = Math.hypot(vx, vy, vz);
-    vx += -DRAG * vm * vx * h;
-    vy += (-G - DRAG * vm * vy) * h;
-    vz += -DRAG * vm * vz * h;
+    const vm = Math.sqrt(vx * vx + vy * vy + vz * vz);
+    vx -= DRAG * vm * vx * h;
+    vy -= (G + DRAG * vm * vy) * h;
+    vz -= DRAG * vm * vz * h;
     const nx = px + vx * h, ny = py + vy * h, nz = pz + vz * h;
     if (ny <= 0 && py > 0) {
       const f = py / (py - ny);
@@ -118,22 +118,24 @@ function integrateShell(origin: V3, dir: V3): { samples: Vec3[]; tof: number; im
 function solveAimDir(origin: V3, target: V3): { dir: V3; elevation: number; tof: number } {
   const ox = origin.x, oy = origin.y, oz = origin.z;
   const dx = target.x - ox, dz = target.z - oz;
-  const dh = Math.hypot(dx, dz);
+  const dh = Math.sqrt(dx * dx + dz * dz);
   const az = Math.atan2(dx, dz);
+  const sa = Math.sin(az), ca = Math.cos(az);
   const h = 1 / 240;
   const heightAt = (theta: number): number => {
-    const cs = Math.cos(theta);
+    const cs = Math.cos(theta) * SHELL_V;
     let px = ox, py = oy, pz = oz;
-    let vx = cs * Math.sin(az) * SHELL_V, vy = Math.sin(theta) * SHELL_V, vz = cs * Math.cos(az) * SHELL_V;
+    let vx = cs * sa, vy = Math.sin(theta) * SHELL_V, vz = cs * ca;
     let prevD = 0;
     let t = 0;
     while (t < 10) {
-      const vm = Math.hypot(vx, vy, vz);
-      vx += -DRAG * vm * vx * h;
-      vy += (-G - DRAG * vm * vy) * h;
-      vz += -DRAG * vm * vz * h;
+      const vm = Math.sqrt(vx * vx + vy * vy + vz * vz);
+      vx -= DRAG * vm * vx * h;
+      vy -= (G + DRAG * vm * vy) * h;
+      vz -= DRAG * vm * vz * h;
       const nx = px + vx * h, ny = py + vy * h, nz = pz + vz * h;
-      const d = Math.hypot(nx - ox, nz - oz);
+      const ddx = nx - ox, ddz = nz - oz;
+      const d = Math.sqrt(ddx * ddx + ddz * ddz);
       if (d >= dh) {
         const f = (dh - prevD) / Math.max(1e-6, d - prevD);
         return py + (ny - py) * f;
@@ -146,7 +148,8 @@ function solveAimDir(origin: V3, target: V3): { dir: V3; elevation: number; tof:
     return 999;
   };
   let lo = -0.12, hi = 0.42;
-  for (let i = 0; i < 20; i++) {
+  // 敌坦炮弹自带 ±0.5° 散布，11 次二分（0.00026 rad ≈ 0.015°）已远超所需精度
+  for (let i = 0; i < 11; i++) {
     const mid = (lo + hi) * 0.5;
     if (heightAt(mid) > target.y) hi = mid;
     else lo = mid;
@@ -242,15 +245,17 @@ export class EnemyTanks {
       if (mesh.isMesh) {
         const old = mesh.material as THREE.Material;
         mesh.material = this.enemyMaterial(old);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
+        // 敌坦位于 250–450 m 外，关闭阴影投射/接收（避免合并前后进入玩家阴影通道，省大量 draw call/像素开销）
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
       }
     });
     const nodes = new Map<string, THREE.Object3D>();
     clone.traverse((o) => {
       if (o.name) nodes.set(o.name, o);
     });
-    const rig = new TankRig(nodes);
+    // 敌方 LOD：静态合并为每材质 1 网格（~1000+ draw call → ~20），仅炮塔/火炮/后坐保留运动
+    const rig = new TankRig(nodes, { simple: true });
     rig.pos.copy(pos);
     rig.yaw = Math.atan2(this.playerPos.x - pos.x, this.playerPos.z - pos.z) + (this.rnd() - 0.5) * 0.2;
     rig.root.position.copy(rig.pos);
@@ -260,6 +265,7 @@ export class EnemyTanks {
     rig.turretYawTarget = 0;
     rig.turretYawAngle = 0;
     this.scene.add(rig.root);
+    rig.syncWorld();
 
     const barData = makeBarTexture();
     const barMat = new THREE.SpriteMaterial({ map: barData.tex, transparent: true, depthWrite: false, depthTest: true });
@@ -380,10 +386,13 @@ export class EnemyTanks {
     const targetPt = new THREE.Vector3(this.playerPos.x, AIM_Y, this.playerPos.z);
     let tt = Math.max(0.2, Math.hypot(targetPt.x - ox, targetPt.z - oz) / SHELL_V);
     let solved = solveAimDir(muzzle.origin, targetPt);
-    for (let k = 0; k < 3; k++) {
-      targetPt.set(this.playerPos.x + playerVel.x * tt * lead, AIM_Y, this.playerPos.z + playerVel.z * tt * lead);
-      solved = solveAimDir(muzzle.origin, targetPt);
-      tt = Math.min(6, Math.max(0.2, solved.tof));
+    // 玩家静止时无需提前量迭代（直接省去 3 次弹道解算）
+    if (playerVel.x * playerVel.x + playerVel.z * playerVel.z > 0.01) {
+      for (let k = 0; k < 3; k++) {
+        targetPt.set(this.playerPos.x + playerVel.x * tt * lead, AIM_Y, this.playerPos.z + playerVel.z * tt * lead);
+        solved = solveAimDir(muzzle.origin, targetPt);
+        tt = Math.min(6, Math.max(0.2, solved.tof));
+      }
     }
     const dir = solved.dir.clone();
     // 随机散布：约 ±0.4–0.6°（远距离有概率打偏，给主动防御留出反应窗口）
@@ -690,7 +699,8 @@ export class EnemyTanks {
           break;
       }
 
-      // 开火判定
+      // 开火判定（先同步一次世界矩阵，getMuzzle 直接读缓存矩阵）
+      t.rig.syncWorld();
       this.fireWithCheck(t, playerVel);
       void cameraPos;
     }
@@ -712,6 +722,23 @@ export class EnemyTanks {
       sound.play('metalHit', { gain: 1.0, distance: p.distanceTo(this.camApprox()) });
       this.callbacks.onPlayerDamage(dmg, p, s.impact, 'shell');
     }
+  }
+
+  /** 鼠标指向拾取：存活敌坦的瞄准包围球（地面中心 x,z、球心高度 y、半径 r）与当前速度（供弹道提前量） */
+  getAimTargets(): Array<{ x: number; z: number; y: number; r: number; vx: number; vz: number }> {
+    const out: Array<{ x: number; z: number; y: number; r: number; vx: number; vz: number }> = [];
+    for (const t of this.tanks) {
+      if (t.state === 'dead') continue;
+      out.push({
+        x: t.rig.pos.x,
+        z: t.rig.pos.z,
+        y: 1.45,
+        r: 5.6,
+        vx: Math.sin(t.rig.yaw) * t.rig.speed,
+        vz: Math.cos(t.rig.yaw) * t.rig.speed,
+      });
+    }
+    return out;
   }
 
   debug(): {

@@ -19,38 +19,77 @@ export function predictImpact(
   g = PREVIEW_GRAVITY,
   drag = PREVIEW_DRAG
 ): BallisticPrediction | null {
-  const v = dir.clone().normalize().multiplyScalar(v0);
-  const p = origin.clone();
+  let dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
+  const k = v0 / dl;
+  let px = origin.x, py = origin.y, pz = origin.z;
+  let vx = dir.x * k, vy = dir.y * k, vz = dir.z * k;
+  const ox = px, oz = pz;
   const h = 1 / 240;
-  const maxT = 40;
   let t = 0;
-  let apex = p.y;
-  while (t < maxT) {
-    const sp = v.length();
-    // 二次阻力加速度 a = -drag·|v|·v，叠加 -g（与 server/src/main.rs 一致）
-    v.x += -drag * sp * v.x * h;
-    v.y += (-g - drag * sp * v.y) * h;
-    v.z += -drag * sp * v.z * h;
-    const nx = p.x + v.x * h;
-    const ny = p.y + v.y * h;
-    const nz = p.z + v.z * h;
-    if (ny <= 0 && p.y > 0) {
-      const f = p.y / (p.y - ny);
-      const ix = p.x + (nx - p.x) * f;
-      const iz = p.z + (nz - p.z) * f;
+  let apex = py;
+  while (t < 40) {
+    const sp = Math.sqrt(vx * vx + vy * vy + vz * vz);
+    const d = -drag * sp * h;
+    vx += d * vx;
+    vy += -g * h + d * vy;
+    vz += d * vz;
+    const nx = px + vx * h;
+    const ny = py + vy * h;
+    const nz = pz + vz * h;
+    if (ny <= 0 && py > 0) {
+      const f = py / (py - ny);
+      const ix = px + (nx - px) * f;
+      const iz = pz + (nz - pz) * f;
       return {
         impact: new THREE.Vector3(ix, 0, iz),
-        range: Math.hypot(ix - origin.x, iz - origin.z),
+        range: Math.hypot(ix - ox, iz - oz),
         tof: t + h * f,
         apex,
       };
     }
-    p.set(nx, ny, nz);
+    px = nx; py = ny; pz = nz;
     t += h;
     if (ny > apex) apex = ny;
-    if (p.y < -80) break;
+    if (py < -80) break;
   }
   return null;
+}
+
+/** 零分配射程解算（供仰角二分使用）：与 predictImpact 完全相同的物理模型，返回水平射程（无落点时 0） */
+export function predictImpactRange(
+  origin: THREE.Vector3,
+  dir: THREE.Vector3,
+  v0 = PREVIEW_MUZZLE_VELOCITY,
+  g = PREVIEW_GRAVITY,
+  drag = PREVIEW_DRAG
+): number {
+  let dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
+  const k = v0 / dl;
+  let px = origin.x, py = origin.y, pz = origin.z;
+  let vx = dir.x * k, vy = dir.y * k, vz = dir.z * k;
+  const ox = px, oz = pz;
+  const h = 1 / 240;
+  let t = 0;
+  while (t < 40) {
+    const sp = Math.sqrt(vx * vx + vy * vy + vz * vz);
+    const d = -drag * sp * h;
+    vx += d * vx;
+    vy += -g * h + d * vy;
+    vz += d * vz;
+    const nx = px + vx * h;
+    const ny = py + vy * h;
+    const nz = pz + vz * h;
+    if (ny <= 0 && py > 0) {
+      const f = py / (py - ny);
+      const ix = px + (nx - px) * f;
+      const iz = pz + (nz - pz) * f;
+      return Math.hypot(ix - ox, iz - oz);
+    }
+    px = nx; py = ny; pz = nz;
+    t += h;
+    if (py < -80) break;
+  }
+  return 0;
 }
 
 function makeCanvas(size: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -81,58 +120,7 @@ function dashedCircle(
   }
 }
 
-/** 青色 3D 瞄准准星（炮口指向指示器） */
-function makeReticleTexture(): THREE.CanvasTexture {
-  const S = 256;
-  const [c, ctx] = makeCanvas(S);
-  const cx = S / 2;
-  const cy = S / 2;
-  ctx.clearRect(0, 0, S, S);
-  // 外圈：4 段弧 + 4 个缺口
-  dashedCircle(ctx, cx, cy, 86, 4, 0.62, 5, 'rgba(95, 227, 255, 0.95)');
-  // 内细圈
-  dashedCircle(ctx, cx, cy, 54, 12, 0.4, 2.5, 'rgba(95, 227, 255, 0.55)');
-  // 十字刻度（带中心留空）
-  ctx.strokeStyle = 'rgba(160, 240, 255, 0.95)';
-  ctx.lineWidth = 5;
-  ctx.lineCap = 'round';
-  const ticks: Array<[number, number, number, number]> = [
-    [cx, cy - 110, cx, cy - 60],
-    [cx, cy + 60, cx, cy + 110],
-    [cx - 110, cy, cx - 60, cy],
-    [cx + 60, cy, cx + 110, cy],
-  ];
-  for (const [x0, y0, x1, y1] of ticks) {
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
-  }
-  // 中心点
-  ctx.fillStyle = 'rgba(210, 250, 255, 1)';
-  ctx.beginPath();
-  ctx.arc(cx, cy, 5.5, 0, Math.PI * 2);
-  ctx.fill();
-  // 四角菱形标记
-  ctx.strokeStyle = 'rgba(95, 227, 255, 0.7)';
-  ctx.lineWidth = 3;
-  for (const a of [45, 135, 225, 315]) {
-    const rad = (a * Math.PI) / 180;
-    const px = cx + Math.cos(rad) * 104;
-    const py = cy + Math.sin(rad) * 104;
-    ctx.save();
-    ctx.translate(px, py);
-    ctx.rotate(rad + Math.PI / 4);
-    ctx.strokeRect(-6, -6, 12, 12);
-    ctx.restore();
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  return tex;
-}
-
-/** 橙色地面落点标记（弹药落点指示器） */
+/** 橙色地面落点标记（弹道落点指示器） */
 function makeImpactTexture(): THREE.CanvasTexture {
   const S = 512;
   const [c, ctx] = makeCanvas(S);
@@ -242,16 +230,10 @@ function makeImpactPinTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** 场景指示器：炮口瞄准准星（青色）+ 预测弹药落点标记（橙色） */
+/** 场景指示器：仅保留预测弹药落点标记（橙色落点环 + 脉冲环 + 悬浮图钉 + 标线） */
 export class Indicators {
   private scene: THREE.Scene;
-  private reticleTex: THREE.CanvasTexture;
   private impactTex: THREE.CanvasTexture;
-
-  private aimSprite: THREE.Sprite;
-  private aimMat: THREE.SpriteMaterial;
-  private aimLine: THREE.Line;
-  private aimLineGeom: THREE.BufferGeometry;
 
   private impactGroup: THREE.Group;
   private impactMesh: THREE.Mesh;
@@ -266,46 +248,12 @@ export class Indicators {
   private stemMat: THREE.LineBasicMaterial;
 
   private time = 0;
+  private pinPos = new THREE.Vector3();
   lastPred: BallisticPrediction | null = null;
-  private lastAimPos = new THREE.Vector3();
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
-    this.reticleTex = makeReticleTexture();
     this.impactTex = makeImpactTexture();
-
-    // ---- 瞄准指示器：炮口指向准星 + 青色指向线 ----
-    this.aimMat = new THREE.SpriteMaterial({
-      map: this.reticleTex,
-      transparent: true,
-      opacity: 0.95,
-      depthTest: false,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      fog: false,
-      sizeAttenuation: true,
-    });
-    this.aimSprite = new THREE.Sprite(this.aimMat);
-    this.aimSprite.renderOrder = 40;
-    this.aimSprite.frustumCulled = false;
-    scene.add(this.aimSprite);
-
-    this.aimLineGeom = new THREE.BufferGeometry();
-    this.aimLineGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(2 * 3), 3));
-    this.aimLineGeom.setDrawRange(0, 2);
-    this.aimLine = new THREE.Line(
-      this.aimLineGeom,
-      new THREE.LineBasicMaterial({
-        color: 0x58e3ff,
-        transparent: true,
-        opacity: 0.32,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        fog: false,
-      })
-    );
-    this.aimLine.frustumCulled = false;
-    scene.add(this.aimLine);
 
     // ---- 落点指示器：贴地双层环 + 脉冲扩散环 ----
     this.impactGroup = new THREE.Group();
@@ -382,29 +330,10 @@ export class Indicators {
     scene.add(this.stemLine);
   }
 
-  /** 每帧更新：muzzle 为炮口世界位姿，camera 用于保持准星屏幕尺寸恒定 */
+  /** 每帧更新：muzzle 为炮口世界位姿，camera 用于保持落点标记屏幕尺寸适中 */
   update(dt: number, muzzle: { origin: THREE.Vector3; dir: THREE.Vector3 }, camera: THREE.Camera): BallisticPrediction | null {
     this.time += dt;
     const { origin, dir } = muzzle;
-
-    // 准星位置：沿炮口轴线前进 480 m；若炮口向下指向地面则停在轴线与地面的交点处
-    let aimDist = 480;
-    if (dir.y < -1e-4) {
-      const tg = origin.y / -dir.y;
-      if (tg > 6 && tg < aimDist) aimDist = tg;
-    }
-    this.lastAimPos.copy(origin).addScaledVector(dir, aimDist);
-    if (dir.y < -1e-4 && aimDist < 480) this.lastAimPos.y = Math.max(this.lastAimPos.y, 0.25);
-    this.aimSprite.position.copy(this.lastAimPos);
-    const camDist = camera.position.distanceTo(this.lastAimPos);
-    this.aimSprite.scale.setScalar(Math.max(2.5, camDist * 0.058));
-    this.aimMat.opacity = 0.82 + 0.14 * Math.sin(this.time * 4.2);
-    this.aimSprite.visible = true;
-
-    const arr = this.aimLineGeom.getAttribute('position') as THREE.BufferAttribute;
-    arr.setXYZ(0, origin.x, origin.y, origin.z);
-    arr.setXYZ(1, this.lastAimPos.x, this.lastAimPos.y, this.lastAimPos.z);
-    arr.needsUpdate = true;
 
     // 弹药落点预测
     const pred = predictImpact(origin, dir);
@@ -431,7 +360,7 @@ export class Indicators {
 
     // 悬浮图钉：位于落点正上方，恒定屏幕尺寸，随落点收缩脉冲
     const stemH = 5.2 + pred.range * 0.004;
-    const pinPos = new THREE.Vector3(pred.impact.x, lift + stemH, pred.impact.z);
+    const pinPos = this.pinPos.set(pred.impact.x, lift + stemH, pred.impact.z);
     const pinCamDist = camera.position.distanceTo(pinPos);
     this.pinSprite.position.copy(pinPos);
     this.pinSprite.scale.setScalar(Math.max(1.4, pinCamDist * 0.046) * (1 + 0.05 * Math.sin(this.time * 5.5)));
@@ -445,9 +374,8 @@ export class Indicators {
     return pred;
   }
 
-  get debugState(): { aimVisible: boolean; impactVisible: boolean; predRange: number | null; predTof: number | null } {
+  get debugState(): { impactVisible: boolean; predRange: number | null; predTof: number | null } {
     return {
-      aimVisible: this.aimSprite.visible,
       impactVisible: this.impactGroup.visible && this.pinSprite.visible,
       predRange: this.lastPred ? this.lastPred.range : null,
       predTof: this.lastPred ? this.lastPred.tof : null,
