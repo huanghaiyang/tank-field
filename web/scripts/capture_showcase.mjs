@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const shotDir = resolve(here, '../../_shots');
 mkdirSync(shotDir, { recursive: true });
-const URL = (process.env.ARK9_URL || 'http://127.0.0.1:8787/') + '?fxscale=0.3';
+const URL = (process.env.ARK9_URL || 'http://127.0.0.1:4173/') + '?fxscale=0.3';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const ctx = await chromium.launchPersistentContext(resolve(here, '../../_chrome_profile_pw'), {

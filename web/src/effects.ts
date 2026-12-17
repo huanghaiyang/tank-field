@@ -418,7 +418,7 @@ export class Effects {
     this.shake = Math.max(this.shake, 0.42);
   }
 
-  /** 按 Rust 返回的弹道采样点生成曳光弹 + 弹道轨迹（固定点光源池，不再动态增删灯） */
+  /** 按本地火控求解器返回的弹道采样点生成曳光弹 + 弹道轨迹（固定点光源池，不再动态增删灯） */
   spawnShot(sol: FireSolution, opts: ShotOptions = {}): number {
     const kind = opts.kind ?? 'player';
     const samples = sol.samples.map((s) => new THREE.Vector3(s[0], s[1], s[2]));

@@ -18,19 +18,27 @@ import { EnemyTanks } from './enemy_tanks';
 import { ApsSystem } from './aps';
 import { DesertLevel, DESERT_THEME, DESERT_FLAT, desertHeight } from './desert';
 import { setGroundProvider, groundAt, rayGroundT, hasRelief } from './terrain';
+import { solveFire, type FireRequest, type FireSolution, type ShotSummary, type Vec3 } from './api';
 import {
-  apiFire,
-  apiHealth,
-  apiShots,
-  apiSpec,
-  localFallbackFire,
-  type FireRequest,
-  type FireSolution,
-  type HealthInfo,
-  type ShotSummary,
-  type Vec3,
-  type VehicleSpec,
-} from './api';
+  rayObstacles,
+  setStaticColliders,
+  setDynamicSpheres,
+  clearObstacles,
+  obstacleStats,
+  pointInAny,
+  type ObstacleKind,
+} from './obstacles';
+
+// 弹道落点表面（HUD 文案）
+const HIT_KIND_LABEL: Record<string, string> = {
+  terrain: '地形',
+  shard: '棱镜晶柱',
+  wreck: '货运残骸',
+  rock: '岩石',
+  mesa: '台地',
+  ring: '环轨',
+  tank: '敌坦',
+};
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>('scene');
@@ -623,10 +631,6 @@ $('quality-chip').addEventListener('click', () => toggleQualityPanel());
 // 启动即按已保存画质应用（此时场景尚无模型贴图；boot 加载完成后会再次强制刷新各向异性）
 setQuality(quality, false);
 
-let backendOnline = false;
-let healthInfo: HealthInfo | null = null;
-let specInfo: VehicleSpec | null = null;
-
 // 战场系统
 let soldiers: EnemySoldiers | null = null;
 let enemyTanks: EnemyTanks | null = null;
@@ -651,7 +655,7 @@ let fireSeq = 0;
 let ammo = 24;
 let reloading = false;
 let fireCooldown = 0;
-let lastShotView: (FireSolution & { backend: boolean }) | null = null;
+let lastShotView: FireSolution | null = null;
 let localShots: ShotSummary[] = [];
 let shakeAmt = 0;
 let dustAcc = 0;
@@ -668,15 +672,18 @@ const aimPivot = new THREE.Vector3();
 const aimOrigin = new THREE.Vector3();
 const aimDir = new THREE.Vector3();
 interface AimInfo {
-  picked: 'tank' | 'soldier' | 'ground' | 'sky' | null;
+  picked: 'tank' | 'soldier' | 'obstacle' | 'ground' | 'sky' | null;
+  /** 瞄准点所在表面：terrain = 地形；其余为遮挡体类型（晶柱 / 残骸 / 岩石 / 台地 / 环轨 / 敌坦） */
+  hitKind: ObstacleKind | 'terrain' | null;
   targetX: number;
   targetZ: number;
+  targetY: number;
   yawDeg: number;
   elevDeg: number;
   wantRange: number;
   clamped: boolean;
 }
-let lastAimInfo: AimInfo = { picked: null, targetX: 0, targetZ: 0, yawDeg: 0, elevDeg: 0, wantRange: 0, clamped: false };
+let lastAimInfo: AimInfo = { picked: null, hitKind: null, targetX: 0, targetZ: 0, targetY: 0, yawDeg: 0, elevDeg: 0, wantRange: 0, clamped: false };
 function wrapPi(a: number): number {
   while (a > Math.PI) a -= Math.PI * 2;
   while (a < -Math.PI) a += Math.PI * 2;
@@ -697,7 +704,7 @@ function raySphere(ox: number, oy: number, oz: number, dx: number, dy: number, d
   const t2 = -b + s;
   return t2 > 0 ? t2 : -1;
 }
-/** 鼠标位置 → 拾取目标（敌坦/步兵优先，其次地面交点）→ 炮塔方位 + 弹道仰角（限位内精确命中） */
+/** 鼠标位置 → 拾取目标（敌坦/步兵 > 遮挡体表面 > 地形，取沿光标射线最近者）→ 炮塔方位 + 弹道仰角（限位内精确命中） */
 function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimInfo, 'yawDeg' | 'elevDeg'> } {
   aimRaycaster.setFromCamera(pointerNdc, camera);
   const ray = aimRaycaster.ray;
@@ -707,67 +714,94 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
   const rdx = ray.direction.x;
   const rdy = ray.direction.y;
   const rdz = ray.direction.z;
+  const maxT = AIM_MAX_RANGE + 200;
   // 光标射线与地形的交点（沙漠关卡沿沙丘高度场行进求交；试炼场为平面 y=0）；未命中返回 -1
-  const groundT = rayGroundT(ox, oy, oz, rdx, rdy, rdz, AIM_MAX_RANGE + 200);
+  const groundT = rayGroundT(ox, oy, oz, rdx, rdy, rdz, maxT);
+  // 光标射线与场景遮挡体（棱镜晶柱 / 残骸 / 岩石 / 台地 / 环轨 / 敌坦包围球）的最近交点；无命中返回 null
+  const obsHit = rayObstacles(ox, oy, oz, rdx, rdy, rdz, maxT);
+  // 所有「实体表面」中沿射线最近的距离（地形 vs 遮挡体）：敌军包围球必须在该表面之前（+容差）才有效
+  const surfT = Math.min(groundT >= 0 ? groundT : Infinity, obsHit ? obsHit.t : Infinity);
 
-  // 1) 光标指向敌军单位时直接锁定其地面中心（敌坦 / 步兵）
+  // 1) 候选：地形交点
   let bestT = Infinity;
   let picked: AimInfo['picked'] = null;
+  let hitKind: ObstacleKind | 'terrain' | null = null;
   let tx = 0;
   let tz = 0;
+  let ty = 0;
+  let hasSurfaceY = false;
   let bestVx = 0;
   let bestVz = 0;
-  let pickedTank = false;
+  if (groundT >= 0) {
+    bestT = groundT;
+    picked = 'ground';
+    hitKind = 'terrain';
+    tx = ox + rdx * groundT;
+    tz = oz + rdz * groundT;
+    ty = oy + rdy * groundT;
+  }
+  // 2) 候选：光标指向敌军单位时直接锁定其包围球（敌坦 / 步兵）
+  let targetT = Infinity;
+  let targetPicked: AimInfo['picked'] = null;
+  let targetX = 0, targetZ = 0, targetVx = 0, targetVz = 0;
   const testTargets = (list: Array<{ x: number; z: number; y: number; r: number; vx?: number; vz?: number }>, kind: 'tank' | 'soldier'): void => {
     for (const e of list) {
       const th = raySphere(ox, oy, oz, rdx, rdy, rdz, e.x, e.y, e.z, e.r);
-      if (th > 0 && th < bestT && (groundT < 0 || th <= groundT + 0.4)) {
-        bestT = th;
-        picked = kind;
-        pickedTank = kind === 'tank';
-        tx = e.x;
-        tz = e.z;
-        bestVx = e.vx ?? 0;
-        bestVz = e.vz ?? 0;
+      if (th > 0 && th < targetT && th <= surfT + 0.5) {
+        targetT = th;
+        targetPicked = kind;
+        targetX = e.x;
+        targetZ = e.z;
+        targetVx = e.vx ?? 0;
+        targetVz = e.vz ?? 0;
       }
     }
   };
   if (enemyTanks) testTargets(enemyTanks.getAimTargets(), 'tank');
   if (soldiers) testTargets(soldiers.getAimTargets(), 'soldier');
-
-  // 2) 未指向敌军：取光标射线与地面的交点（沙丘表面 / 平地 / 河床）；地平线以上则沿水平投影取最大射程点
-  if (!picked) {
-    if (groundT >= 0) {
-      aimHit.copy(ray.origin).addScaledVector(ray.direction, groundT);
-      tx = aimHit.x;
-      tz = aimHit.z;
-      picked = 'ground';
+  const pickedTank = targetPicked === 'tank';
+  if (targetPicked) {
+    picked = targetPicked;
+    tx = targetX;
+    tz = targetZ;
+    bestVx = targetVx;
+    bestVz = targetVz;
+    hasSurfaceY = false; // 敌军目标仍以其脚下地形高度为期望弹着高度（由 solveFor 内取 groundAt）
+  } else if (obsHit && obsHit.t <= bestT) {
+    // 3) 候选：遮挡体表面（瞄准点落在晶柱 / 残骸 / 岩石 / 台地 / 环轨的真实表面上，不再穿透到其后沙地）
+    picked = 'obstacle';
+    hitKind = obsHit.kind;
+    bestT = obsHit.t;
+    tx = obsHit.x;
+    tz = obsHit.z;
+    ty = obsHit.y;
+    hasSurfaceY = true;
+  } else if (!picked) {
+    // 4) 光标指向天空 / 地平线以上：沿水平投影取最大射程点
+    let hx = rdx;
+    let hz = rdz;
+    const hl = Math.hypot(hx, hz);
+    if (hl < 1e-4) {
+      const f = t.yaw + t.turretYawAngle;
+      hx = Math.sin(f);
+      hz = Math.cos(f);
     } else {
-      let hx = rdx;
-      let hz = rdz;
-      const hl = Math.hypot(hx, hz);
-      if (hl < 1e-4) {
-        const f = t.yaw + t.turretYawAngle;
-        hx = Math.sin(f);
-        hz = Math.cos(f);
-      } else {
-        hx /= hl;
-        hz /= hl;
-      }
-      tx = t.root.position.x + hx * AIM_MAX_RANGE;
-      tz = t.root.position.z + hz * AIM_MAX_RANGE;
-      picked = 'sky';
+      hx /= hl;
+      hz /= hl;
     }
+    tx = t.root.position.x + hx * AIM_MAX_RANGE;
+    tz = t.root.position.z + hz * AIM_MAX_RANGE;
+    picked = 'sky';
   }
 
-  // 3) 以实际炮口为起点：反解 炮塔方位（限位 ±135°）+ 弹道仰角（限位 −8°…+22°），
-  //    使弹道精确经过鼠标所指的地形点（含沙丘高度起伏）
+  // 5) 以实际炮口为起点：反解 炮塔方位（限位 ±135°）+ 弹道仰角（限位 −8°…+22°），
+  //    使弹道精确经过鼠标所指的目标点（地形点 / 遮挡体表面点，含沙丘高度起伏）
   const muzzle = t.getMuzzle();
   aimOrigin.copy(muzzle.origin);
   t.getTurretWorldPos(aimPivot);
   const eLo = -MOUSE_ELEV_DOWN;
   const eHi = MOUSE_ELEV_UP;
-  const solveFor = (px: number, pz: number) => {
+  const solveFor = (px: number, pz: number, py?: number) => {
     const ddx = px - aimPivot.x;
     const ddz = pz - aimPivot.z;
     let dist = Math.hypot(ddx, ddz);
@@ -783,13 +817,13 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
     // 方位限位后，落点投影到限位边界方向上的同距离点
     const targetX = aimPivot.x + dirX * dist;
     const targetZ = aimPivot.z + dirZ * dist;
-    // 沿实际射向、从炮口到目标地形点的水平距离与目标地形高度
+    // 沿实际射向、从炮口到目标点的水平距离与目标高度（遮挡体表面点用其真实高度，否则取该处地形高度）
     const dh = Math.max(1, (targetX - aimOrigin.x) * dirX + (targetZ - aimOrigin.z) * dirZ);
-    const ty = groundAt(aimOrigin.x + dirX * dh, aimOrigin.z + dirZ * dh);
+    const tyy = py !== undefined ? py : groundAt(aimOrigin.x + dirX * dh, aimOrigin.z + dirZ * dh);
     const wantRange = dh;
     // 仰角反解：同一 240 Hz 欧拉 + 阻力弹道模型下，弹丸飞过水平距离 dh 时的高度随仰角单调递增（低伸段）
-    const hLo = trajectoryHeightAt(aimOrigin, dirX, dirZ, eLo, dh) - ty;
-    const hHi = trajectoryHeightAt(aimOrigin, dirX, dirZ, eHi, dh) - ty;
+    const hLo = trajectoryHeightAt(aimOrigin, dirX, dirZ, eLo, dh) - tyy;
+    const hHi = trajectoryHeightAt(aimOrigin, dirX, dirZ, eHi, dh) - tyy;
     let elev: number;
     let elevClamped = false;
     if (hLo >= 0) {
@@ -803,7 +837,7 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
       let b = eHi;
       for (let i = 0; i < 16; i++) {
         const m = (a + b) * 0.5;
-        if (trajectoryHeightAt(aimOrigin, dirX, dirZ, m, dh) - ty < 0) a = m;
+        if (trajectoryHeightAt(aimOrigin, dirX, dirZ, m, dh) - tyy < 0) a = m;
         else b = m;
       }
       elev = (a + b) * 0.5;
@@ -813,15 +847,16 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
       elev,
       targetX,
       targetZ,
+      targetY: tyy,
       wantRange,
       dirX,
       dirZ,
       clamped: yawClamped || elevClamped,
     };
   };
-  let sol = solveFor(tx, tz);
+  let sol = solveFor(tx, tz, hasSurfaceY ? ty : undefined);
 
-  // 4) 移动敌坦提前量：按当前解算飞行时间迭代 2 次，把落点前移到弹着时刻的敌坦位置
+  // 6) 移动敌坦提前量：按当前解算飞行时间迭代 2 次，把落点前移到弹着时刻的敌坦位置
   if (pickedTank && (bestVx !== 0 || bestVz !== 0)) {
     for (let it = 0; it < 2; it++) {
       const ce = Math.cos(sol.elev);
@@ -834,7 +869,15 @@ function solveMouseAim(t: TankRig): { yaw: number; elev: number; info: Omit<AimI
   return {
     yaw: sol.yaw,
     elev: sol.elev,
-    info: { picked, targetX: sol.targetX, targetZ: sol.targetZ, wantRange: sol.wantRange, clamped: sol.clamped },
+    info: {
+      picked,
+      hitKind,
+      targetX: sol.targetX,
+      targetZ: sol.targetZ,
+      targetY: sol.targetY,
+      wantRange: sol.wantRange,
+      clamped: sol.clamped,
+    },
   };
 }
 let toastTimer = 0;
@@ -875,38 +918,6 @@ function setClass(el: HTMLElement, cls: 'ok' | 'warn' | 'bad' | 'none'): void {
   if (cls !== 'none') el.classList.add(cls);
 }
 
-function setBackendPill(): void {
-  const pill = $('backend-pill');
-  const txt = $('val-backend');
-  if (backendOnline) {
-    pill.classList.remove('bad');
-    pill.classList.add('ok');
-    txt.textContent = `Rust 火控在线 · v${healthInfo?.version ?? '1.0.0'}`;
-  } else {
-    pill.classList.remove('ok');
-    pill.classList.add('bad');
-    txt.textContent = '后端离线 · 本地弹道回退';
-  }
-}
-
-async function initBackend(): Promise<void> {
-  try {
-    healthInfo = await apiHealth();
-    backendOnline = true;
-  } catch {
-    backendOnline = false;
-  }
-  setBackendPill();
-  if (backendOnline) {
-    try {
-      specInfo = await apiSpec();
-    } catch {
-      specInfo = null;
-    }
-    void refreshShotList();
-  }
-}
-
 function renderShotList(shots: ShotSummary[]): void {
   const el = $('shot-list');
   el.innerHTML = '';
@@ -928,19 +939,6 @@ function renderShotList(shots: ShotSummary[]): void {
     tof.textContent = `TOF ${s.tof.toFixed(2)}s`;
     li.append(id, rng, tof);
     el.appendChild(li);
-  }
-}
-
-async function refreshShotList(): Promise<void> {
-  if (!backendOnline) {
-    renderShotList(localShots);
-    return;
-  }
-  try {
-    const shots = await apiShots();
-    renderShotList(shots);
-  } catch {
-    renderShotList(localShots);
   }
 }
 
@@ -1022,15 +1020,15 @@ function updateHud(): void {
   $('lbl-sound').textContent = sound.muted ? 'M · 静音' : 'M · 开';
 
   if (lastShotView) {
-    $('val-solver').textContent = lastShotView.backend ? `Rust · ${lastShotView.solver}` : `TS 回退 · ${lastShotView.solver}`;
+    $('val-solver').textContent = `本地 · ${lastShotView.solver}`;
     $('val-range').textContent = `${lastShotView.range.toFixed(1)} m`;
     $('val-tof').textContent = `${lastShotView.time_of_flight.toFixed(3)} s`;
     $('val-apex').textContent = `${Math.max(0, lastShotView.apex).toFixed(1)} m`;
     const im = lastShotView.impact;
     $('val-impact').textContent = `${im[0].toFixed(1)}, ${im[2].toFixed(1)}`;
+    const hitEl = $('val-hit');
+    if (hitEl) hitEl.textContent = lastShotView.hit_kind ? (HIT_KIND_LABEL[lastShotView.hit_kind] ?? lastShotView.hit_kind) : '—';
   }
-  void specInfo;
-  void healthInfo;
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,8 +1148,8 @@ function updateWeapons(dtSim: number): void {
 // ---------------------------------------------------------------------------
 // 开火 / 装填 / 姿态 / 开关
 // ---------------------------------------------------------------------------
-// 主炮开火：**同步出膛**。本地先用与 Rust 服务端完全一致的 240 Hz 半隐式欧拉弹道立即生成弹丸/曳光/落点回调，
-// 不等任何网络往返；Rust `/api/fire` 仅作后台权威遥测回填（刷新火控记录面板与 HUD 读数），不再控制可视弹丸。
+// 主炮开火：**同步出膛**（纯前端本地火控，零网络请求）。同一调用栈内完成 炮口闪光 / 音效 / 后坐 / 弹道解算 /
+// 弹丸发射 / HUD 更新；求解器同时考虑地形与场景遮挡体（晶柱 / 残骸 / 岩石 / 台地 / 环轨 / 敌坦）。
 function fireMain(): void {
   if (!tank) return;
   if (disabledTimer > 0) {
@@ -1172,18 +1170,14 @@ function fireMain(): void {
   const m = tank.getMuzzle();
   const origin: Vec3 = [m.origin.x, m.origin.y, m.origin.z];
   const dir: Vec3 = [m.dir.x, m.dir.y, m.dir.z];
-  const req: FireRequest = { origin, dir, muzzle_velocity: 260, terrain: currentLevel === 'desert' && desertAvailable ? 'desert' : 'flat' };
-  const seq = ++fireSeq;
+  const req: FireRequest = { origin, dir, muzzle_velocity: 260 };
 
   // 0 帧延迟：同一调用栈内完成 炮口闪光 / 音效 / 后坐 / 弹道解算 / 弹丸发射 / HUD 更新
   effects.muzzleFlash(m.origin, m.dir);
   sound.play('cannon', { gain: 1.1, rate: 0.97 + Math.random() * 0.06 });
   tank.triggerRecoil();
 
-  const solLocal = localFallbackFire(req);
-  solLocal.fallback = false;
-  // 在 Rust 回填前，若后端已知在线则按在线样式显示（求解器名待回填为 rust-euler-240Hz）
-  if (backendOnline) solLocal.solver = 'euler-240Hz';
+  const solLocal = solveFire(req);
 
   effects.spawnShot(solLocal, {
     kind: 'player',
@@ -1199,55 +1193,20 @@ function fireMain(): void {
       if (infKilled > 0) showToast(`主炮覆盖 · 歼灭步兵 ×${infKilled}`, 1400);
     },
   });
-  lastShotView = { ...solLocal, backend: backendOnline };
-  const localId = solLocal.shot_id;
+  lastShotView = solLocal;
   localShots.unshift({
-    id: localId,
+    id: solLocal.shot_id,
     at: Date.now() / 1000,
     range: solLocal.range,
     tof: solLocal.time_of_flight,
     apex: solLocal.apex,
     speed: solLocal.muzzle_velocity,
     impact: solLocal.impact,
+    hit_kind: solLocal.hit_kind,
   });
   localShots = localShots.slice(0, 12);
   renderShotList(localShots);
   updateHud();
-
-  // 后台权威回填（不阻塞画面；只采纳仍在场的最新一次射击，避免旧响应覆盖新射击）
-  apiFire(req)
-    .then((sol) => {
-      backendOnline = true;
-      sol.fallback = false;
-      if (seq === fireSeq) {
-        lastShotView = { ...sol, backend: true };
-        // HUD 显示用 Rust 权威解算；可视弹丸仍由同步本地解算驱动（同一物理模型，落点差 <0.1 m）
-        updateHud();
-      }
-      // 用服务端 shot_id 替换本地占位记录
-      const entry = {
-        id: sol.shot_id,
-        at: Date.now() / 1000,
-        range: sol.range,
-        tof: sol.time_of_flight,
-        apex: sol.apex,
-        speed: sol.muzzle_velocity,
-        impact: sol.impact,
-      };
-      const idx = localShots.findIndex((s) => s.id === localId);
-      if (idx >= 0) localShots[idx] = entry;
-      else localShots.unshift(entry);
-      localShots = localShots.slice(0, 12);
-      renderShotList(localShots);
-      void refreshShotList();
-    })
-    .catch(() => {
-      if (backendOnline) {
-        backendOnline = false;
-        setBackendPill();
-        updateHud();
-      }
-    });
 }
 
 function mgBurst(): void {
@@ -1392,6 +1351,9 @@ function applyLevelEnvironment(id: LevelId): void {
   desertLevel.setVisible(desert);
   // 地面高度场切换：沙漠 = desertHeight（沙丘 + 河床浅谷）；试炼场 = 平面 0
   setGroundProvider(desert ? desertHeight : null);
+  // 遮挡体切换：沙漠 = 道具碰撞体（晶柱 / 残骸 / 岩石 / 台地 / 环轨）；试炼场 = 无障碍
+  if (desert) setStaticColliders(desertLevel.colliders);
+  else clearObstacles();
   applyTheme(desert ? DESERT_SNAPSHOT : TRIAL_THEME);
   sound.setEnvironment(desert ? 'desert' : 'trial');
   if (tank) {
@@ -1654,6 +1616,7 @@ function updateReticleDom(): void {
       let tail = lastPrediction ? ` · 落点 ${lastPrediction.range.toFixed(0)} m` : '';
       if (lastAimInfo.picked === 'tank') tail = ' · 锁定 敌坦';
       else if (lastAimInfo.picked === 'soldier') tail = ' · 锁定 步兵';
+      else if (lastAimInfo.picked === 'obstacle' && lastAimInfo.hitKind) tail = ` · 遮挡 ${HIT_KIND_LABEL[lastAimInfo.hitKind] ?? lastAimInfo.hitKind}`;
       if (lastAimInfo.clamped) tail += ' · 限位';
       text = `炮塔 ${yawDeg >= 0 ? '+' : ''}${yawDeg.toFixed(0)}° · 仰角 ${elevDeg >= 0 ? '+' : ''}${elevDeg.toFixed(1)}°${tail}`;
     }
@@ -1699,6 +1662,10 @@ function frame(): void {
   }
 
   if (tank) {
+    // 动态遮挡体：敌军坦克包围球（鼠标拾取 / 弹道落点 / 指示器 / 开火共用同一组碰撞体）
+    if (enemyTanks) setDynamicSpheres(enemyTanks.getAimTargets());
+    else setDynamicSpheres([]);
+
     // 鼠标指哪打哪：光标射线拾取敌军或地面落点 → 炮塔方位（±135°）+ 仰角（+22°…−8°）按 240 Hz 弹道自动反解，
 // 落点指示器按实际炮口位姿实时显示弹着点；拖动旋转视角时冻结瞄准，不改变炮口指向
     if (!aimOverride) {
@@ -1874,7 +1841,6 @@ async function boot(): Promise<void> {
   try {
     setLoad(8, '正在初始化 WebGL 渲染器与后期管线…');
     await new Promise((r) => setTimeout(r, 30));
-    void initBackend();
 
     setLoad(14, '加载 GLB 模型（ark9.glb）…');
     const loader = new GLTFLoader();
@@ -1993,6 +1959,7 @@ async function boot(): Promise<void> {
               range: lastPrediction.range,
               tof: lastPrediction.tof,
               apex: lastPrediction.apex,
+              kind: lastPrediction.kind,
               impact: lastPrediction.impact.toArray(),
             }
           : null,
@@ -2072,8 +2039,20 @@ async function boot(): Promise<void> {
         camera.position.set(px, py, pz);
         camera.lookAt(tx, ty, tz);
         controls.target.set(tx, ty, tz);
+        camera.updateMatrixWorld(true);
+        camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
       },
       groundY: (x: number, z: number) => groundAt(x, z),
+      // 遮挡体调试接口：静态碰撞体数量 / 网格单元数 / 动态球数；某点是否位于遮挡体内；视线遮挡判定
+      obstacles: () => obstacleStats(),
+      blockerAt: (x: number, y: number, z: number) => pointInAny(x, y, z),
+      // 世界坐标 → 归一化设备坐标（自动化探针把鼠标移到场景中指定物体的屏幕位置）；先强制刷新相机矩阵，避免读出上一帧位姿
+      project: (x: number, y: number, z: number): [number, number, number] => {
+        camera.updateMatrixWorld(true);
+        camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+        const v = new THREE.Vector3(x, y, z).project(camera);
+        return [v.x, v.y, v.z];
+      },
       programKeys: () => (renderer.info.programs || []).map((p: { name?: string; cacheKey?: string }) => (p.name || '?') + '#' + String(p.cacheKey || '').length + ':' + String(p.cacheKey || '').slice(0, 140)),
       renderInfo: () => ({
         calls: renderer.info.render.calls,
@@ -2128,7 +2107,7 @@ async function boot(): Promise<void> {
         deploy: tank?.deploy,
         ammo,
         lastShot: lastShotView,
-        backendOnline,
+        solverMode: 'local-frontend',
         camera: camera.position.toArray(),
         target: controls.target.toArray(),
         indicator: indicators?.debugState ?? null,
@@ -2157,7 +2136,7 @@ async function boot(): Promise<void> {
   } catch (err) {
     console.error(err);
     loadingEl.classList.add('error');
-    $('load-text').textContent = `加载失败：${(err as Error)?.message ?? err}（请确认通过 Rust 服务或 Vite 访问本站）`;
+    $('load-text').textContent = `加载失败：${(err as Error)?.message ?? err}（请确认通过 Vite 开发服务器或静态托管访问本站）`;
   }
 }
 

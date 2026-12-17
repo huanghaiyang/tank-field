@@ -8,7 +8,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const shotDir = resolve(here, '../../_shots');
 mkdirSync(shotDir, { recursive: true });
 
-const URL = process.env.ARK9_URL || 'http://127.0.0.1:8787/';
+const URL = process.env.ARK9_URL || 'http://127.0.0.1:4173/';
 const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

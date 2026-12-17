@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { makeBox, makeChain, makeCylinder, makeEllipsoid, makeTorus, type Collider } from './obstacles';
 
 /**
  * 沙漠关卡「赤漠棱镜」（Scarlet Dunes: Prism Rift）
@@ -10,6 +11,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
  *  - 远景：Blender 生成的平顶砂岩台地、断裂环轨、翻滚沙暴墙（GLSL 噪声双层幕）、风沙粒子
  *  - 地形：全域解析高度场（多尺度风成沙丘 + 干河床浅谷下切 + 外圈大沙丘），战斗区内约 ±4 m 缓起伏沙丘；
  *          玩家/敌坦/步兵/弹道/指示器/道具全部通过 desertHeight 贴合地形（见 terrain.ts 的 groundAt）
+ *  - 遮挡体：构建道具时按 GLB 实测尺寸同步生成解析碰撞体（晶柱球链 / 残骸 OBB / 岩石椭球 / 台地与环轨），
+ *          供鼠标瞄准拾取与弹道落点求解共用（见 obstacles.ts），指示器不再穿透遮挡物
  */
 
 export interface DesertTheme {
@@ -71,7 +74,7 @@ export function riverHalfWidth(z: number): number {
  *   d3 中尺度沙垄（≈ 75 m） / d4 细起伏（≈ 35 m）
  * 窄干河谷两侧 24→210 m 内沙丘振幅由 50% 渐增至 100%（战斗走廊内亦有 3–5 m 起伏，坡度均值 ≈3.2°、p95 ≈6.5°、
  * 最大 ≈11°），河床中心沿 riverCenter(z) 下切 0.80 m 形成浅沟（横断面 12→16 m 羽化）。
- * 注意：与 server/src/main.rs 的 desert_inner_height() 逐项一致（Rust 火控弹道复用同一地形）。
+ * 注意：本地火控弹道求解器（api.ts / obstacles.ts）直接调用本文件的 desertHeight 作为落点碰撞面，前端单一数据源。
  */
 export function desertInnerHeight(x: number, z: number): number {
   const rc = riverCenter(z);
@@ -229,6 +232,8 @@ export class DesertLevel {
   readonly group = new THREE.Group();
   ready = false;
   loadError: string | null = null;
+  /** 道具遮挡体（供 obstacles.ts 做鼠标拾取 / 弹道碰撞 / 指示器遮挡判定） */
+  readonly colliders: Collider[] = [];
 
   private textures: THREE.Texture[] = [];
   private emberMat!: THREE.MeshStandardMaterial;
@@ -704,6 +709,15 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       { name: 'B', x: 36, z: 166, s: 0.95, yaw: 2.6, rx: -0.04, rz: 0.1 },
     ];
     const shardMatMap: Record<string, THREE.Material> = { PrismObsidian: obsidianMat, PrismEmber: this.emberMat };
+    // 晶柱实测外形（prism_shards.glb）：高 H，底半径 r0 → 顶半径 r1；碰撞体用沿晶柱脊线的球链近似（12 球，随倾角旋转）
+    const SHARD_SHAPE: Record<string, { h: number; r0: number; r1: number }> = {
+      A: { h: 18.38, r0: 2.32, r1: 1.05 },
+      B: { h: 11.90, r0: 2.95, r1: 1.42 },
+      C: { h: 7.14, r0: 1.76, r1: 1.02 },
+    };
+    const CHAIN_N = 12;
+    const _eu = new THREE.Euler();
+    const _sv = new THREE.Vector3();
     for (const p of shardPlacements) {
       const src = shardsGltf.scene.getObjectByName(shardNames[p.name]);
       if (!src) continue;
@@ -716,11 +730,23 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         mesh.castShadow = !isEmber;
         mesh.receiveShadow = false;
       });
-      obj.position.set(p.x, desertHeight(p.x, p.z) + (p.y ?? -0.35 * p.s), p.z);
+      const baseY = desertHeight(p.x, p.z) + (p.y ?? -0.35 * p.s);
+      obj.position.set(p.x, baseY, p.z);
       obj.scale.setScalar(p.s);
       obj.rotation.order = 'YXZ';
       obj.rotation.set(p.rx ?? 0, p.yaw, p.rz ?? 0);
       this.group.add(obj);
+      // —— 遮挡体：晶柱脊线球链（随 rx/rz 倾斜 + yaw 旋转 + 缩放） ——
+      const sh = SHARD_SHAPE[p.name];
+      _eu.set(p.rx ?? 0, p.yaw, p.rz ?? 0, 'YXZ');
+      const pts: number[] = [];
+      for (let k = 0; k < CHAIN_N; k++) {
+        const f = 0.03 + 0.94 * (k / (CHAIN_N - 1));
+        const rr = (sh.r0 + (sh.r1 - sh.r0) * f) * 1.06 * p.s;
+        _sv.set(0, f * sh.h, 0).applyEuler(_eu).multiplyScalar(p.s);
+        pts.push(p.x + _sv.x, baseY + _sv.y, p.z + _sv.z, rr);
+      }
+      this.colliders.push(makeChain('shard', pts));
     }
 
     // 棱镜碎屑（黑曜 + 发光两种实例化网格）
@@ -815,6 +841,11 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       { name: 'B', x: -118, z: 158, s: 1.35, yaw: 2.8, rx: 0.08, rz: -0.16, y: -0.55 },
       { name: 'A', x: -76, z: 104, s: 1.15, yaw: 1.9, rx: -0.10, rz: -0.12, y: -0.5 },
     ];
+    // 残骸实测外形（cargo_wreck.glb）：本地中心 / 半尺寸
+    const WRECK_SHAPE: Record<string, { cx: number; cy: number; cz: number; hx: number; hy: number; hz: number }> = {
+      A: { cx: 1.02, cy: 2.47, cz: 0.87, hx: 6.9, hy: 2.62, hz: 3.12 },
+      B: { cx: 0.80, cy: 2.06, cz: 0.46, hx: 4.72, hy: 2.18, hz: 3.18 },
+    };
     for (const p of wreckPlacements) {
       const src = wreckGltf.scene.getObjectByName(wreckNames[p.name]);
       if (!src) continue;
@@ -826,15 +857,29 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         mesh.castShadow = true;
         mesh.receiveShadow = true;
       });
-      obj.position.set(p.x, desertHeight(p.x, p.z) + (p.y ?? -0.3), p.z);
+      const wBaseY = desertHeight(p.x, p.z) + (p.y ?? -0.3);
+      obj.position.set(p.x, wBaseY, p.z);
       obj.scale.setScalar(p.s);
       obj.rotation.order = 'YXZ';
       obj.rotation.set(p.rx ?? 0, p.yaw, p.rz ?? 0);
       this.group.add(obj);
+      // —— 遮挡体：偏航 OBB（忽略 ≤0.24 rad 的横滚/俯仰，hy 已补偿） ——
+      const ws = WRECK_SHAPE[p.name];
+      const wc = Math.cos(p.yaw), ws_ = Math.sin(p.yaw);
+      const wcx = p.x + (ws.cx * wc + ws.cz * ws_) * p.s;
+      const wcz = p.z + (-ws.cx * ws_ + ws.cz * wc) * p.s;
+      const wcy = wBaseY + ws.cy * p.s;
+      this.colliders.push(makeBox('wreck', wcx, wcy, wcz, ws.hx * p.s, ws.hy * p.s, ws.hz * p.s, p.yaw));
     }
 
     // ---------------- 道具：平顶台地（远景）+ 岩石 / 枯灌木（近景实例化）----------------
     const mesaMatMap: Record<string, THREE.Material> = { ...mesaMats };
+    // 台地实测外形（desert_rocks.glb）：崖壁半径 r、高度 h（本地单位，随放置缩放 s）
+    const MESA_SHAPE: Record<string, { r: number; h: number }> = {
+      Mesa_A: { r: 100, h: 67.3 },
+      Mesa_B: { r: 85, h: 44.9 },
+      Mesa_C: { r: 52, h: 89.8 },
+    };
     const mesaPlacements: Placement[] = [
       { name: 'Mesa_A', x: -600, z: 1120, s: 3.0, yaw: 0.4 },
       { name: 'Mesa_C', x: 180, z: 1300, s: 2.3, yaw: 1.2 },
@@ -852,7 +897,8 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       if (!src) continue;
       const obj = src.clone(true);
       replaceByMap(obj, mesaMatMap);
-      obj.position.set(p.x, desertHeight(p.x, p.z) - 10 - p.s * 2.5, p.z);
+      const mBaseY = desertHeight(p.x, p.z) - 10 - p.s * 2.5;
+      obj.position.set(p.x, mBaseY, p.z);
       obj.scale.setScalar(p.s);
       obj.rotation.y = p.yaw;
       obj.traverse((o) => {
@@ -863,6 +909,9 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         }
       });
       this.group.add(obj);
+      // —— 遮挡体：竖直圆柱（崖壁半径 r·s，从基座到台顶 h·s） ——
+      const ms = MESA_SHAPE[p.name];
+      if (ms) this.colliders.push(makeCylinder('mesa', p.x, p.z, mBaseY, mBaseY + ms.h * p.s, ms.r * p.s));
     }
 
     // 岩石 InstancedMesh（三种几何）
@@ -876,6 +925,12 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       });
       if (geo) rockGeos.push(geo);
     }
+    // 岩石实测外形（desert_rocks.glb）：本地中心 / 半尺寸（碰撞体为内接椭球，0.94 收缩补偿椭球与棱角的差异）
+    const ROCK_SHAPE: Array<{ cx: number; cy: number; cz: number; rx: number; ry: number; rz: number }> = [
+      { cx: 0.17, cy: 0.70, cz: 0.01, rx: 1.40, ry: 0.72, rz: 0.93 },
+      { cx: 0.08, cy: 0.56, cz: -0.115, rx: 1.16, ry: 0.58, rz: 1.45 },
+      { cx: 0.245, cy: 0.96, cz: 0.045, rx: 2.47, ry: 0.96, rz: 1.77 },
+    ];
     {
       const rng = mulberry(0x51ed270b);
       const lists: THREE.Matrix4[][] = [[], [], []];
@@ -906,6 +961,14 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         q.setFromEuler(eu);
         s3.set(s * (0.85 + rng() * 0.35), s * (0.8 + rng() * 0.4), s * (0.85 + rng() * 0.35));
         lists[kind].push(m4.compose(v, q, s3).clone());
+        // —— 遮挡体：偏航椭球（与实例同一位置 / 偏航 / 三轴缩放） ——
+        const rs = ROCK_SHAPE[kind];
+        const rc = Math.cos(eu.y), rs_ = Math.sin(eu.y);
+        const rcx = x + (rs.cx * rc + rs.cz * rs_) * s3.x;
+        const rcz = z + (-rs.cx * rs_ + rs.cz * rc) * s3.z;
+        this.colliders.push(
+          makeEllipsoid('rock', rcx, v.y + rs.cy * s3.y, rcz, rs.rx * s3.x * 0.94, rs.ry * s3.y * 0.96, rs.rz * s3.z * 0.94, eu.y)
+        );
       }
       // 近景碎石
       for (let i = 0; i < 240; i++) {
@@ -1002,11 +1065,17 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       if (src) {
         const ring = src.clone(true);
         replaceByMap(ring, {});
-        ring.position.set(-150, desertHeight(-150, 1140) + 6, 1140);
+        const ringY = desertHeight(-150, 1140) + 6;
+        ring.position.set(-150, ringY, 1140);
         ring.scale.setScalar(1.45);
         ring.rotation.y = 0.2;
         ring.name = 'RiftRingWreck';
         this.group.add(ring);
+        // —— 遮挡体：竖直圆环（R=124 主半径 / tube=18 管半径，本地单位；随放置缩放 1.45 与偏航 0.2） ——
+        const rc = Math.cos(0.2), rs_ = Math.sin(0.2);
+        const rcx = -150 + (-11.7 * rc + 0.8 * rs_) * 1.45;
+        const rcz = 1140 + (11.7 * rs_ + 0.8 * rc) * 1.45;
+        this.colliders.push(makeTorus('ring', rcx, ringY + 56.8 * 1.45, rcz, 124 * 1.45, 18 * 1.45, 0.2));
       }
     }
 
@@ -1142,6 +1211,10 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         hOuter: Number(desertHeight(0, 1100).toFixed(1)),
       },
       sandDetail: 'finesand-v3 (2048² base + 1.45 m detail normal + analytic wind ripples λ0.36/1.32 m + macro tint)',
+      obstacles: this.colliders.reduce<Record<string, number>>((acc, c) => {
+        acc[c.kind] = (acc[c.kind] ?? 0) + 1;
+        return acc;
+      }, {}),
     };
   }
 }

@@ -1,6 +1,11 @@
-# ARK-9「棱镜」可动模型 · Blender 工程说明（v5 · 空心炮管 + 写实 PBR v2 + Web 战场预览）
+# ARK-9「棱镜」可动模型 · Blender 工程说明（v5 模型：空心炮管 + 写实 PBR v2；Web 预览站 v7：纯前端单机 + 遮挡体感知）
 
 本说明对应 `blender/ARK9_MASTER.blend`（Blender 5.2.2 LTS 构建并验证）。模型按《ARK-9_棱镜_Blender建模设计说明书》的坐标、比例与可动定义从零程序化生成，**模型、8 套 PBR 贴图与所有几何细节均由项目脚本程序化生成，未使用任何外部模型或扫描贴图素材**。PBR 贴图已全部打包进 `.blend`，打开即用。
+
+> **v7 纯前端单机 + 遮挡体感知（最新，仅 Web 预览站改动，`.blend` 未改动）**
+> 1. **去后端**：删除 `server/`（原 Rust 1.99 零依赖 HTTP 服务，8787 端口，`/api/health` `/api/spec` `/api/fire` `/api/shots`）与 `vite.config.ts` 的 `/api` 代理；`start_preview.bat/.ps1` 改为 `npm run preview -- --port 4173 --strictPort`；`api.ts` 重写为纯前端火控求解器 `solveFire() / quickImpact() / integrateShot() / blockerAt()`（240 Hz 半隐式欧拉 + 二次阻力 `g=9.81 / drag=1.8e-4 / v0=260`，零 `fetch`）；`fireMain()` 单次同步 `solveFire()` 出膛；`main.ts` 删除 backendOnline / initBackend / apiFire 回填；HUD 求解器显示「本地 · local-euler-240Hz」、新增「命中表面」读数；`?level=` 预览页运行期间 **0 条 `/api` 请求**。
+> 2. **遮挡体碰撞（`obstacles.ts`）**：`desert.ts` 构建道具的同一循环里按 GLB 实测尺寸 × 实例缩放生成 159 个静态碰撞体（棱镜晶柱 12 球链随 `rx/rz/yaw` 倾斜、货运残骸 6 偏航 OBB、台地 10 竖直圆柱、岩石 130 偏航椭球、环轨 1 圆环面），每帧再注入 2 个敌坦动态包围球；40 m 单元空间哈希（1521 单元）；`rayObstacles`（2D DDA + 解析求交）供鼠标拾取，`segmentHit`（9 次二分）供弹道积分逐段求交，`isOccludedFrom` 供视线判定。`solveMouseAim` 拾取顺序改为「敌军包围球 → 遮挡体表面 → 地形」取最近，遮挡体命中时用真实表面高度反解仰角；弹道积分每步同时检测地形跨越与遮挡体并取更早命中，写入 `hit_kind`；准星读数显示「· 遮挡 棱镜晶柱 / 货运残骸 / 岩石 / 台地 / 环轨」；试炼场 `clearObstacles()`。
+> 3. **落点指示器不再穿透遮挡物（`indicators.ts`）**：菱形图钉、竖直标线、落点环、脉冲环全部 `depthTest:true`（原图钉/标线为 `false`）；落点环由平面改为 20×20 细分平面逐顶点贴合沙面（`groundAt`），命中遮挡体时置于命中高度；脉冲环顶点同步贴地；命中遮挡体时由 GPU 深度测试逐像素裁掉被挡住的部分；新增 CPU 视线遮挡标记 `occluded` 与 `pinDepthTest / stemDepthTest` 调试字段。详见第 15 节与 `web/README.md`。
 
 > **v4 更新摘要（响应用户最新三条要求）**
 > 1. **炮管真实空心**：G3 身管、G4 抽烟装置、G5 加强箍、G6 炮口制退器、G2 炮盾护套、炮塔炮座 `socket_*` 全部改为中空环管/环套，内膛 Ø140 mm（内衬 Ø134.4 mm），炮口制退器内膛 Ø139 mm；炮盾 `mantlet_body` 布尔切出 Ø152 mm 通孔与内膛贯通，炮尾加 `g1_bore_plug` 底窝塞。射线验证 9 条路径全部穿过炮口直达炮尾底窝（`BAD_COUNT 0`，见 5.4 / 第 12 节）。
@@ -40,9 +45,8 @@
 | `blender/assets/soldier-rigged.glb` + `.LICENSE.txt` + `.manifest.json` | 步兵源模型（279,017 三角面 / 171,277 顶点 / 24 骨骼 / 2K PBR 贴图，CC0 1.0，grab3d.com，AI 辅助生成后经 Blender 清理），含许可与清单，不再依赖 `_dl/` |
 | `web/public/models/enemy_soldier.glb` | 重定向后的敌军步兵可动 GLB：1 网格 / 1 皮肤 / 26 节点 / 24 骨骼 / 材质 `Material_1`（3 张嵌入 JPEG：BaseColor、Metallic-Roughness、Normal）/ 6 段动画 `Idle 6.0s / Walk 2.87s / Run 1.57s / Aim 4.0s / Fire 2.07s / Death 2.4s`（30 fps，各 72 通道） |
 | `renders/web_preview/final_01…05_*.png` | v5 交付截图 5 张（1280×720：默认车后视角+HUD / 写实步兵近景 / 敌坦近景+血条 / 三三制步兵小队 / 行驶开火+指示器+热浪） |
-| `web/` | Vite 8 + Three.js r187 + TypeScript 预览前端（`web/README.md` 为完整说明）；`web/public/pbr/` 24 张 Web 贴图约 27.2 MB |
-| `server/` | 零依赖 Rust 1.99 火控服务（静态托管 + `/api/fire` 240 Hz 弹道解算），产物 `server/target/release/ark9-server.exe` |
-| `start_preview.bat` / `start_preview.ps1` | 一键启动：按需构建前端/后端 → 启动 8787 服务 → 打开浏览器 |
+| `web/` | Vite 8 + Three.js r187 + TypeScript 预览前端（`web/README.md` 为完整说明）；`web/public/pbr/` 24 张 Web 贴图约 27.2 MB。**v7 起为纯前端单机**——弹道/火控/遮挡体碰撞全部在浏览器本地计算，无任何后端服务 |
+| `start_preview.bat` / `start_preview.ps1` | 一键启动：按需 `npm run build` → `npm run preview -- --port 4173 --strictPort` 托管 `web/dist` → 打开 `http://127.0.0.1:4173/`（v7 起不再有 Rust 后端与 8787 端口） |
 
 ## 2. 打开与快速体验
 
@@ -325,7 +329,9 @@ node .\web\scripts\verify_site.mjs                                              
 
 工程内文本数据块 `README_ARK9_RIG` 另有一份精简版操作提示（含 PBR 说明），可在 Blender 的 Scripting / Text Editor 中直接查看。
 
-## 13. Web 可动预览站（Vite + Three.js + Rust）
+## 13. Web 可动预览站（Vite + Three.js；v7 起为纯前端单机，无后端）
+
+> 本节 13.1–13.5 记录 v1→v4 的首版实现（其中 Rust 后端、8787 端口、`/api/*` 已于 **v7** 整体移除，现行架构见第 15 节与 `web/README.md`）。
 
 完整说明见 `web/README.md`，此处给出概览。
 
@@ -591,3 +597,30 @@ node .\web\scripts\verify_site.mjs                                              
 - 试炼场：`pos [0,0,0] / tilt [0,0]`；Rust 弹道测试：desert `range 468.2 m`（直射+地形）与 flat 有区分（详见 `server` SPEC）。
 - 构建：`npm run build` 通过，`dist/assets/index-BQU3Q2QV.js`（829.94 kB，gzip 222.32 kB）；控制台 0 error。
 - 交付截图：`renders/web_preview/desert_v6_01_boot.png`、`02_level_panel`、`03_hero`、`04_dunes_low`、`05_sand_closeup`、`06_aerial`、`07_prism`、`08_wreck`、`09_backlit`、`10_front_tank`、`11_trial`、`12_vista`；缩略图 `web/public/levels/desert/thumb_desert.jpg` 已更新。
+
+## 15. v7 纯前端单机 + 遮挡体感知 + 落点指示器深度遮挡（最新）
+
+> 本轮 **未改动** `ARK9_MASTER.blend`、GLB、贴图与 Blender 脚本；全部改动位于 `web/` 预览前端与启动脚本。详细条目见 `web/README.md` 8.7。
+
+**A. 去后端：单机游戏没有后端**
+- 删除 `server/`（Rust 1.99 零依赖 HTTP 服务：8787 端口、`/api/health` `/api/spec` `/api/fire` `/api/shots`、静态托管），终止 `ark9-server` 进程；`vite.config.ts` 删 `/api` 代理、显式 `preview.port = 4173`；`start_preview.ps1/.bat` = `npm run build`（按需）+ `npm run preview -- --port 4173 --strictPort`；`web/scripts/*.mjs` 默认 URL 改 4173。
+- `web/src/api.ts` 重写为纯前端火控：`integrateShot / quickImpact / solveFire / blockerAt`，`solver = "local-euler-240Hz"`，新增 `hit_kind`；积分 240 Hz 半隐式欧拉 + 二次阻力（`g 9.81 / drag 1.8e-4 / v0 260`），每步同时做地形跨越检测与遮挡体线段求交（`segmentHit`），取更早命中。
+- `web/src/main.ts`：删除 `backendOnline / initBackend / apiFire / refreshShotList / fireSeq` 等全部后端回填逻辑；`fireMain()` 同一调用栈同步出膛（0 帧）；HUD `val-solver` =「本地 · local-euler-240Hz」，新增 `val-hit` 命中表面（地形 / 棱镜晶柱 / 货运残骸 / 岩石 / 台地 / 环轨 / 敌坦）；`state().solverMode = 'local-frontend'`。
+- `web/index.html`：标题/副标题/状态胶囊/面板文案全部改为「单机离线 · 本地火控 / 纯前端单机：火控弹道由浏览器本地实时求解」。
+
+**B. 遮挡体系统（`web/src/obstacles.ts` 新建）**
+- 5 种解析碰撞形状：球链 `chain`（棱镜晶柱）、偏航 OBB `box`（货运残骸）、偏航椭球 `ellipsoid`（岩石）、竖直圆柱 `cylinder`（台地）、圆环面 `torus`（环轨）；`desert.ts` 在构建道具同一循环按 GLB 实测尺寸 × 实例缩放生成 **159 个静态碰撞体**（shard 12 / wreck 6 / mesa 10 / rock 130 / ring 1）；每帧 `setDynamicSpheres(enemyTanks.getAimTargets())` 注入 2 个敌坦动态球；试炼场 `clearObstacles()`。
+- 40 m 单元空间哈希（沙漠 1521 个非空单元）+ 2D DDA；`rayObstacles`（鼠标拾取）、`segmentHit`（弹道线段，9 次二分）、`pointInAny`、`isOccludedFrom`（1.4 m 步长视线采样）。
+- `solveMouseAim` 拾取顺序「敌军包围球 → 遮挡体表面 → 地形」取最近，遮挡体命中时以真实表面高度反解仰角；准星读数追加「· 遮挡 棱镜晶柱 / 货运残骸 / 岩石 / 台地 / 环轨」。
+
+**C. 落点指示器不再穿透遮挡物（`web/src/indicators.ts`）**
+- 图钉 `pinMat`、标线 `stemMat` 改为 `depthTest:true`；落点环改为 `PlaneGeometry(2,2,20,20)` 顶点逐帧重建（地形命中贴沙面；遮挡体命中时旋转成贴着表面、法线朝向射手的竖直面，半径 `2.4+range×0.007`，脉冲环在切平面扩散，图钉沿法线向射手一侧浮出、不再埋进晶柱/残骸）；`occluded` 为 CPU 视线遮挡标记，`impactVisible = visible && !occluded`。
+
+**D. 验收摘要（无头 Edge 1440×810 + SwiftShader，`?level=desert`）**
+- 网络：**0 条 `/api` 请求**（`API_REQUESTS_END []`），控制台 0 error；boot 12.7–15.2 s。
+- 拾取/弹道：指晶柱 `aim{picked:"obstacle",hitKind:"shard",yaw 20.17°,elev 3.00°}` → `pred{kind:"shard",range 83.36,impact[30.61,8.98,85.74]}`；指残骸 `hitKind:"wreck"` → `pred{kind:"wreck",range 107.31}`；指岩石 `hitKind:"rock",yaw 88.45°` → `pred{kind:"rock",range 217.73}`；开阔沙地 `picked:"ground"` → `pred{kind:"terrain",range 234.29}`。
+- 遮挡：相机移到晶柱背面 → `indicator{occluded:true,impactVisible:false}`；侧前方 → `occluded:false`；`pinDepthTest:true, stemDepthTest:true`。
+- 开火（指晶柱）：`fx()` 返回即 `{kind:"player",progress:0,elapsed:0,tof:0.3231}`；`lastShot{solver:"local-euler-240Hz",hit_kind:"shard",range:83.251,tof:0.3231,impact:[31.19,8.99,85.42]}`（与预测偏差 0.09 m）；HUD「命中表面 = 棱镜晶柱」。
+- 试炼场：`obstacles{staticCount:0,cells:0,dynamic:2}`、`blockerAt(33,8,88)=null`；切回沙漠恢复 159 / 1521。
+- 构建：`tsc --noEmit && vite build` 通过，`dist/assets/index-Cim6aNIb.js`（838.52 kB，gzip 225.93 kB）、`index-CFjvMhQV.css`（18.50 kB）。
+- 截图（`renders/web_preview/`）：`desert_v7_01_aim_shard.png`、`desert_v7_02_aim_wreck.png`、`desert_v7_03_aim_rock.png`、`desert_v7_03b_aim_ground.png`、`desert_v7_04_occluded_backside.png`、`desert_v7_05_occluded_side.png`、`desert_v7_05b_surface_marker_closeup.png`、`desert_v7_06_shard_live_mouse.png`、`desert_v7_07_fire_at_shard.png`。

@@ -1,18 +1,27 @@
 import * as THREE from 'three';
 import { groundAt } from './terrain';
+import { quickImpact, type ImpactResult } from './api';
+import { isOccludedFrom, type ObstacleKind } from './obstacles';
 
-/** 弹道落点预测（与 Rust /api/fire 相同的 240 Hz 半隐式欧拉 + 二次阻力模型；落点碰撞面 = 当前关卡地形高度场） */
+/**
+ * 弹道落点预测（与开火求解完全相同的本地 240 Hz 半隐式欧拉 + 二次阻力模型）。
+ * 落点碰撞面 = 当前关卡地形高度场 **与场景遮挡体取最早命中**（晶柱 / 残骸 / 岩石 / 台地 / 环轨 / 敌坦）。
+ */
 export interface BallisticPrediction {
   impact: THREE.Vector3;
   range: number;
   tof: number;
   apex: number;
+  /** 命中表面类型：terrain = 地形；其余为遮挡体 */
+  kind: 'terrain' | ObstacleKind;
 }
 
 export const PREVIEW_MUZZLE_VELOCITY = 260;
 export const PREVIEW_GRAVITY = 9.81;
 export const PREVIEW_DRAG = 0.00018;
 
+const _predImpact = new THREE.Vector3();
+const _discEuler = new THREE.Euler();
 export function predictImpact(
   origin: THREE.Vector3,
   dir: THREE.Vector3,
@@ -20,49 +29,16 @@ export function predictImpact(
   g = PREVIEW_GRAVITY,
   drag = PREVIEW_DRAG
 ): BallisticPrediction | null {
-  let dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
-  const k = v0 / dl;
-  let px = origin.x, py = origin.y, pz = origin.z;
-  let vx = dir.x * k, vy = dir.y * k, vz = dir.z * k;
-  const ox = px, oz = pz;
-  const h = 1 / 240;
-  let t = 0;
-  let apex = py;
-  let pg = groundAt(px, pz);
-  let step = 0;
-  while (t < 40) {
-    const sp = Math.sqrt(vx * vx + vy * vy + vz * vz);
-    const d = -drag * sp * h;
-    vx += d * vx;
-    vy += -g * h + d * vy;
-    vz += d * vz;
-    const nx = px + vx * h;
-    const ny = py + vy * h;
-    const nz = pz + vz * h;
-    // 地形高度每 2 步采样一次（240 Hz → 120 Hz 碰撞检测，插值回推落点；480 Hz 下误差 < 1e-3 m）
-    let ng = pg;
-    if ((step & 1) === 0) ng = groundAt(nx, nz);
-    if (ny <= ng && py >= pg) {
-      const denom = py - pg - (ny - ng);
-      const f = denom > 1e-9 ? Math.min(1, Math.max(0, (py - pg) / denom)) : 0;
-      const ix = px + (nx - px) * f;
-      const iz = pz + (nz - pz) * f;
-      const iy = pg + (ng - pg) * f;
-      return {
-        impact: new THREE.Vector3(ix, iy, iz),
-        range: Math.hypot(ix - ox, iz - oz),
-        tof: t + h * f,
-        apex,
-      };
-    }
-    px = nx; py = ny; pz = nz;
-    if ((step & 1) === 0) pg = ng;
-    step++;
-    t += h;
-    if (ny > apex) apex = ny;
-    if (py < -80) break;
-  }
-  return null;
+  const r: ImpactResult = quickImpact(origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, v0, g, drag);
+  if (!(r.tof > 0) || !Number.isFinite(r.y)) return null;
+  _predImpact.set(r.x, r.y, r.z);
+  return {
+    impact: _predImpact.clone(),
+    range: r.range,
+    tof: r.tof,
+    apex: r.apex,
+    kind: r.kind,
+  };
 }
 
 /**
@@ -261,15 +237,18 @@ function makeImpactPinTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** 场景指示器：仅保留预测弹药落点标记（橙色落点环 + 脉冲环 + 悬浮图钉 + 标线） */
+/** 场景指示器：仅保留预测弹药落点标记（贴地落点环 + 脉冲环 + 悬浮图钉 + 标线）
+ *  —— 全部启用深度测试（depthTest: true）：被沙丘脊 / 棱镜晶柱 / 残骸 / 岩石 / 台地遮挡的部分逐像素隐藏，不再穿透遮挡物。 */
 export class Indicators {
   private scene: THREE.Scene;
   private impactTex: THREE.CanvasTexture;
 
   private impactGroup: THREE.Group;
   private impactMesh: THREE.Mesh;
+  private impactGeom: THREE.PlaneGeometry;
   private impactMat: THREE.MeshBasicMaterial;
   private impactPulse: THREE.Mesh;
+  private pulseGeom: THREE.RingGeometry;
   private impactPulseMat: THREE.MeshBasicMaterial;
   private pinTex: THREE.CanvasTexture;
   private pinSprite: THREE.Sprite;
@@ -281,10 +260,19 @@ export class Indicators {
   private time = 0;
   private pinPos = new THREE.Vector3();
   lastPred: BallisticPrediction | null = null;
+  /** 落点是否被地形 / 遮挡体挡住（CPU 侧视线判定，仅用于调试状态；渲染隐藏由 GPU 深度测试完成） */
+  occluded = false;
+  /** 上一次贴地重建的落点 / 半径 / 表面类型（用于判断是否需要重算顶点高度） */
+  private discX = NaN;
+  private discY = NaN;
+  private discZ = NaN;
+  private discR = -1;
+  private discKind = '';
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.impactTex = makeImpactTexture();
+    this.impactTex.center.set(0.5, 0.5);
 
     // ---- 落点指示器：贴地双层环 + 脉冲扩散环 ----
     this.impactGroup = new THREE.Group();
@@ -295,42 +283,55 @@ export class Indicators {
       map: this.impactTex,
       transparent: true,
       opacity: 0.95,
+      depthTest: true,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       fog: false,
       toneMapped: false,
     });
-    this.impactMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.impactMat);
-    this.impactMesh.rotation.x = -Math.PI / 2;
+    // 细分平面：顶点 Y 每帧按沙面高度重建（贴合沙丘起伏，斜坡上不会被沙体切穿）
+    this.impactGeom = new THREE.PlaneGeometry(2, 2, 20, 20);
+    this.impactGeom.rotateX(-Math.PI / 2);
+    this.impactMesh = new THREE.Mesh(this.impactGeom, this.impactMat);
     this.impactMesh.position.y = 0;
     this.impactMesh.renderOrder = 20;
+    this.impactMesh.frustumCulled = false;
     this.impactGroup.add(this.impactMesh);
 
     this.impactPulseMat = new THREE.MeshBasicMaterial({
       color: 0xffa24a,
       transparent: true,
       opacity: 0.5,
+      depthTest: true,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
       fog: false,
       toneMapped: false,
     });
-    const ringGeo = new THREE.RingGeometry(0.93, 1.0, 72);
-    this.impactPulse = new THREE.Mesh(ringGeo, this.impactPulseMat);
-    this.impactPulse.rotation.x = -Math.PI / 2;
-    this.impactPulse.position.y = 0.02;
+    this.pulseGeom = new THREE.RingGeometry(0.93, 1.0, 72);
+    this.pulseGeom.rotateX(-Math.PI / 2);
+    this.impactPulse = new THREE.Mesh(this.pulseGeom, this.impactPulseMat);
+    this.impactPulse.position.y = 0;
     this.impactPulse.renderOrder = 19;
+    this.impactPulse.frustumCulled = false;
     this.impactGroup.add(this.impactPulse);
 
     // ---- 落点悬浮图钉 + 竖直标线：低掠射角 / 远距离仍可辨识落点 ----
+    // 注意：depthTest 必须为 true —— 图钉与标线同样受场景深度遮挡，被棱镜 / 残骸 / 沙丘脊挡住时不可见
     this.pinTex = makeImpactPinTexture();
     this.pinMat = new THREE.SpriteMaterial({
       map: this.pinTex,
       transparent: true,
       opacity: 0.95,
-      depthTest: false,
+      depthTest: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       fog: false,
@@ -349,7 +350,7 @@ export class Indicators {
       color: 0xff9a4a,
       transparent: true,
       opacity: 0.55,
-      depthTest: false,
+      depthTest: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       fog: false,
@@ -361,55 +362,143 @@ export class Indicators {
     scene.add(this.stemLine);
   }
 
+  /** 落点环顶点重建（局部坐标）：命中地形时顶点 Y = 世界沙面高度（组原点 y=0，无旋转 → 局部即世界）；
+   *  命中遮挡体时组被摆到命中点并旋转为「贴着表面、法线朝向射手」的竖直面，局部 XZ 即切平面，局部 Y(=法线) 只做微小抬升防 Z-fighting。 */
+  private rebuildDisc(impact: THREE.Vector3, radius: number, kind: string): void {
+    const onTerrain = kind === 'terrain';
+    const lift = 0.07 + radius * 0.012; // 远距离按比例抬高：避免深度精度不足产生闪烁
+    const pos = this.impactGeom.getAttribute('position') as THREE.BufferAttribute;
+    const arr = pos.array as Float32Array;
+    const n = pos.count;
+    for (let i = 0; i < n; i++) {
+      const ux = arr[i * 3];
+      const uz = arr[i * 3 + 2];
+      arr[i * 3 + 1] = onTerrain ? groundAt(impact.x + ux * radius, impact.z + uz * radius) + lift : lift;
+    }
+    pos.needsUpdate = true;
+  }
+
   /** 每帧更新：muzzle 为炮口世界位姿，camera 用于保持落点标记屏幕尺寸适中 */
   update(dt: number, muzzle: { origin: THREE.Vector3; dir: THREE.Vector3 }, camera: THREE.Camera): BallisticPrediction | null {
     this.time += dt;
     const { origin, dir } = muzzle;
 
-    // 弹药落点预测
+    // 弹药落点预测（地形 + 遮挡体取最早命中）
     const pred = predictImpact(origin, dir);
     this.lastPred = pred;
     if (!pred) {
       this.impactGroup.visible = false;
       this.pinSprite.visible = false;
       this.stemLine.visible = false;
+      this.occluded = false;
       return null;
     }
+    const impact = pred.impact;
+    const onTerrain = pred.kind === 'terrain';
+
+    // 落点是否被地形 / 遮挡体挡住（调试状态用）
+    const cam = camera.position;
+    this.occluded = isOccludedFrom(cam.x, cam.y, cam.z, impact.x, impact.y, impact.z);
+
     this.impactGroup.visible = true;
-    // 远距离时按比例抬高，避免地面深度精度不足导致标记被地表遮挡/闪烁
-    const lift = 0.06 + pred.range * 0.0012;
-    this.impactGroup.position.set(pred.impact.x, pred.impact.y + lift, pred.impact.z);
-    const radius = 4.2 + pred.range * 0.011;
+    // 地形：贴地大环；遮挡体（晶柱/残骸/岩石/台地/环轨/敌坦）：较小的贴面环，沿表面法线朝向射手
+    const radius = onTerrain ? 4.2 + pred.range * 0.011 : 2.4 + pred.range * 0.007;
     const pulse = 1 + 0.045 * Math.sin(this.time * 5.5);
-    this.impactMesh.scale.setScalar(radius * pulse);
-    this.impactMesh.rotation.z = this.time * 0.22;
-    // 扩散脉冲环：半径由 0.55R 扩至 1.45R 并淡出
+    const lift = 0.07 + radius * 0.012;
+    // 遮挡体表面法线近似 = 弹道水平来向的反方向（指向射手一侧）；竖直面法线 = +Z 经 Ry(yaw) 旋转后得到
+    const hl = Math.hypot(dir.x, dir.z) || 1;
+    const nx = -dir.x / hl;
+    const nz = -dir.z / hl;
+    // 贴地顶点重建：落点移动 > 4 cm / 半径变化 > 2% / 表面类型变化 时重算
+    const moved = Math.abs(impact.x - this.discX) + Math.abs(impact.y - this.discY) + Math.abs(impact.z - this.discZ) > 0.04;
+    if (moved || Math.abs(radius - this.discR) > radius * 0.02 || pred.kind !== this.discKind) {
+      this.discX = impact.x;
+      this.discY = impact.y;
+      this.discZ = impact.z;
+      this.discR = radius;
+      this.discKind = pred.kind;
+      this.rebuildDisc(impact, radius, pred.kind);
+    }
+    if (onTerrain) {
+      // 组原点固定在世界 XZ（顶点 Y 为世界高度）；XZ 脉冲缩放围绕落点中心
+      this.impactGroup.position.set(impact.x, 0, impact.z);
+      this.impactGroup.quaternion.identity();
+    } else {
+      // 顶点为局部坐标：组原点 = 命中点，绕 X 立起 π/2 再绕 Y 转到法线方向（局部 +Y → 水平法线 (nx,0,nz)）
+      this.impactGroup.position.set(impact.x, impact.y, impact.z);
+      this.impactGroup.quaternion.setFromEuler(_discEuler.set(Math.PI / 2, Math.atan2(nx, nz), 0, 'YXZ'));
+    }
+    this.impactMesh.scale.set(pulse, 1, pulse);
+    this.impactTex.rotation = this.time * 0.22;
+
+    // 扩散脉冲环：半径由 0.55R 扩至 1.45R 并淡出；地形命中时顶点逐帧贴合沙面，遮挡体命中时在切平面内扩散
     const ph = (this.time * 0.85) % 1;
     const pr = radius * (0.55 + ph * 0.95);
-    this.impactPulse.scale.setScalar(pr);
+    const ppos = this.pulseGeom.getAttribute('position') as THREE.BufferAttribute;
+    const parr = ppos.array as Float32Array;
+    const pn = ppos.count;
+    if (onTerrain) {
+      this.impactPulse.position.y = 0;
+      for (let i = 0; i < pn; i++) {
+        const ux = parr[i * 3];
+        const uz = parr[i * 3 + 2];
+        parr[i * 3 + 1] = groundAt(impact.x + ux * pr, impact.z + uz * pr) + lift + 0.03 * (1 - ph);
+      }
+    } else {
+      // 遮挡体命中：局部平面内扩散，沿法线抬升 lift 防穿插
+      this.impactPulse.position.y = 0;
+      for (let i = 0; i < pn; i++) parr[i * 3 + 1] = lift + 0.02;
+    }
+    ppos.needsUpdate = true;
+    this.impactPulse.scale.set(pr, 1, pr);
     this.impactPulseMat.opacity = 0.55 * (1 - ph) * (1 - ph);
 
-    // 悬浮图钉：位于落点正上方，恒定屏幕尺寸，随落点收缩脉冲
+    // 悬浮图钉：地形落点在图钉位于落点正上方；遮挡体落点则沿表面法线向射手一侧浮出，避免埋进晶柱/残骸内部
     const stemH = 5.2 + pred.range * 0.004;
-    const pinPos = this.pinPos.set(pred.impact.x, pred.impact.y + lift + stemH, pred.impact.z);
-    const pinCamDist = camera.position.distanceTo(pinPos);
+    let stemX: number, stemY: number, stemZ: number;
+    if (onTerrain) {
+      stemX = impact.x;
+      stemY = impact.y + lift + 0.25;
+      stemZ = impact.z;
+      this.pinPos.set(impact.x, impact.y + lift + stemH, impact.z);
+    } else {
+      const out = 1.0 + radius * 0.3;
+      stemX = impact.x + nx * 0.06;
+      stemY = impact.y;
+      stemZ = impact.z + nz * 0.06;
+      this.pinPos.set(impact.x + nx * out, impact.y + stemH * 0.5, impact.z + nz * out);
+    }
+    const pinPos = this.pinPos;
+    const pinCamDist = cam.distanceTo(pinPos);
     this.pinSprite.position.copy(pinPos);
     this.pinSprite.scale.setScalar(Math.max(1.4, pinCamDist * 0.046) * (1 + 0.05 * Math.sin(this.time * 5.5)));
     this.pinMat.opacity = 0.86 + 0.12 * Math.sin(this.time * 5.5);
     this.pinSprite.visible = true;
     const stemArr = this.stemGeom.getAttribute('position') as THREE.BufferAttribute;
-    stemArr.setXYZ(0, pred.impact.x, pred.impact.y + lift + 0.25, pred.impact.z);
+    stemArr.setXYZ(0, stemX, stemY, stemZ);
     stemArr.setXYZ(1, pinPos.x, pinPos.y, pinPos.z);
     stemArr.needsUpdate = true;
     this.stemLine.visible = true;
     return pred;
   }
 
-  get debugState(): { impactVisible: boolean; predRange: number | null; predTof: number | null } {
+  get debugState(): {
+    impactVisible: boolean;
+    predRange: number | null;
+    predTof: number | null;
+    predKind: string | null;
+    occluded: boolean;
+    pinDepthTest: boolean;
+    stemDepthTest: boolean;
+  } {
     return {
-      impactVisible: this.impactGroup.visible && this.pinSprite.visible,
+      impactVisible: this.impactGroup.visible && this.pinSprite.visible && !this.occluded,
       predRange: this.lastPred ? this.lastPred.range : null,
       predTof: this.lastPred ? this.lastPred.tof : null,
+      predKind: this.lastPred ? this.lastPred.kind : null,
+      occluded: this.occluded,
+      pinDepthTest: this.pinMat.depthTest,
+      stemDepthTest: this.stemMat.depthTest,
     };
   }
 }

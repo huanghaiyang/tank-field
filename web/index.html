@@ -3,9 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <meta name="description" content="ARK-9 棱镜科幻主战坦克可动模型预览：Vite + Three.js + Rust" />
+    <meta name="description" content="ARK-9 棱镜科幻主战坦克可动模型预览：Vite + Three.js 纯前端单机（无后端）" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <title>ARK-9「棱镜」可动预览 · Vite + Three.js + Rust</title>
+    <title>ARK-9「棱镜」可动预览 · Vite + Three.js 单机版</title>
   </head>
   <body>
     <canvas id="scene"></canvas>
@@ -37,16 +37,16 @@
           <div class="brand-mark">ARK<span>-9</span></div>
           <div class="brand-text">
             <h1>「棱镜」科幻主战坦克 · 可动预览</h1>
-            <p>Blender 可动模型 → GLB 层级 → Three.js 实时 PBR ｜ 弹道解算由 Rust 火控服务完成</p>
+            <p>Blender 可动模型 → GLB 层级 → Three.js 实时 PBR ｜ 纯前端单机：火控弹道由浏览器本地实时求解</p>
           </div>
         </div>
         <div class="top-meta">
-          <span class="pill" id="backend-pill"><i></i><span id="val-backend">连接后端…</span></span>
+          <span class="pill ok" id="backend-pill"><i></i><span id="val-backend">单机离线 · 本地火控</span></span>
           <button class="chip chip-level" id="level-chip" type="button" title="选择关卡 (L)"><span id="level-chip-text">关卡 · 赤漠棱镜</span></button>
           <button class="chip chip-quality" id="quality-chip" type="button" title="打开画质设置 (P)"><span id="quality-chip-text">画质 · 高</span></button>
           <span class="chip">Vite 8</span>
           <span class="chip">Three.js r187</span>
-          <span class="chip">Rust 1.99</span>
+          <span class="chip">本地火控</span>
           <span class="chip">PBR ×8</span>
         </div>
       </header>
@@ -68,15 +68,16 @@
       </aside>
 
       <aside class="panel firelog">
-        <div class="panel-head"><span class="dot orange"></span>火控弹道 <small>RUST FIRE CONTROL</small></div>
+        <div class="panel-head"><span class="dot orange"></span>火控弹道 <small>LOCAL FIRE CONTROL</small></div>
         <div class="kv"><span>解算器</span><b id="val-solver" class="mono">待命</b></div>
         <div class="kv"><span>水平射程</span><b id="val-range" class="mono">— m</b></div>
         <div class="kv"><span>飞行时间</span><b id="val-tof" class="mono">— s</b></div>
         <div class="kv"><span>弹道顶点</span><b id="val-apex" class="mono">— m</b></div>
         <div class="kv"><span>落点坐标</span><b id="val-impact" class="mono">—</b></div>
+        <div class="kv"><span>命中表面</span><b id="val-hit" class="mono">—</b></div>
         <div class="log-title">射击记录</div>
         <ol id="shot-list" class="shot-list"><li class="empty">尚未开火 — 按 空格 或点击场景发射主炮</li></ol>
-        <div class="spec-line">预览用降速演示弹道：初速 260 m/s（实装 1750 m/s），240 Hz 步长积分 + 二次阻力</div>
+        <div class="spec-line">本地实时求解：初速 260 m/s（实装 1750 m/s）· 240 Hz 积分 + 二次阻力 · 地形与遮挡体（晶柱 / 残骸 / 岩石 / 台地）统一碰撞</div>
       </aside>
 
       <div class="battle-strip" id="battle-strip">

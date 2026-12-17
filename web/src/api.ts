@@ -1,7 +1,20 @@
-// Rust 后端火控 API 封装 + 本地回退弹道（后端不可用时仍可演示开火）
+/**
+ * 本地火控 / 弹道求解器 —— 纯前端单机实现（无后端、无网络请求）。
+ *
+ * 物理模型：半隐式欧拉 240 Hz + 重力 9.81 m/s² + 二次空气阻力（drag 1.8e-4）。
+ * 落点碰撞面（按先后取最早命中）：
+ *   1) 当前关卡地形高度场（试炼场 y=0；沙漠关卡 = desertHeight 沙丘 + 河床）
+ *   2) 场景遮挡体（棱镜晶柱 / 货运残骸 / 岩石 / 台地 / 环轨 / 敌坦包围球，见 obstacles.ts）
+ * 开火时的可视弹丸、HUD 火控读数与落点指示器全部由同一个求解器驱动，物理完全一致。
+ */
 import { groundAt } from './terrain';
+import { pointInAny, segmentHit, type ObstacleKind } from './obstacles';
 
 export type Vec3 = [number, number, number];
+
+export const PREVIEW_MUZZLE_VELOCITY = 260;
+export const PREVIEW_GRAVITY = 9.81;
+export const PREVIEW_DRAG = 0.00018;
 
 export interface FireRequest {
   origin: Vec3;
@@ -10,13 +23,15 @@ export interface FireRequest {
   power?: number;
   gravity?: number;
   drag?: number;
-  /** 落点碰撞面：'desert' = 沙丘地形高度场（与前端 desertHeight 一致）；缺省 / 'flat' = 平面 y=0 */
+  /** 保留字段（兼容旧调用）：落点碰撞面始终取「当前关卡地形 + 遮挡体」，此字段不再影响结果 */
   terrain?: 'desert' | 'flat';
 }
 
 export interface FireSolution {
   ok: boolean;
   shot_id: number;
+  /** 解算时刻（unix 秒）；敌军弹丸自建解算对象时可省略 */
+  at?: number;
   solver: string;
   muzzle_velocity: number;
   power: number;
@@ -28,8 +43,9 @@ export interface FireSolution {
   apex: number;
   steps: number;
   impact: Vec3;
+  /** 弹丸最终命中的表面类型：terrain = 地形；其余为遮挡体类型（敌军自建解算对象时可省略） */
+  hit_kind?: 'terrain' | ObstacleKind;
   samples: Vec3[];
-  fallback?: boolean;
 }
 
 export interface ShotSummary {
@@ -40,125 +56,161 @@ export interface ShotSummary {
   apex: number;
   speed: number;
   impact: Vec3;
+  hit_kind?: 'terrain' | ObstacleKind;
 }
 
-export interface HealthInfo {
-  ok: boolean;
-  service: string;
-  version: string;
-  uptime_sec: number;
-  shots_total: number;
+/** 轻量弹道结果（不记录采样点，供落点指示器 / 提前量迭代高频调用） */
+export interface ImpactResult {
+  x: number;
+  y: number;
+  z: number;
+  range: number;
+  tof: number;
+  apex: number;
+  steps: number;
+  kind: 'terrain' | ObstacleKind;
 }
 
-export interface VehicleSpec {
-  ok: boolean;
-  vehicle: Record<string, any>;
-  integrated_stack?: string[];
-  materials?: string[];
-  ballistics_note?: string;
-  controls?: Record<string, string>;
-}
+let shotSeq = 0;
 
-const API_BASE = '';
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ${path}`);
-  }
-  return (await res.json()) as T;
-}
-
-export async function apiHealth(): Promise<HealthInfo> {
-  return request<HealthInfo>('/api/health');
-}
-
-export async function apiSpec(): Promise<VehicleSpec> {
-  return request<VehicleSpec>('/api/spec');
-}
-
-export async function apiFire(req: FireRequest): Promise<FireSolution> {
-  return request<FireSolution>('/api/fire', { method: 'POST', body: JSON.stringify(req) });
-}
-
-export async function apiShots(): Promise<ShotSummary[]> {
-  const r = await request<{ ok: boolean; shots: ShotSummary[] }>('/api/shots');
-  return r.shots ?? [];
-}
-
-export async function apiClearShots(): Promise<void> {
-  await request('/api/shots', { method: 'DELETE' });
-}
-
-/** 本地回退弹道（算法与 Rust 服务端一致：半隐式欧拉 240 Hz + 二次阻力），仅在服务端离线时使用。 */
-export function localFallbackFire(req: FireRequest): FireSolution {
-  const dl = Math.hypot(...req.dir) || 1;
-  const dir: Vec3 = [req.dir[0] / dl, req.dir[1] / dl, req.dir[2] / dl];
-  const speed = Math.min(5000, Math.max(10, (req.muzzle_velocity ?? 260) * (req.power ?? 1)));
-  const g = req.gravity ?? 9.81;
-  const drag = req.drag ?? 0.00018;
+/**
+ * 240 Hz 半隐式欧拉弹道积分核心（零 THREE 依赖、不分配采样数组）。
+ * 返回的命中点已用线性插值 / 二分精化到表面（地形与遮挡体取沿弹道更早到达者）。
+ */
+export function integrateShot(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  speed: number,
+  g: number,
+  drag: number,
+  samples?: Vec3[] | null
+): ImpactResult {
   const dt = 1 / 240;
-  const p: Vec3 = [...req.origin];
-  const v: Vec3 = [dir[0] * speed, dir[1] * speed, dir[2] * speed];
-  const samples: Vec3[] = [[...p]];
+  const recordEvery = 8; // 每 1/30 s 记录一个采样点
+  let px = ox, py = oy, pz = oz;
+  let vx = dx * speed, vy = dy * speed, vz = dz * speed;
   let t = 0;
   let step = 0;
-  let apex = p[1];
-  let impact: Vec3 = [...p];
+  let apex = py;
+  if (samples) samples.push([px, py, pz]);
+  let pg = groundAt(px, pz);
+  let hitKind: 'terrain' | ObstacleKind = 'terrain';
+  let ix = px, iy = py, iz = pz;
   let tof = 0;
   let hit = false;
-  // 落点碰撞面 = 当前关卡地形高度场（试炼场恒 0；沙漠关卡即沙丘 + 河床浅谷）
-  let pg = groundAt(p[0], p[2]);
+
   while (t < 30) {
-    const vm = Math.hypot(v[0], v[1], v[2]);
-    v[0] += -drag * vm * v[0] * dt;
-    v[1] += (-g - drag * vm * v[1]) * dt;
-    v[2] += -drag * vm * v[2] * dt;
-    const prev = [...p] as Vec3;
-    p[0] += v[0] * dt;
-    p[1] += v[1] * dt;
-    p[2] += v[2] * dt;
+    const vm = Math.sqrt(vx * vx + vy * vy + vz * vz);
+    vx += -drag * vm * vx * dt;
+    vy += (-g - drag * vm * vy) * dt;
+    vz += -drag * vm * vz * dt;
+    const cx = px, cy = py, cz = pz; // 上一步位置
+    px += vx * dt;
+    py += vy * dt;
+    pz += vz * dt;
     t += dt;
     step += 1;
-    if (p[1] > apex) apex = p[1];
-    const ng = groundAt(p[0], p[2]);
-    if (p[1] <= ng && prev[1] >= pg) {
-      const denom = prev[1] - pg - (p[1] - ng);
-      const f = denom > 1e-9 ? Math.min(1, Math.max(0, (prev[1] - pg) / denom)) : 0;
-      impact = [prev[0] + (p[0] - prev[0]) * f, pg + (ng - pg) * f, prev[2] + (p[2] - prev[2]) * f];
-      tof = t - dt + dt * f;
-      samples.push(impact);
+    if (py > apex) apex = py;
+
+    // 1) 地形：高度场跨越检测 + 线性插值到表面
+    const ng = groundAt(px, pz);
+    let fTerrain = -1;
+    if (py <= ng && cy >= pg) {
+      const denom = cy - pg - (py - ng);
+      fTerrain = denom > 1e-9 ? Math.min(1, Math.max(0, (cy - pg) / denom)) : 0;
+    }
+
+    // 2) 遮挡体：线段入体检测（步进末段二分求进入比例）
+    let fObs = -1;
+    let obsKind: ObstacleKind | null = null;
+    const seg = segmentHit(cx, cy, cz, px, py, pz);
+    if (seg) {
+      fObs = seg.f;
+      obsKind = seg.kind;
+    }
+
+    if (fTerrain >= 0 || fObs >= 0) {
+      if (fObs >= 0 && (fTerrain < 0 || fObs <= fTerrain)) {
+        // 遮挡体更早被命中
+        const f = fObs;
+        ix = cx + (px - cx) * f;
+        iy = cy + (py - cy) * f;
+        iz = cz + (pz - cz) * f;
+        tof = t - dt + dt * f;
+        hitKind = obsKind as ObstacleKind;
+      } else {
+        ix = cx + (px - cx) * fTerrain;
+        iy = pg + (ng - pg) * fTerrain;
+        iz = cz + (pz - cz) * fTerrain;
+        tof = t - dt + dt * fTerrain;
+        hitKind = 'terrain';
+      }
+      if (samples) samples.push([ix, iy, iz]);
       hit = true;
       break;
     }
     pg = ng;
-    if (step % 8 === 0) samples.push([...p]);
-    if (samples.length > 1200) break;
+    if (samples && step % recordEvery === 0) samples.push([px, py, pz]);
+    if (samples && samples.length > 1200) break;
   }
+
   if (!hit) {
-    impact = [...p];
+    ix = px; iy = py; iz = pz;
     tof = t;
-    samples.push(impact);
+    if (samples) samples.push([ix, iy, iz]);
   }
-  const range = Math.hypot(impact[0] - req.origin[0], impact[2] - req.origin[2]);
+  const range = Math.hypot(ix - ox, iz - oz);
+  return { x: ix, y: iy, z: iz, range, tof, apex, steps: step, kind: hitKind };
+}
+
+/** 轻量查询：给定炮口与单位射向，返回弹道落点（地形 + 遮挡体，取最早命中）。 */
+export function quickImpact(
+  ox: number, oy: number, oz: number,
+  dx: number, dy: number, dz: number,
+  v0 = PREVIEW_MUZZLE_VELOCITY,
+  g = PREVIEW_GRAVITY,
+  drag = PREVIEW_DRAG
+): ImpactResult {
+  const dl = Math.hypot(dx, dy, dz) || 1;
+  return integrateShot(ox, oy, oz, dx / dl, dy / dl, dz / dl, v0, g, drag, null);
+}
+
+/** 主炮开火 / 火控面板使用的完整解算（记录每 1/30 s 采样点，供曳光弹与弹道轨迹渲染）。 */
+export function solveFire(req: FireRequest): FireSolution {
+  const dl = Math.hypot(req.dir[0], req.dir[1], req.dir[2]) || 1;
+  const dir: Vec3 = [req.dir[0] / dl, req.dir[1] / dl, req.dir[2] / dl];
+  const power = req.power ?? 1;
+  const speed = Math.min(5000, Math.max(10, (req.muzzle_velocity ?? PREVIEW_MUZZLE_VELOCITY) * power));
+  const g = Math.min(50, Math.max(0, req.gravity ?? PREVIEW_GRAVITY));
+  const drag = Math.min(2, Math.max(0, req.drag ?? PREVIEW_DRAG));
+  const samples: Vec3[] = [];
+  const r = integrateShot(req.origin[0], req.origin[1], req.origin[2], dir[0], dir[1], dir[2], speed, g, drag, samples);
+  shotSeq = (shotSeq + 1) % 100000;
   return {
     ok: true,
-    shot_id: Date.now() % 100000,
-    solver: 'ts-fallback-euler-240Hz',
+    shot_id: shotSeq,
+    at: Date.now() / 1000,
+    solver: 'local-euler-240Hz',
     muzzle_velocity: speed,
-    power: req.power ?? 1,
+    power,
     gravity: g,
     drag,
     dir,
-    time_of_flight: tof,
-    range,
-    apex,
-    steps: step,
-    impact,
+    time_of_flight: r.tof,
+    range: r.range,
+    apex: r.apex,
+    steps: r.steps,
+    impact: [r.x, r.y, r.z],
+    hit_kind: r.kind,
     samples,
-    fallback: true,
   };
+}
+
+/** 供调试钩子使用：判断某点是否在遮挡体内（返回类型名或 null） */
+export function blockerAt(x: number, y: number, z: number): ObstacleKind | null {
+  return pointInAny(x, y, z);
 }
