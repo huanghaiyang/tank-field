@@ -26,6 +26,11 @@ OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "pub
 GLB_SRC = os.path.normpath(GLB_SRC)
 OUT = os.path.normpath(OUT)
 
+# 减面目标（三角面）：源模型 27.9 万面 / 171k 顶点（未压缩顶点属性 ≈12.3MB）。
+# Toy 整包上限 50MB，且 B 站 App 移动端 WebView 要同时渲染 9 名步兵；
+# 68k 面 ≈ 0.25 比例，保留写实轮廓/UV/骨骼权重（顶点组插值），导出体积降到 ~4MB。
+DECIMATE_TO_TRIS = 68000
+
 CLIPS = [
     # (track / clip name, Mixamo FBX, seconds to keep, loop)
     ("Idle", "Rifle Idle.fbx", 6.0, True),
@@ -120,6 +125,31 @@ def main():
     for a in list(bpy.data.actions):
         bpy.data.actions.remove(a)
     print("TARGET", tarm.name, "bones", len(tarm.data.bones), "scale", tuple(round(v, 4) for v in tarm.scale))
+
+    # ---- 1b. 减面：Decimate(COLLAPSE) 放在 Armature 之前应用，保留 UV 与骨骼权重 ----
+    body = bpy.data.objects.get("SoldierBody")
+    if body is not None and DECIMATE_TO_TRIS > 0:
+        before_tris = sum(len(p.vertices) - 2 for p in body.data.polygons)
+        before_verts = len(body.data.vertices)
+        if before_tris > DECIMATE_TO_TRIS:
+            ratio = DECIMATE_TO_TRIS / float(before_tris)
+            bpy.ops.object.select_all(action="DESELECT")
+            bpy.context.view_layer.objects.active = body
+            body.select_set(True)
+            mod = body.modifiers.new(name="ToyDecimate", type="DECIMATE")
+            mod.decimate_type = "COLLAPSE"
+            mod.ratio = ratio
+            mod.use_collapse_triangulate = True
+            # 新修改器默认追加在 Armature 之后，先移到索引 0 再应用
+            while body.modifiers[0] != mod:
+                bpy.ops.object.modifier_move_up(modifier=mod.name)
+            bpy.ops.object.modifier_apply(modifier=mod.name)
+            # 限制每顶点 ≤4 骨骼权重并归一化（匹配 JOINTS_0/WEIGHTS_0 单组）
+            bpy.ops.object.vertex_group_limit_total(group_select_mode="ALL", limit=4)
+            bpy.ops.object.vertex_group_normalize_all(group_select_mode="ALL", lock_active=False)
+            after_tris = sum(len(p.vertices) - 2 for p in body.data.polygons)
+            print("DECIMATE_DONE tris %d -> %d (ratio %.3f) verts %d -> %d vgroups %d" % (
+                before_tris, after_tris, ratio, before_verts, len(body.data.vertices), len(body.vertex_groups)))
 
     tgt_bone = {b.name: b for b in tarm.data.bones}
     mapped = [(s, d) for s, d in BONE_MAP if tgt_bone.get(d) is not None]

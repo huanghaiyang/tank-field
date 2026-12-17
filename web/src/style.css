@@ -21,8 +21,22 @@ html, body {
   margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   background: var(--bg); color: var(--text); font-family: var(--sans);
   -webkit-font-smoothing: antialiased; user-select: none;
+  overscroll-behavior: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
 }
 #scene { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; outline: none; cursor: none !important; }
+
+/* 触屏竖屏提示（仅粗略指针且竖屏时显示；横屏或桌面隐藏） */
+#rotate-tip {
+  display: none; position: absolute; left: 50%; top: 8px; transform: translateX(-50%); z-index: 40;
+  max-width: calc(100vw - 20px); padding: 6px 12px; border-radius: 999px; white-space: nowrap;
+  font-size: 11px; font-weight: 600; letter-spacing: 0.03em; color: #ffe2c4;
+  background: rgba(24, 16, 10, 0.88); border: 1px solid rgba(255, 150, 72, 0.55);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); pointer-events: none !important;
+  overflow: hidden; text-overflow: ellipsis;
+}
+@media (orientation: portrait) and (pointer: coarse) {
+  #rotate-tip { display: block; }
+}
 
 /* ---------- 鼠标准星（替代系统光标） ---------- */
 #cursor-reticle {
@@ -269,6 +283,69 @@ kbd {
   .kv { font-size: 11.5px; padding: 4px 0; }
   .topbar { padding: 10px 12px; }
   .brand-mark { font-size: 16px; padding: 6px 8px; }
+  /* 窄屏竖屏（Toy 手机端）：方向键与动作按钮并排不重叠 */
+  .dpad { left: 6px; bottom: 84px; grid-template-columns: repeat(3, 40px); grid-template-rows: repeat(2, 40px); gap: 4px; }
+  .pad { font-size: 12px; }
+  .pad small { display: none; }
+  .action-bar { right: 6px; bottom: 84px; width: 196px; gap: 4px; }
+  .act { grid-column: span 3; padding: 7px 8px; min-width: 0; gap: 4px; }
+  .act.act-third { grid-column: span 2; padding: 6px 3px; }
+  .act b { font-size: 11px; }
+  .act small { display: none; }
+  .act-fire { padding: 8px 10px; }
+  .act-fire b { font-size: 13px; }
+  .battle-strip { top: 56px; right: 6px; }
+  .telemetry { top: 54px; left: 6px; }
+  #toast { bottom: 86px; }
+}
+/* 触屏设备（B 站 Toy / 手机）：隐藏键位提示（SPACE / V / F·开 …），按钮只保留中文功能名 */
+@media (pointer: coarse) {
+  .act small { display: none; }
+}
+/* 手机竖屏（Toy App 内竖持）：让出画面，只保留「横屏提示 + 战斗条 + 准星读数 + 触屏按钮」 */
+@media (max-width: 560px) and (orientation: portrait) {
+  .topbar { padding: 44px 12px 8px; }
+  .brand-text h1 { font-size: 13px; white-space: nowrap; }
+  .top-meta { display: none; }
+  .telemetry, .firelog, .hint-bar { display: none; }
+  .battle-strip { top: 90px; left: 6px; right: 6px; transform: none; justify-content: center; padding: 3px 4px; overflow: hidden; }
+  .bs-item { padding: 1px 5px; font-size: 10px; }
+  .bs-item:nth-child(n + 4) { display: none; }
+  .dpad { bottom: 14px; }
+  .action-bar { bottom: 14px; }
+  #toast { bottom: 84px; }
+}
+/* 横屏手机 / 矮视口（Toy 在 B 站 App 内横屏 800×360~420 一类的容器） */
+@media (max-height: 560px) {
+  .topbar { padding: 6px 12px 10px; }
+  .brand { gap: 8px; }
+  .brand-mark { font-size: 15px; padding: 5px 8px; }
+  .brand-text h1 { font-size: 13px; margin: 0; white-space: nowrap; }
+  .brand-text p { display: none; }
+  .top-meta { gap: 5px; max-width: 48vw; }
+  .top-meta .chip { display: none; }
+  .panel { top: 52px; }
+  .telemetry, .firelog { display: none; } /* 矮视口让出画面：速度见准星读数 / 战斗条，仰角与落点见准星读数 */
+  .battle-strip { top: 46px; left: 50%; right: auto; transform: translateX(-50%); padding: 2px 6px; }
+  .bs-item { padding: 1px 6px; font-size: 10px; }
+  .bs-item:nth-child(n + 4) { display: none; }
+  .dpad { left: 10px; bottom: 10px; grid-template-columns: repeat(3, 48px); grid-template-rows: repeat(2, 44px); gap: 5px; }
+  .pad { font-size: 14px; }
+  .pad small { display: none; }
+  .action-bar { right: 10px; bottom: 10px; width: 214px; gap: 4px; }
+  .act { min-width: 0; padding: 5px 8px; gap: 5px; }
+  .act.act-third { padding: 5px 4px; }
+  .act.act-third b { font-size: 10px; }
+  .act.act-third small { display: none; }
+  .act b { font-size: 11px; }
+  .act small { font-size: 8px; }
+  .act-fire { padding: 7px 10px; }
+  .act-fire b { font-size: 14px; }
+  .hint-bar { display: none; }
+  #toast { bottom: 96px; }
+  .quality-panel, .level-panel { max-height: calc(100vh - 12px); padding: 10px 12px 10px; }
+  .q-row { padding: 5px 0; }
+  .level-info p { display: none; }
 }
 /* ---------- 画质分级菜单（全手动设定，无自动降画质） ---------- */
 .chip-quality {

@@ -44,8 +44,8 @@ export async function applyArk9Materials(
     Object.entries(PBR_DEFS).map(async ([matName, def]) => {
       const [map, normalMap, orm] = await Promise.all([
         loadTex(`${base}pbr/${def.set}_BaseColor.jpg`, true),
-        loadTex(`${base}pbr/${def.set}_Normal.png`, false),
-        loadTex(`${base}pbr/${def.set}_ORM.png`, false),
+        loadTex(`${base}pbr/${def.set}_Normal.jpg`, false),
+        loadTex(`${base}pbr/${def.set}_ORM.jpg`, false),
       ]);
       const aoMap = orm.clone();
       aoMap.channel = 0;

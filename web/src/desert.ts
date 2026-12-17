@@ -286,9 +286,9 @@ export class DesertLevel {
     };
     const loadSet = async (key: string): Promise<TexSet> => {
       const [map, normalMap, orm] = await Promise.all([
-        loadTex(`tex_${key}_basecolor.png`, true),
-        loadTex(`tex_${key}_normal.png`, false),
-        loadTex(`tex_${key}_orm.png`, false),
+        loadTex(`tex_${key}_basecolor.jpg`, true),
+        loadTex(`tex_${key}_normal.jpg`, false),
+        loadTex(`tex_${key}_orm.jpg`, false),
       ]);
       const aoMap = orm.clone();
       aoMap.channel = 0;

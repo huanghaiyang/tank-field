@@ -3,6 +3,8 @@
 在浏览器中实时预览 `blender/ARK9_MASTER.blend` 导出的可动模型：8 套写实 PBR 贴图（BaseColor / Normal / ORM）、
 履带差速行驶与转向、炮塔/火炮瞄准、主炮后坐与弹道、**本地 240 Hz 火控求解（零后端、零网络请求）**、落点爆炸、RCWS 点射、战斗姿态展开。
 
+**v8 哔哩哔哩 Toy 上架打包（最新）**：① **包体从 82 MB 压到 31 MB**（Toy 默认整包上限 50 MB、`index.html` ≤ 1 MB、图片任一边 < 10000 px）：`web/public/pbr` 与 `web/public/levels/desert` 的 Normal / ORM PNG（30 MB）改为 JPEG q=92 / 4:4:4（分辨率不变，ORM 三通道独立不抽样），BaseColor q=90，`materials.ts` / `desert.ts` 改引用 `.jpg`；`blender/build_enemy_soldier.py` 增加 `DECIMATE_TO_TRIS = 68000`（Blender Decimate COLLAPSE，279k → 68k 三角面，保留 UV 与 24 骨骼权重并限制每顶点 ≤4 权重归一化），`enemy_soldier.glb` 13.8 MB → 5.0 MB。② **Toy 容器 / 触屏适配**：`controls.touches = { ONE: PAN(enablePan=false→空操作), TWO: DOLLY_ROTATE }`——单指在画面上拖动 = 移动准星「指哪打哪」（不锁炮管、不转视角），轻点 = 开火（阈值 550 ms，低帧率机型不被长帧误判），双指捏合缩放 + 旋转视角；`pointerleave` 对触屏保留准星，多指手势取消轻点开火；`style.css` 新增 `@media (max-height:560px)`（横屏手机：隐藏遥测/火控面板与键位提示）、`@media (max-width:560px) and (orientation:portrait)`（竖屏：顶部「横屏游玩体验更佳 · 单指拖动瞄准 / 轻点开火 / 双指缩放旋转视角」提示 + 精简 HUD + 方向键/动作栏并排不重叠）、`@media (pointer:coarse)`（隐藏 SPACE/V/F·开 等键位提示）。③ **上架工具**：`tools/toy/toy.exe`（官方 toy CLI v0.9.0，Windows amd64，sha256 校验）、`tools/toy/toy_doctor.py` 静态预检通过（`ok:true, findings:[]`）；`toy/poster_1200x900.jpg`（4:3 封面，立绘裁切 + 底部压暗 + 字标）、`toy/icon_512.png`（512×512 图标，327 KB ≤ 512 KB）。所有资源均为 `./` 相对路径，可在 `/toy/<slug>/` 子路径下运行（用 `tools/_tmp/serve_subpath.mjs` 在 4188 端口模拟验证）。详见 8.8 / 第 9 节。
+
 **v7 纯前端单机 + 遮挡体感知（最新）**：① **移除 Rust 后端**——`server/` 目录已删除，`start_preview.*` 改为 `vite preview`（默认 4173 端口），火控/弹道求解整体改写为 `api.ts` 内的纯前端 `solveFire()`（240 Hz 半隐式欧拉 + 二次阻力，`drags 1.8e-4 / g 9.81 / v0 260`，命中结果带 `hit_kind`），页面运行期间 **0 条 `/api` 请求**，HUD 求解器显示「本地 · local-euler-240Hz」并新增「命中表面」读数（地形 / 棱镜晶柱 / 货运残骸 / 岩石 / 台地 / 环轨 / 敌坦）。② **遮挡物系统** `obstacles.ts`：在 `desert.ts` 构建道具的同一循环里按 GLB 实测尺寸同步生成 159 个静态碰撞体（晶柱 12 球链随实例缩放/倾斜、残骸偏航 OBB、台地竖直圆柱、岩石 130 椭球、环轨圆环面）+ 2 个敌坦动态包围球，40 m 空间哈希网格（1521 单元）加速；鼠标拾取（`solveMouseAim`）按「敌军包围球 → 遮挡体表面 → 地形」取最近，遮挡体命中时以真实表面高度反解仰角；弹道积分每步同时检测地形跨越与遮挡体 `segmentHit` 取更早命中；试炼场清空碰撞体（`obstacles() → 0`）。③ **落点指示器不再穿透遮挡物**：图钉精灵、竖直标线、落点环、脉冲环全部 `depthTest:true`，落点环改为 20×20 细分平面逐顶点贴合沙面（命中遮挡体时置于命中高度），`isOccludedFrom` 逐帧给出 CPU 视线遮挡标记 `occluded`。
 
 **v5.5 关卡选择 + 「赤漠棱镜」沙漠关卡（最新）**：支持多关卡选择并**默认进入沙漠关卡「赤漠棱镜」**（原试炼场保留为可切换关卡）。顶部状态条新增「关卡 · 赤漠棱镜」chip、右下动作栏新增「关卡」按钮（键盘 `L`），弹出关卡选择窗口（两张图文卡片：赤漠棱镜 / 试炼场，含缩略图、描述、标签与「当前关卡」标记；点击卡片或 `__ARK9__.setLevel('trial'|'desert')` 即时切换，写入 `localStorage['ark9_level_v1']` 与 URL `?level=`，重置坦克/弹药/敌军/特效/相机并弹出提示；`Esc` 优先关闭关卡面板）。沙漠关卡依据已交付的「赤漠棱镜」立绘与场景设计方案实现：Blender 5.2 无头脚本 `blender/build_desert_assets.py` 生成 5 个 GLB（黑曜棱镜晶柱+琥珀发光内核、锈蚀货运舱残骸、分层砂岩台地与岩石、枯灌木、断裂巨环 `RiftRing`，共 20.5k 三角形）并以 Blender Python + numpy 生成 4 套 1024² 程序化 PBR 贴图（沙地风纹 / 含车辙与鹅卵石的砾石河床 / 弱层理砂岩 / 脱漆流锈钢板，各 BaseColor+Normal+ORM，共 12 张）；`web/src/desert.ts` 的 `DesertLevel` 负责 3600 m 风成沙丘地形（世界空间 UV + 顶点色）、砾石河床通道（RGBA 顶点色羽化 + 两道车辙）、12 处棱镜晶柱群 + 碎屑/地面光晕、6 处残骸、10 座台地、130 块岩石、150 丛枯灌木、断裂巨环、双层 GLSL FBM 沙暴幕（翻滚云头 + 金边 + 暗部尘体）、三层风沙粒子、动态 `DESERT_THEME`（雾/天空/半球/太阳/补光/轮廓光/曝光/Bloom/环境反射强度，并给天空着色器新增低空橙→高空钢蓝渐变与收紧的太阳圆盘，试炼场参数全为 0 保持原画面）；`audio.ts` 增加随环境调制的风声循环（试炼场 wind=0，沙漠 ≈0.10）。3 张立绘见 `renders/desert_concept/`，设计方案见 `renders/desert_concept/沙漠战场_场景设计方案.md`。详见 8.5。
@@ -393,3 +395,56 @@ textures/generate_desert_textures.py → web/public/levels/desert/tex_{sand,grav
 - 试炼场回切：`obstacles {staticCount:0, cells:0, dynamic:2}`、`blockerAt(33,8,88)=null`，`prediction {kind:"terrain", range:164.89}`；切回沙漠恢复 159 / 1521 单元。
 - 构建：`tsc --noEmit && vite build` 通过，`dist/assets/index-Cim6aNIb.js`（838.52 kB，gzip 225.93 kB）、`index-CFjvMhQV.css`（18.50 kB）。
 - 交付截图（`renders/web_preview/`）：`desert_v7_01_aim_shard.png`（鼠标指晶柱：准星 + 贴面落点环/图钉 + 读数「遮挡 棱镜晶柱」）、`desert_v7_02_aim_wreck.png`（指残骸）、`desert_v7_03_aim_rock.png`（指岩石，读数「遮挡 岩石」）、`desert_v7_03b_aim_ground.png`（开阔沙地贴地环）、`desert_v7_04_occluded_backside.png`（晶柱背面视角：指示器被晶柱完全挡住）、`desert_v7_05_occluded_side.png`（侧前方：指示器仅露出轮廓外部分）、`desert_v7_05b_surface_marker_closeup.png`（贴面落点环近景）、`desert_v7_06_shard_live_mouse.png`（实时鼠标指晶柱）、`desert_v7_07_fire_at_shard.png`（开火：火控面板「本地 · local-euler-240Hz / 棱镜晶柱 / 83.3 m / 0.323 s」+ 曳光）。
+
+### 8.8 v8 哔哩哔哩 Toy 上架（最新）
+
+**A. 包体压缩（82.2 MB → 31.1 MB，≤ Toy 默认 50 MB 上限）**
+- 贴图：新增 `web/scripts/optimize_textures_jpg.py`，把 `web/public/pbr/*_{Normal,ORM}.png`（21 张里的 16 张）与 `web/public/levels/desert/tex_*_{normal,orm,basecolor}.png`（12 张）转 JPEG：**Normal / ORM q=92 `subsampling=0`（4:4:4，不做色度抽样，法线 XYZ 与 ORM 三通道互不混叠）**，BaseColor q=90；分辨率不变（1024²/2048²）。高熵噪点法线图在 Pillow 12 上 `optimize/progressive` 会抛 `Suspension not allowed here`，脚本按 `optimize+progressive → optimize → progressive → 默认` 逐级回退。`prepare_web_textures.py` 同步改为直接输出 `.jpg`；`materials.ts`（`pbr/${set}_Normal.jpg|_ORM.jpg`）与 `desert.ts`（`tex_${key}_basecolor.jpg|_normal.jpg|_orm.jpg`）改引用。
+  - pbr：27.2 MB → **11.3 MB**（BaseColor 2.18 + Normal 4.14 + ORM 4.95）；沙漠贴图：34.05 MB → **7.7 MB**（sand basecolor 7.15→0.87 MB、sand normal 7.07→0.75 MB）。
+- 步兵减面：`blender/build_enemy_soldier.py` 新增 `DECIMATE_TO_TRIS = 68000`，在 Armature 修改器之前应用 `Decimate(COLLAPSE, use_collapse_triangulate)` → `TERMINATE` 后 `vertex_group_limit_total(4)` + `vertex_group_normalize_all`：**278,969 → 67,999 三角面，171,277 → 58,663 顶点**，6 段 Mixamo 动作重定向照旧烘焙；`enemy_soldier.glb` **13.83 MB → 5.05 MB**（9 名步兵整帧顶点量降 66%，利好手机端 WebView）。
+- 最终 `web/dist`：**31.09 MB / 49 个文件**（ark9.glb 7.35 MB、enemy_soldier.glb 5.05 MB、最大贴图 1.51 MB、JS 839.34 kB gzip 226 kB、CSS 21.12 kB、`index.html` 14,420 B ≤ 1 MB）。
+
+**B. Toy 容器（B 站 App WebView）触屏适配**
+- `main.ts`：`controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE }`——`enablePan=false` 使单指 PAN 为空操作（不旋转视角），双指 = 捏合缩放 + 旋转。
+- 指针事件（`pointerType === 'touch'` 分支，`activeTouches` / `primaryTouchId` / `touchUsed`）：单指按下 → 准星移到手指处并实时解算炮塔方位/仰角/弹道（**不进入 `viewDragging`，炮管不锁**）；拖动 → 准星跟随手指；抬起 → 保留准星与瞄准点（`pointerleave` 触屏忽略）；轻点（位移 ≤6 px 且 `dt < 550 ms`）→ `fireMain()`；第二根手指落下 → 取消轻点开火并忽略第二指的移动，交给 OrbitControls 做双指视角；首次触屏弹 toast「单指拖动移动准星瞄准 · 轻点开火 · 双指缩放/旋转视角」。
+- `style.css`：`html,body { overscroll-behavior:none; -webkit-touch-callout:none; -webkit-tap-highlight-color:transparent }`；`#rotate-tip` 横屏提示仅在 `(orientation: portrait) and (pointer: coarse)` 显示；`@media (pointer: coarse)` 隐藏 `.act small` 键位提示；`@media (max-height: 560px)` 横屏手机布局（隐藏 `.telemetry` / `.firelog` / `.hint-bar` 与 `.top-meta .chip`，战斗条居中只留 3 项，方向键 48 px、动作栏 214 px 贴底）；`@media (max-width: 560px) and (orientation: portrait)` 竖屏布局（顶部 44 px 让出提示条、隐藏遥测/火控/顶栏 chip、战斗条收窄居中、隐藏键位提示）。`index.html` 新增 `<div id="rotate-tip">`。
+- 资源全部相对路径：`dist/index.html` 仅 `./assets/index-*.js|css`、`./favicon.svg`、`./levels/desert/thumb_*.jpg`；`import.meta.env.BASE_URL='./'`，`baseUrl` 拼接 `models/ pbr/ levels/desert/`，可在 `/toy/<slug>/index.html` 子路径下直接运行。
+
+**C. 上架工具与素材**
+- `tools/toy/toy.exe`（官方 CLI v0.9.0，`https://boss.hdslb.com/toy-cli/toy/releases/v0.9.0/toy_windows_amd64.exe`，sha256 与官方 `.sha256` 一致）；`tools/toy/toy_doctor.py`（官方静态预检）：对 `web/dist` 运行 → `{"ok": true, "findings": []}`（0 error / 0 warn / 0 info）。
+- `tools/make_toy_assets.py` → `toy/poster_1200x900.jpg`（1200×900，367 KB；立绘 `desert_01_key_visual.png` 裁 4:3 x∈[205,1741] + 底部渐变 + 「ARK-9「棱镜」 / 科幻主战坦克 · 赤漠棱镜战场」字标）与 `toy/icon_512.png`（512×512，327 KB；4K 主视觉裁方形）。
+
+**D. 验收（无头 Edge + SwiftShader，经 `http://127.0.0.1:4188/toy/ark9-prism/index.html` 子路径托管，`_probe_toy.mjs`，验收后已清理）**
+- 桌面 1440×810：boot 23.4 s，`level=desert, desertReady=true, solverMode=local-frontend, quality=high, ammo=24`，`indicator.predRange 262.6 m / 1.03 s / terrain / pinDepthTest=true`；`obstacles {159, 1521 cells, 2 dynamic}`；`perf: calls 781 / tris 1.90 M / textures 69 / skinned 6 / programs 68`；**0 个 404、0 个 pageerror**（控制台只有 3 条既有 Three.js 弃用/能力 warning）。
+- 减面步兵近景（`toy_02_soldier_closeup.png`）：68k 面写实迷彩步兵奔跑持枪姿态、贴图/法线完好（1 号步兵 pos [-145.3,-4.6,195.7] 距坦克 243.7 m，相机 2.5 m 侧前方近景）。
+- 移动端 844×390 @2x 触屏（`hasTouch/isMobile`，`matchMedia('(pointer: coarse)')=true`）：boot 15.2 s；`layout: telemetry display=none, dpad [10,287,164,380], action-bar [620,227,834,380]` 无重叠；**单指按下并拖动**：`viewDragging=false, pointerInside=true`，`turretYaw −0.0064 → −0.0173 → −0.6968 rad`，`predRange 261.6 → 15.3 m`，相机位移 0.055 m（不转视角）；**拖动后松手不开火**（ammo 24→24，shots 0）；**轻点开火**：`ammo 24 → 23, shots 0 → 1, lastShot {range 16.50, hit_kind:"terrain", solver:"local-euler-240Hz"}`；**双指捏合**：相机距离 `12.02 → 4.49 m`（zoom），ammo 不变；**竖屏 390×844**：`#rotate-tip display=block`，`dpad [6,746,134,830]` / `action-bar [188,663,384,830]` 并排不重叠。
+- 截图（`renders/web_preview/`）：`toy_01_desktop_desert.png`（桌面版默认进沙漠）、`toy_02_soldier_closeup.png`（减面步兵近景）、`toy_03_mobile_landscape_before.png`（横屏手机初始）、`toy_04_mobile_landscape_aim.png`（单指拖动瞄准：准星 + 「炮塔 −40° · 仰角 −4.9° · 落点 17 m」+ 落点环）、`toy_05_mobile_portrait.png`（竖屏：顶部横屏提示 + 精简 HUD）。
+
+## 9. 哔哩哔哩 Toy 上架流程
+
+```powershell
+$TOY = "D:\sgames\blender-work\scifi_tank_ARK9\tools\toy\toy.exe"
+
+# 1) 构建（tsc --noEmit + vite build → web/dist，31 MB）
+cd D:\sgames\blender-work\scifi_tank_ARK9\web; npm run build
+
+# 2) 预检（官方 toy_doctor.py，零依赖）
+python D:\sgames\blender-work\scifi_tank_ARK9\tools\toy\toy_doctor.py D:\sgames\blender-work\scifi_tank_ARK9\web\dist --json
+#    -> {"ok": true, "findings": []}
+
+# 3) 登录（OAuth，浏览器打开链接点「授权」；登录态由 toy CLI 自己保存）
+& $TOY login
+
+# 4) 创建并生成预览（不带 --yes → 只创建、不提交审核）
+& $TOY create D:\sgames\blender-work\scifi_tank_ARK9\web\dist --json `
+  --title "ARK-9「棱镜」科幻主战坦克" --slug "ark9-prism-tank" `
+  --category GAME --theme dark --visibility link-only `
+  --poster D:\sgames\blender-work\scifi_tank_ARK9\toy\poster_1200x900.jpg `
+  --icon   D:\sgames\blender-work\scifi_tank_ARK9\toy\icon_512.png
+
+# 5) 用户看过 preview_url 并明确确认后，同参数加 --yes 提交审核：
+& $TOY create ... --yes --json
+#    后续迭代：toy update <rid> <path> ... --yes；状态查询：toy list --json / toy status <rid> --json
+```
+
+- 约束备忘：整包 ≤ 50 MB（默认账号额度，超过需另行申请）、`index.html` ≤ 1 MB、单图任一边 < 10000 px、只有白名单后缀文件会进包；封面 4:3 ≥ 1200×900 且不得含二维码/站外导流；图标 PNG/JPEG ≤ 512 KB 且宽高 ≤ 1024 px；含自由绘制能力的 Toy 才必须 `--watermark`（本作无自由绘制）。

@@ -1,0 +1,32 @@
+// 减面后敌军步兵近景截图（桌面 1440x810，SwiftShader）
+import { chromium } from 'playwright-core';
+const URL = 'http://127.0.0.1:4188/toy/ark9-prism/index.html';
+const OUT = 'D:/sgames/blender-work/scifi_tank_ARK9/renders/web_preview';
+const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const ARGS = ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--no-first-run', '--disable-extensions'];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const browser = await chromium.launch({ executablePath: EDGE, headless: true, args: ARGS });
+const ctx = await browser.newContext({ viewport: { width: 1440, height: 810 } });
+const page = await ctx.newPage();
+page.on('pageerror', (e) => console.log('PAGEERR', e.message));
+await page.goto(URL, { waitUntil: 'load', timeout: 120000 });
+await page.waitForFunction(() => window.__ARK9__ && window.__ARK9__.perf().frames > 4, null, { timeout: 240000 });
+await page.evaluate(() => { window.__ARK9__.freezeSim(true); });
+await sleep(1500);
+const info = await page.evaluate(() => {
+  const A = window.__ARK9__;
+  const d = A.soldiers();
+  const s = d.list.find((x) => x.hp > 0 && x.state !== 'dead') || d.list.find((x) => x.hp > 0);
+  const [x, y, z] = s.pos;
+  const gy = A.groundY(x + 1.8, z + 1.8);
+  A.freeCam(true);
+  A.setView(x + 1.8, Math.max(gy + 1.4, y + 1.45), z + 1.8, x, y + 1.05, z);
+  A.freeCam(true);
+  return { s, gy, cam: [x + 1.8, Math.max(gy + 1.4, y + 1.45), z + 1.8] };
+});
+await sleep(4500);
+await page.evaluate(() => { const A = window.__ARK9__; const c = A.camera.position; const t = A.controls.target; A.setView(c.x, c.y, c.z, t.x, t.y, t.z); });
+await sleep(2500);
+await page.screenshot({ path: OUT + '/toy_02_soldier_closeup.png' });
+console.log(JSON.stringify(info));
+await browser.close();

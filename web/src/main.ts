@@ -161,6 +161,9 @@ controls.maxPolarAngle = Math.PI * 0.49;
 // 以坦克（controls.target 始终跟随车体）为中心的轨道旋转：右键 / 左键拖动均为旋转，禁用平移舞台
 controls.enablePan = false;
 controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
+// 触屏（B 站 Toy / 移动端）：单指拖动用于「指哪打哪」移动准星瞄准（不转视角、不锁炮管；enablePan=false 使单指 PAN 为空操作）；
+// 双指捏合缩放 + 旋转视角（DOLLY_ROTATE），与鼠标右键拖视角等价。
+controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
 controls.update();
 
 // 天空穹顶（黄昏冷色渐变 + 地平线暖光）
@@ -1487,9 +1490,20 @@ window.addEventListener('blur', () => {
 });
 
 // 指针：鼠标位置直接控炮；左/右键拖动都交给 OrbitControls 绕坦克旋转视角（禁平移）；左键轻点开火
+// 触屏（pointerType === 'touch'）：单指拖动/点按移动准星并实时解算炮塔+仰角+弹道（不锁炮管、不转视角），轻点开火；
+// 双指手势交给 OrbitControls（DOLLY_ROTATE 缩放+旋转视角），多指期间取消开火并忽略第二根手指的移动。
+const activeTouches = new Set<number>();
+let primaryTouchId = -1;
+let touchUsed = false;
+
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('wheel', () => { aimDirty = true; }, { passive: true });
 canvas.addEventListener('pointermove', (e) => {
+  if (e.pointerType === 'touch') {
+    touchUsed = true;
+    // 双指捏合/旋转期间不改准星；只跟随主手指
+    if (activeTouches.size > 1 || e.pointerId !== primaryTouchId) return;
+  }
   pointerInside = true;
   pointerClient.x = e.clientX;
   pointerClient.y = e.clientY;
@@ -1499,10 +1513,37 @@ canvas.addEventListener('pointermove', (e) => {
   aimDirty = true;
   if (pointerDragging && Math.hypot(e.clientX - dragDownPos.x, e.clientY - dragDownPos.y) > 6) pointerMoved = true;
 });
-canvas.addEventListener('pointerleave', () => {
+canvas.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'touch') return; // 触屏抬起后保留准星与瞄准点（无 hover 概念）
   pointerInside = false;
 });
 canvas.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'touch') {
+    if (!touchUsed) {
+      touchUsed = true;
+      showToast('单指拖动移动准星瞄准 · 轻点开火 · 双指缩放/旋转视角', 3600);
+    }
+    activeTouches.add(e.pointerId);
+    if (primaryTouchId < 0) primaryTouchId = e.pointerId;
+    if (e.pointerId === primaryTouchId && activeTouches.size === 1) {
+      // 主手指按下：准星立即移到手指处并重解弹道（不进入 viewDragging —— 炮管不锁定）
+      pointerInside = true;
+      pointerClient.x = e.clientX;
+      pointerClient.y = e.clientY;
+      pointerNdc.x = (e.clientX / window.innerWidth) * 2 - 1;
+      pointerNdc.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      aimOverride = false;
+      aimDirty = true;
+      pointerDragging = true;
+      pointerMoved = false;
+      dragDownPos = { x: e.clientX, y: e.clientY, t: performance.now() };
+    } else {
+      // 第二根手指落下：进入双指视角手势，取消本次轻点开火
+      pointerMoved = true;
+      pointerDragging = false;
+    }
+    return;
+  }
   viewDragging = true;
   reticleEl.classList.add('locked');
   aimReadout.classList.add('locked');
@@ -1512,6 +1553,18 @@ canvas.addEventListener('pointerdown', (e) => {
   dragDownPos = { x: e.clientX, y: e.clientY, t: performance.now() };
 });
 window.addEventListener('pointerup', (e) => {
+  if (e.pointerType === 'touch') {
+    activeTouches.delete(e.pointerId);
+    const wasPrimary = e.pointerId === primaryTouchId;
+    if (activeTouches.size === 0) primaryTouchId = -1;
+    if (!wasPrimary || !pointerDragging) return;
+    pointerDragging = false;
+    aimDirty = true;
+    const dt = performance.now() - dragDownPos.t;
+    // 触屏轻点开火：阈值放宽到 550ms（低帧率机型上 pointerdown→pointerup 的墙钟时间会被长帧拉长）
+    if (!pointerMoved && dt < 550) void fireMain();
+    return;
+  }
   viewDragging = false;
   aimDirty = true;
   reticleEl.classList.remove('locked');
@@ -1521,7 +1574,13 @@ window.addEventListener('pointerup', (e) => {
   const dt = performance.now() - dragDownPos.t;
   if (!pointerMoved && dt < 380) void fireMain();
 });
-canvas.addEventListener('pointercancel', () => {
+canvas.addEventListener('pointercancel', (e) => {
+  if (e.pointerType === 'touch') {
+    activeTouches.delete(e.pointerId);
+    if (activeTouches.size === 0) primaryTouchId = -1;
+    pointerDragging = false;
+    return;
+  }
   viewDragging = false;
   pointerDragging = false;
   reticleEl.classList.remove('locked');
