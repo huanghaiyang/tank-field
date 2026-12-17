@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="description" content="ARK-9 棱镜科幻主战坦克可动模型预览：Vite + Three.js + Rust" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>ARK-9「棱镜」可动预览 · Vite + Three.js + Rust</title>
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+
+    <!-- 鼠标跟随准星（隐藏系统光标） -->
+    <div id="cursor-reticle" aria-hidden="true">
+      <svg viewBox="0 0 64 64" width="64" height="64">
+        <circle cx="32" cy="32" r="21" fill="none" stroke="#58dcff" stroke-opacity="0.85" stroke-width="1.6" stroke-dasharray="36 21" />
+        <circle cx="32" cy="32" r="12" fill="none" stroke="#aef0ff" stroke-opacity="0.55" stroke-width="1" />
+        <path d="M32 2 V16 M32 48 V62 M2 32 H16 M48 32 H62" stroke="#d6f8ff" stroke-width="2.2" stroke-linecap="round" fill="none" />
+        <circle cx="32" cy="32" r="2.4" fill="#ff8a3c" />
+        <path d="M32 21 L36 27 H28 Z" fill="#ff8a3c" fill-opacity="0.9" />
+      </svg>
+    </div>
+    <div id="aim-readout" aria-hidden="true"></div>
+
+    <div id="loading">
+      <div class="load-box">
+        <div class="load-kicker">ARK-9 PRISM · INTERACTIVE PBR PREVIEW</div>
+        <h1>ARK-9「棱镜」可动模型预览</h1>
+        <div class="load-bar"><div id="load-fill"></div></div>
+        <div id="load-text">正在初始化 WebGL 渲染器…</div>
+      </div>
+    </div>
+
+    <div id="ui">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">ARK<span>-9</span></div>
+          <div class="brand-text">
+            <h1>「棱镜」科幻主战坦克 · 可动预览</h1>
+            <p>Blender 可动模型 → GLB 层级 → Three.js 实时 PBR ｜ 弹道解算由 Rust 火控服务完成</p>
+          </div>
+        </div>
+        <div class="top-meta">
+          <span class="pill" id="backend-pill"><i></i><span id="val-backend">连接后端…</span></span>
+          <span class="chip">Vite 8</span>
+          <span class="chip">Three.js r187</span>
+          <span class="chip">Rust 1.99</span>
+          <span class="chip">PBR ×8</span>
+        </div>
+      </header>
+
+      <aside class="panel telemetry">
+        <div class="panel-head"><span class="dot cyan"></span>车辆遥测 <small>TELEMETRY</small></div>
+        <div class="speed-row">
+          <div class="speed-val"><span id="val-speed">0.0</span><small>km/h</small></div>
+          <div class="speed-tag" id="val-motion">驻车</div>
+        </div>
+        <div class="kv"><span>航向</span><b id="val-heading" class="mono">000°</b></div>
+        <div class="kv"><span>炮塔方位</span><b id="val-turret" class="mono">+0.0°</b></div>
+        <div class="kv"><span>火炮仰角</span><b id="val-elev" class="mono">+0.0°</b></div>
+        <div class="kv"><span>预测落点</span><b id="val-pred" class="mono">—</b></div>
+        <div class="kv"><span>行驶里程</span><b id="val-odo" class="mono">0.0 m</b></div>
+        <div class="kv"><span>姿态</span><b id="val-pose">行军姿态</b></div>
+        <div class="kv"><span>主炮弹药</span><b id="val-ammo" class="mono">24 / 24</b></div>
+        <div class="spec-line">140 mm 滑膛炮 · 真实空心炮膛 · 后坐 0.32 m · 全重 58 t</div>
+      </aside>
+
+      <aside class="panel firelog">
+        <div class="panel-head"><span class="dot orange"></span>火控弹道 <small>RUST FIRE CONTROL</small></div>
+        <div class="kv"><span>解算器</span><b id="val-solver" class="mono">待命</b></div>
+        <div class="kv"><span>水平射程</span><b id="val-range" class="mono">— m</b></div>
+        <div class="kv"><span>飞行时间</span><b id="val-tof" class="mono">— s</b></div>
+        <div class="kv"><span>弹道顶点</span><b id="val-apex" class="mono">— m</b></div>
+        <div class="kv"><span>落点坐标</span><b id="val-impact" class="mono">—</b></div>
+        <div class="log-title">射击记录</div>
+        <ol id="shot-list" class="shot-list"><li class="empty">尚未开火 — 按 空格 或点击场景发射主炮</li></ol>
+        <div class="spec-line">预览用降速演示弹道：初速 260 m/s（实装 1750 m/s），240 Hz 步长积分 + 二次阻力</div>
+      </aside>
+
+      <div class="battle-strip" id="battle-strip">
+        <div class="bs-item"><span>装甲</span><b id="val-armor" class="mono">100%</b></div>
+        <div class="bs-item"><span>主动防御</span><b id="val-aps" class="mono">待命</b></div>
+        <div class="bs-item"><span>30mm 索敌</span><b id="val-rcws" class="mono">开</b></div>
+        <div class="bs-item"><span>敌军步兵</span><b id="val-inf" class="mono">9</b></div>
+        <div class="bs-item"><span>敌军坦克</span><b id="val-etank" class="mono">2</b></div>
+        <div class="bs-item"><span>拦截</span><b id="val-aps-kills" class="mono">0</b></div>
+      </div>
+
+      <div class="hint-bar" id="hint-bar">
+        <span><kbd>W</kbd><kbd>S</kbd> 前进/后退</span>
+        <span><kbd>A</kbd><kbd>D</kbd> 左转/右转</span>
+        <span><kbd>鼠标</kbd> 炮塔方位 / 仰角（−8°…+22°）</span>
+        <span><kbd>Q</kbd><kbd>E</kbd> 炮塔</span>
+        <span><kbd>Z</kbd><kbd>C</kbd> 俯仰</span>
+        <span><kbd>空格</kbd> 开火</span>
+        <span><kbd>V</kbd> 机枪</span>
+        <span><kbd>F</kbd> 主动防御</span>
+        <span><kbd>T</kbd> 自动索敌</span>
+        <span><kbd>M</kbd> 音效</span>
+        <span><kbd>X</kbd> 战斗姿态</span>
+        <span><kbd>G</kbd> 装填</span>
+        <span><kbd>R</kbd> 复位视角</span>
+        <span class="drag-tip">左/右键拖动 绕坦克旋转视角（右键拖动时炮管锁定）· 滚轮缩放</span>
+      </div>
+
+      <div class="dpad" aria-label="行驶控制">
+        <button class="pad pad-up" data-hold="forward" title="前进 (W)">▲<small>前进</small></button>
+        <button class="pad pad-left" data-hold="left" title="左转 (A)">◀<small>左转</small></button>
+        <button class="pad pad-down" data-hold="back" title="后退 (S)">▼<small>后退</small></button>
+        <button class="pad pad-right" data-hold="right" title="右转 (D)">▶<small>右转</small></button>
+      </div>
+
+      <div class="action-bar" aria-label="武器与系统">
+        <button class="act act-fire" data-action="fire" title="主炮开火 (空格)"><b>开火</b><small>SPACE</small></button>
+        <button class="act" data-action="mg" title="30mm 遥控武器站点射 / 自动索敌开火 (V)"><b>机枪</b><small>V</small></button>
+        <button class="act act-toggle" id="btn-aps" data-action="aps" title="主动防御系统开关 (F)"><b>主动防御</b><small id="lbl-aps">F · 开</small></button>
+        <button class="act act-toggle" id="btn-auto" data-action="auto" title="30mm 自动索敌开关（仅对步兵）(T)"><b>自动索敌</b><small id="lbl-auto">T · 开</small></button>
+        <button class="act" data-action="deploy" title="战斗姿态展开/收起 (X)"><b>战斗姿态</b><small>X</small></button>
+        <button class="act" data-action="reload" title="装填主炮 (G)"><b>装填</b><small>G</small></button>
+        <button class="act act-toggle" id="btn-sound" data-action="sound" title="音效开关 (M)"><b>音效</b><small id="lbl-sound">M · 开</small></button>
+        <button class="act" data-action="reset" title="复位视角 (R)"><b>视角复位</b><small>R</small></button>
+      </div>
+
+      <div id="toast"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

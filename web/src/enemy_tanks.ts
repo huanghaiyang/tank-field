@@ -1,0 +1,757 @@
+import * as THREE from 'three';
+import { TankRig, type DriveInput } from './tank';
+import { sound } from './audio';
+import type { Effects } from './effects';
+import type { FireSolution, Vec3 } from './api';
+
+/** 敌军坦克：克隆 ARK-9 车体 + 赤红暗色涂装 + 复杂 AI 状态机（advance / hold / flank / evade / suppressed / dead）。 */
+
+export type EnemyTankState = 'advance' | 'hold' | 'flank' | 'evade' | 'suppressed' | 'dead';
+
+interface EnemyShell {
+  shellId: number;
+  shotId: number;
+  ownerId: number;
+  samples: Vec3[];
+  tof: number;
+  elapsed: number;
+  progress: number;
+  pos: THREE.Vector3;
+  impact: Vec3;
+  alive: boolean;
+}
+
+export interface IncomingThreat {
+  shellId: number;
+  shotId: number;
+  ownerId: number;
+  pos: THREE.Vector3;
+  remaining: number;
+  elapsed: number;
+  tof: number;
+  distToPlayer: number;
+}
+
+export interface EnemyTanksCallbacks {
+  onPlayerDamage: (dmg: number, from: THREE.Vector3, impact: Vec3, kind: 'shell') => void;
+}
+
+interface EnemyTank {
+  id: number;
+  name: string;
+  rig: TankRig;
+  state: EnemyTankState;
+  hp: number;
+  maxHp: number;
+  cooldown: number;
+  stateTimer: number;
+  flankSign: 1 | -1;
+  waypoint: THREE.Vector3;
+  bar: THREE.Sprite;
+  barCanvas: HTMLCanvasElement;
+  barTex: THREE.CanvasTexture;
+  shotsFired: number;
+  intercepted: number;
+  stateTime: number;
+  deathTimer: number;
+  smokeTimer: number;
+  thinking: number;
+}
+
+type V3 = THREE.Vector3;
+const V3 = THREE.Vector3;
+type Vec = [number, number, number];
+const G = 9.81;
+const DRAG = 0.00018;
+const SHELL_V = 260;
+const ENEMY_HP = 100;
+const RESPAWN_DELAY = 22;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function shortestAngle(a: number): number {
+  let x = a;
+  while (x > Math.PI) x -= Math.PI * 2;
+  while (x < -Math.PI) x += Math.PI * 2;
+  return x;
+}
+
+/** 与玩家主炮一致的弹道积分（240Hz 半隐式欧拉 + 二次阻力），返回采样点（末点即落点） */
+function integrateShell(origin: V3, dir: V3): { samples: Vec3[]; tof: number; impact: Vec3 } {
+  const dl = Math.hypot(dir.x, dir.y, dir.z) || 1;
+  let px = origin.x, py = origin.y, pz = origin.z;
+  let vx = (dir.x / dl) * SHELL_V, vy = (dir.y / dl) * SHELL_V, vz = (dir.z / dl) * SHELL_V;
+  const h = 1 / 240;
+  const samples: Vec3[] = [[px, py, pz]];
+  let t = 0;
+  let step = 0;
+  let impact: Vec3 = [px, py, pz];
+  while (t < 28) {
+    const vm = Math.hypot(vx, vy, vz);
+    vx += -DRAG * vm * vx * h;
+    vy += (-G - DRAG * vm * vy) * h;
+    vz += -DRAG * vm * vz * h;
+    const nx = px + vx * h, ny = py + vy * h, nz = pz + vz * h;
+    if (ny <= 0 && py > 0) {
+      const f = py / (py - ny);
+      impact = [px + (nx - px) * f, 0, pz + (nz - pz) * f];
+      samples.push(impact);
+      return { samples, tof: t + h * f, impact };
+    }
+    px = nx; py = ny; pz = nz;
+    t += h;
+    step++;
+    if (step % 6 === 0) samples.push([px, py, pz]);
+    if (py < -40) break;
+  }
+  impact = [px, py, pz];
+  samples.push(impact);
+  return { samples, tof: t, impact };
+}
+
+/**
+ * 求“低伸弹道”发射仰角：给定炮口与目标点，二分仰角使弹丸飞过目标水平距离时的高度 = 目标高度。
+ * 与 integrateShell 完全相同的 240Hz 半隐式欧拉 + 二次阻力物理，保证解算与实际弹道一致（不会出现高抛失控）。
+ */
+function solveAimDir(origin: V3, target: V3): { dir: V3; elevation: number; tof: number } {
+  const ox = origin.x, oy = origin.y, oz = origin.z;
+  const dx = target.x - ox, dz = target.z - oz;
+  const dh = Math.hypot(dx, dz);
+  const az = Math.atan2(dx, dz);
+  const h = 1 / 240;
+  const heightAt = (theta: number): number => {
+    const cs = Math.cos(theta);
+    let px = ox, py = oy, pz = oz;
+    let vx = cs * Math.sin(az) * SHELL_V, vy = Math.sin(theta) * SHELL_V, vz = cs * Math.cos(az) * SHELL_V;
+    let prevD = 0;
+    let t = 0;
+    while (t < 10) {
+      const vm = Math.hypot(vx, vy, vz);
+      vx += -DRAG * vm * vx * h;
+      vy += (-G - DRAG * vm * vy) * h;
+      vz += -DRAG * vm * vz * h;
+      const nx = px + vx * h, ny = py + vy * h, nz = pz + vz * h;
+      const d = Math.hypot(nx - ox, nz - oz);
+      if (d >= dh) {
+        const f = (dh - prevD) / Math.max(1e-6, d - prevD);
+        return py + (ny - py) * f;
+      }
+      if (ny <= 0) return -999; // 未到达目标距离就落地：射程不足
+      px = nx; py = ny; pz = nz;
+      prevD = d;
+      t += h;
+    }
+    return 999;
+  };
+  let lo = -0.12, hi = 0.42;
+  for (let i = 0; i < 20; i++) {
+    const mid = (lo + hi) * 0.5;
+    if (heightAt(mid) > target.y) hi = mid;
+    else lo = mid;
+  }
+  const theta = (lo + hi) * 0.5;
+  const cs = Math.cos(theta);
+  const dir = new THREE.Vector3(cs * Math.sin(az), Math.sin(theta), cs * Math.cos(az));
+  // 以实际积分得到的飞行时间作为提前量迭代基础
+  const probe = integrateShell(origin, dir);
+  return { dir, elevation: theta, tof: probe.tof };
+}
+
+function makeBarTexture(): { canvas: HTMLCanvasElement; tex: THREE.CanvasTexture; ctx: CanvasRenderingContext2D } {
+  const canvas = document.createElement('canvas');
+  canvas.width = 200;
+  canvas.height = 48;
+  const ctx = canvas.getContext('2d')!;
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return { canvas, tex, ctx };
+}
+
+export class EnemyTanks {
+  private scene: THREE.Scene;
+  private effects: Effects;
+  private callbacks: EnemyTanksCallbacks;
+  private source: THREE.Object3D;
+  private materialMap = new Map<string, THREE.Material>();
+  private tanks: EnemyTank[] = [];
+  private shells: EnemyShell[] = [];
+  private nextShellId = 1;
+  private rngSeed = 424242;
+  private totalShots = 0;
+  private totalKills = 0;
+  private lastFireInfo: { ownerId: number; muzzle: number[]; muzzleDir: number[]; dir: number[]; elevationDeg?: number; tof: number; apex: number; impact: number[] } | null = null;
+  private playerPos = new THREE.Vector3();
+  private playerYaw = 0;
+  private tmpA = new THREE.Vector3();
+  private tmpB = new THREE.Vector3();
+  private tmpC = new THREE.Vector3();
+
+  constructor(scene: THREE.Scene, sourceTank: THREE.Object3D, effects: Effects, callbacks: EnemyTanksCallbacks) {
+    this.scene = scene;
+    this.source = sourceTank;
+    this.effects = effects;
+    this.callbacks = callbacks;
+  }
+
+  private rnd(): number {
+    this.rngSeed = (this.rngSeed * 1664525 + 1013904223) % 4294967296;
+    return this.rngSeed / 4294967296;
+  }
+
+  private enemyMaterial(old: THREE.Material): THREE.Material {
+    const key = old.uuid;
+    const hit = this.materialMap.get(key);
+    if (hit) return hit;
+    const m = old.clone() as THREE.MeshStandardMaterial;
+    const nm = old.name || '';
+    if (nm.includes('Emission_Cyan')) {
+      m.color = new THREE.Color(0x240808);
+      (m as THREE.MeshStandardMaterial).emissive = new THREE.Color(0xff2a1a);
+      (m as THREE.MeshStandardMaterial).emissiveIntensity = 3.0;
+    } else if (nm.includes('Emission_Orange')) {
+      m.color = new THREE.Color(0x260a05);
+      (m as THREE.MeshStandardMaterial).emissive = new THREE.Color(0xff3a1a);
+      (m as THREE.MeshStandardMaterial).emissiveIntensity = 3.2;
+    } else if (nm.includes('Glass')) {
+      (m as THREE.MeshPhysicalMaterial).color = new THREE.Color(0x1a0707);
+      (m as THREE.MeshPhysicalMaterial).envMapIntensity = 1.4;
+    } else if (nm.includes('Radar')) {
+      m.color = new THREE.Color(0.42, 0.22, 0.2);
+    } else {
+      // 赤红色调：在保留 PBR 贴图细节的前提下整体压暗染红
+      m.color = new THREE.Color(0.62, 0.34, 0.31);
+    }
+    m.name = `${nm}_Enemy`;
+    this.materialMap.set(key, m);
+    return m;
+  }
+
+  private spawnTankAt(index: number, bearing: number, dist: number, hp = ENEMY_HP): void {
+    const yaw = this.playerYaw;
+    const fx = Math.sin(yaw), fz = Math.cos(yaw);
+    const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+    const dx = fx * Math.cos(bearing) + rx * Math.sin(bearing);
+    const dz = fz * Math.cos(bearing) + rz * Math.sin(bearing);
+    const pos = new THREE.Vector3(this.playerPos.x + dx * dist, 0, this.playerPos.z + dz * dist);
+
+    const clone = this.source.clone(true);
+    clone.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh) {
+        const old = mesh.material as THREE.Material;
+        mesh.material = this.enemyMaterial(old);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+      }
+    });
+    const nodes = new Map<string, THREE.Object3D>();
+    clone.traverse((o) => {
+      if (o.name) nodes.set(o.name, o);
+    });
+    const rig = new TankRig(nodes);
+    rig.pos.copy(pos);
+    rig.yaw = Math.atan2(this.playerPos.x - pos.x, this.playerPos.z - pos.z) + (this.rnd() - 0.5) * 0.2;
+    rig.root.position.copy(rig.pos);
+    rig.root.rotation.y = rig.yaw;
+    rig.mouseAimEnabled = false;
+    rig.aimPoint.set(this.playerPos.x, 1.15, this.playerPos.z);
+    rig.turretYawTarget = 0;
+    rig.turretYawAngle = 0;
+    this.scene.add(rig.root);
+
+    const barData = makeBarTexture();
+    const barMat = new THREE.SpriteMaterial({ map: barData.tex, transparent: true, depthWrite: false, depthTest: true });
+    const bar = new THREE.Sprite(barMat);
+    bar.scale.set(6.0, 1.44, 1);
+    bar.renderOrder = 5;
+    this.scene.add(bar);
+
+    const existing = this.tanks.find((t) => t.id === index);
+    const name = index === 0 ? '敌坦 α' : '敌坦 β';
+    const tank: EnemyTank = {
+      id: index,
+      name,
+      rig,
+      state: 'advance',
+      hp,
+      maxHp: ENEMY_HP,
+      cooldown: 2.2 + this.rnd() * 2.4,
+      stateTimer: 5 + this.rnd() * 3,
+      flankSign: (index === 0 ? 1 : -1) as 1 | -1,
+      waypoint: new THREE.Vector3(),
+      bar,
+      barCanvas: barData.canvas,
+      barTex: barData.tex,
+      shotsFired: 0,
+      intercepted: 0,
+      stateTime: 0,
+      deathTimer: 0,
+      smokeTimer: 0,
+      thinking: 0,
+    };
+    tank.rig.aimPoint.set(this.playerPos.x, 1.15, this.playerPos.z);
+    if (existing) {
+      // 重生：移除旧残骸
+      this.scene.remove(existing.rig.root);
+      this.scene.remove(existing.bar);
+      existing.barTex.dispose();
+      const idx = this.tanks.indexOf(existing);
+      this.tanks[idx] = tank;
+    } else {
+      this.tanks.push(tank);
+    }
+    this.drawBar(tank);
+  }
+
+  /** 初始部署：两辆敌坦在前方两翼 310 / 355 m */
+  deploy(playerPos: THREE.Vector3, playerYaw: number): void {
+    this.playerPos.copy(playerPos);
+    this.playerYaw = playerYaw;
+    this.spawnTankAt(0, 0.48, 310);
+    this.spawnTankAt(1, -0.68, 355);
+  }
+
+  private drawBar(t: EnemyTank): void {
+    const ctx = t.barCanvas.getContext('2d')!;
+    const W = 200, H = 48;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(8,10,14,0.78)';
+    ctx.fillRect(4, 4, W - 8, H - 8);
+    ctx.strokeStyle = 'rgba(255,120,90,0.8)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(4, 4, W - 8, H - 8);
+    const frac = clamp(t.hp / t.maxHp, 0, 1);
+    const grad = ctx.createLinearGradient(12, 0, W - 12, 0);
+    grad.addColorStop(0, '#ff5a2a');
+    grad.addColorStop(1, '#ffb08a');
+    ctx.fillStyle = '#1c1f26';
+    ctx.fillRect(12, 11, W - 24, 13);
+    ctx.fillStyle = grad;
+    ctx.fillRect(12, 11, (W - 24) * frac, 13);
+    ctx.fillStyle = '#ffe2d6';
+    ctx.font = 'bold 15px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(`${t.name}  HP ${Math.round(t.hp)}`, W / 2, 41);
+    t.barTex.needsUpdate = true;
+  }
+
+  private enterState(t: EnemyTank, state: EnemyTankState, timer: number): void {
+    t.state = state;
+    t.stateTimer = timer;
+    t.stateTime = 0;
+    if (state === 'flank') {
+      const ang = Math.atan2(t.rig.pos.x - this.playerPos.x, t.rig.pos.z - this.playerPos.z);
+      const side = ang + t.flankSign * (0.55 + this.rnd() * 0.25);
+      const r = 250 + this.rnd() * 80;
+      t.waypoint.set(this.playerPos.x + Math.sin(side) * r, 0, this.playerPos.z + Math.cos(side) * r);
+    } else if (state === 'advance') {
+      // 前进到距玩家 330 m 的扇形位置
+      const ang = Math.atan2(t.rig.pos.x - this.playerPos.x, t.rig.pos.z - this.playerPos.z) + (this.rnd() - 0.5) * 0.3;
+      const r = 300 + this.rnd() * 50;
+      t.waypoint.set(this.playerPos.x + Math.sin(ang) * r, 0, this.playerPos.z + Math.cos(ang) * r);
+    }
+  }
+
+  private driveTo(t: EnemyTank, target: THREE.Vector3, speedRatio: number, dt: number): void {
+    const dx = target.x - t.rig.pos.x;
+    const dz = target.z - t.rig.pos.z;
+    const dist = Math.hypot(dx, dz);
+    const want = Math.atan2(dx, dz);
+    const err = shortestAngle(want - t.rig.yaw);
+    const steer = clamp(-err * 1.9, -1, 1);
+    let throttle = speedRatio;
+    if (Math.abs(err) > 1.1) throttle = 0.16 * Math.sign(speedRatio || 1);
+    if (dist < 10) throttle = 0;
+    const input: DriveInput = { throttle, steer, manualTurret: 0, manualElev: 0 };
+    t.rig.update(dt, input);
+  }
+
+  /** 敌坦向玩家开火（带提前量 + 抛物线补偿的 240Hz 弹道） */
+  private fireAtPlayer(t: EnemyTank, playerVel: THREE.Vector3): void {
+    const rig = t.rig;
+    const muzzle = rig.getMuzzle();
+    const ox = muzzle.origin.x, oy = muzzle.origin.y, oz = muzzle.origin.z;
+    const lead = this.rnd() * 0.7 + 0.35; // 提前量系数 0.35–1.0（不完全预测，给玩家机动空间）
+    // 提前量迭代（3 次）：解算器直接瞄准玩家脚下地面（弹着点），命中/溅射结算以弹着点水平距为准
+    const AIM_Y = 0.05;
+    const targetPt = new THREE.Vector3(this.playerPos.x, AIM_Y, this.playerPos.z);
+    let tt = Math.max(0.2, Math.hypot(targetPt.x - ox, targetPt.z - oz) / SHELL_V);
+    let solved = solveAimDir(muzzle.origin, targetPt);
+    for (let k = 0; k < 3; k++) {
+      targetPt.set(this.playerPos.x + playerVel.x * tt * lead, AIM_Y, this.playerPos.z + playerVel.z * tt * lead);
+      solved = solveAimDir(muzzle.origin, targetPt);
+      tt = Math.min(6, Math.max(0.2, solved.tof));
+    }
+    const dir = solved.dir.clone();
+    // 随机散布：约 ±0.4–0.6°（远距离有概率打偏，给主动防御留出反应窗口）
+    dir.x += (this.rnd() - 0.5) * 0.016;
+    dir.y += (this.rnd() - 0.5) * 0.010;
+    dir.z += (this.rnd() - 0.5) * 0.016;
+    dir.normalize();
+    const sol = integrateShell(muzzle.origin, dir);
+    const shotId = this.effects.spawnShot(
+      {
+        ok: true,
+        shot_id: 0,
+        solver: 'enemy-ai-euler-240Hz',
+        muzzle_velocity: SHELL_V,
+        power: 1,
+        gravity: G,
+        drag: DRAG,
+        dir: [muzzle.dir.x, muzzle.dir.y, muzzle.dir.z],
+        time_of_flight: sol.tof,
+        range: Math.hypot(sol.impact[0] - ox, sol.impact[2] - oz),
+        apex: Math.max(oy, ...sol.samples.map((p) => p[1])),
+        steps: 0,
+        impact: sol.impact,
+        samples: sol.samples,
+      },
+      { kind: 'enemy', autoExplode: false }
+    );
+    // 敌坦炮口闪光（不触发玩家相机震动）
+    this.effects.spawnMgTracer(muzzle.origin.clone().addScaledVector(muzzle.dir, 0.4), muzzle.dir, {
+      color: 0xffb070,
+      speed: 60,
+      life: 0.22,
+      scale: 3.0,
+      flash: true,
+    });
+    sound.play('enemyCannon', {
+      gain: 0.95,
+      rate: 0.95 + this.rnd() * 0.08,
+      distance: muzzle.origin.distanceTo(this.camApprox()),
+    });
+    this.lastFireInfo = {
+      ownerId: t.id,
+      muzzle: [ox, oy, oz].map((v) => Number(v.toFixed(2))),
+      muzzleDir: [muzzle.dir.x, muzzle.dir.y, muzzle.dir.z].map((v) => Number(v.toFixed(4))),
+      dir: [dir.x, dir.y, dir.z].map((v) => Number(v.toFixed(4))),
+      elevationDeg: Number((THREE.MathUtils.radToDeg(solved.elevation)).toFixed(2)),
+      tof: Number(sol.tof.toFixed(2)),
+      apex: Number(Math.max(0, ...sol.samples.map((p) => p[1])).toFixed(1)),
+      impact: sol.impact.map((v) => Number(v.toFixed(1))),
+    };
+    this.shells.push({
+      shellId: this.nextShellId++,
+      shotId,
+      ownerId: t.id,
+      samples: sol.samples,
+      tof: Math.max(0.1, sol.tof),
+      elapsed: 0,
+      progress: 0,
+      pos: new THREE.Vector3().fromArray(sol.samples[0]),
+      impact: sol.impact,
+      alive: true,
+    });
+    t.shotsFired++;
+    this.totalShots++;
+    t.cooldown = 4.0 + this.rnd() * 2.4;
+  }
+
+  private camApprox(): THREE.Vector3 {
+    // 声音距离衰减的近似听者位置（玩家车体后方 10 m）；真实听者由音量距离决定，此处足够
+    return this.tmpC.copy(this.playerPos).add(new V3(0, 3, -10));
+  }
+
+  private fireWithCheck(t: EnemyTank, playerVel: THREE.Vector3): void {
+    if (t.cooldown > 0 || t.state === 'dead' || t.state === 'suppressed') return;
+    const dx = this.playerPos.x - t.rig.pos.x;
+    const dz = this.playerPos.z - t.rig.pos.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 45 || dist > 720) return;
+    const m = t.rig.getMuzzle();
+    const want = new V3(dx, 1.35 - m.origin.y, dz).normalize();
+    const ang = Math.acos(clamp(m.dir.dot(want), -1, 1));
+    if (ang > 0.055) return;
+    this.fireAtPlayer(t, playerVel);
+  }
+
+  /** 主炮落点范围伤害（玩家开火 → 命中敌坦） */
+  damageAt(pos: V3, radius: number, maxDmg: number): { hit: boolean; killed: boolean; dmg: number } {
+    let result: { hit: boolean; killed: boolean; dmg: number } = { hit: false, killed: false, dmg: 0 };
+    for (const t of this.tanks) {
+      if (t.state === 'dead') continue;
+      const d = Math.hypot(t.rig.pos.x - pos.x, t.rig.pos.z - pos.z);
+      let dmg = 0;
+      if (d < 5.2) dmg = maxDmg;
+      else if (d < radius) dmg = maxDmg * 0.42 * (1 - d / radius) + 12;
+      if (dmg <= 0) continue;
+      result.hit = true;
+      result.dmg = Math.max(result.dmg, Math.round(dmg));
+      this.applyDamage(t, dmg, new V3(t.rig.pos.x, 1.5, t.rig.pos.z));
+      if (t.hp <= 0) result.killed = true;
+    }
+    return result;
+  }
+
+  private applyDamage(t: EnemyTank, dmg: number, hitPos: V3): void {
+    if (t.state === 'dead') return;
+    t.hp -= dmg;
+    this.effects.sparkBurst(hitPos, 0xffb060, 16);
+    sound.play('metalHit', { gain: 0.9, distance: hitPos.distanceTo(this.camApprox()) });
+    if (t.hp <= 0) {
+      t.hp = 0;
+      this.destroy(t);
+      return;
+    }
+    this.drawBar(t);
+    if (dmg >= 18) {
+      // 被重创：释放烟幕并倒车规避，随后反向侧翼包抄
+      t.flankSign = (t.flankSign === 1 ? -1 : 1) as 1 | -1;
+      this.enterState(t, 'evade', 4.2);
+      t.smokeTimer = 4.2;
+      t.cooldown = Math.max(t.cooldown, 2.4);
+    }
+  }
+
+  private destroy(t: EnemyTank): void {
+    t.state = 'dead';
+    t.deathTimer = 0;
+    t.hp = 0;
+    this.totalKills++;
+    this.drawBar(t);
+    const c = new V3(t.rig.pos.x, 1.6, t.rig.pos.z);
+    this.effects.explosion(c, 2.4);
+    this.effects.sparkBurst(c, 0xffc070, 26);
+    sound.play('explosion', { gain: 1.3, rate: 0.85, distance: c.distanceTo(this.camApprox()) });
+    t.rig.root.rotation.z = (this.rnd() - 0.5) * 0.14;
+    t.rig.root.position.y = -0.16;
+    t.smokeTimer = 9;
+  }
+
+  /** APS 通知：某枚敌方炮弹被拦截 */
+  notifyIntercepted(shellId: number): void {
+    const idx = this.shells.findIndex((s) => s.shellId === shellId && s.alive);
+    if (idx < 0) return;
+    const shell = this.shells[idx];
+    shell.alive = false;
+    this.shells.splice(idx, 1);
+    const owner = this.tanks.find((t) => t.id === shell.ownerId);
+    if (owner && owner.state !== 'dead') {
+      owner.intercepted++;
+      // 拦截后进入压制/规避：换向侧翼机动并延长装填
+      owner.flankSign = (owner.flankSign === 1 ? -1 : 1) as 1 | -1;
+      this.enterState(owner, 'suppressed', 3.6);
+      owner.cooldown = Math.max(owner.cooldown, 3.0);
+    }
+  }
+
+  /** 当前在飞且可能威胁玩家的炮弹（供 APS 每帧检测） */
+  getThreats(): IncomingThreat[] {
+    const out: IncomingThreat[] = [];
+    for (const s of this.shells) {
+      if (!s.alive) continue;
+      out.push({
+        shellId: s.shellId,
+        shotId: s.shotId,
+        ownerId: s.ownerId,
+        pos: s.pos,
+        remaining: Math.max(0, s.tof - s.elapsed),
+        elapsed: s.elapsed,
+        tof: s.tof,
+        distToPlayer: Math.hypot(s.pos.x - this.playerPos.x, s.pos.z - this.playerPos.z),
+      });
+    }
+    return out;
+  }
+
+  /** 测试/调试：强制所有存活敌坦立即装填完毕并朝玩家开火 */
+  forceFire(): void {
+    for (const t of this.tanks) {
+      if (t.state === 'dead') continue;
+      t.cooldown = 0;
+      const vel = new THREE.Vector3(0, 0, 0);
+      this.fireAtPlayer(t, vel);
+    }
+  }
+
+  update(dt: number, playerTank: TankRig, cameraPos: THREE.Vector3): void {
+    this.playerPos.copy(playerTank.root.position);
+    this.playerYaw = playerTank.yaw;
+    const playerVel = this.tmpA.set(Math.sin(playerTank.yaw), 0, Math.cos(playerTank.yaw)).multiplyScalar(playerTank.speed);
+
+    // 1) 敌方炮弹推进 + 落点结算
+    for (let i = this.shells.length - 1; i >= 0; i--) {
+      const s = this.shells[i];
+      s.elapsed += dt;
+      const prog = clamp(s.elapsed / s.tof, 0, 1);
+      s.progress = prog;
+      const fi = prog * (s.samples.length - 1);
+      const i0 = Math.floor(fi), i1 = Math.min(s.samples.length - 1, i0 + 1);
+      const f = fi - i0;
+      const a = s.samples[i0], b = s.samples[i1];
+      s.pos.set(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f);
+      if (prog >= 1) {
+        s.alive = false;
+        this.shells.splice(i, 1);
+        this.resolveImpact(s, playerTank);
+      }
+    }
+
+    // 2) 敌坦 AI
+    for (const t of this.tanks) {
+      // 血条 Sprite 始终悬于炮塔上方
+      const barPos = this.tmpB.set(0, 4.5, 0);
+      t.rig.root.localToWorld(barPos);
+      t.bar.position.copy(barPos);
+      t.bar.visible = t.state !== 'dead';
+
+      if (t.state === 'dead') {
+        t.deathTimer += dt;
+        // 残骸浓烟
+        if (t.smokeTimer > 0) {
+          t.smokeTimer -= dt;
+          t.thinking -= dt;
+          if (t.thinking <= 0) {
+            t.thinking = 0.22;
+            const p = new V3(t.rig.pos.x + (this.rnd() - 0.5) * 1.6, 2.2 + this.rnd() * 0.6, t.rig.pos.z + (this.rnd() - 0.5) * 1.6);
+            this.effects.dust(p, new V3((this.rnd() - 0.5) * 1.2 + 0.5, 3.0 + this.rnd() * 2.0, (this.rnd() - 0.5) * 1.2), 2.4);
+          }
+        }
+        if (t.deathTimer >= RESPAWN_DELAY) {
+          const bearing = (this.rnd() * 2 - 1) * 0.95;
+          const dist = 320 + this.rnd() * 110;
+          this.spawnTankAt(t.id, bearing, dist);
+        }
+        continue;
+      }
+
+      t.stateTime += dt;
+      t.stateTimer -= dt;
+      t.cooldown -= dt;
+      const dx = this.playerPos.x - t.rig.pos.x;
+      const dz = this.playerPos.z - t.rig.pos.z;
+      const dist = Math.hypot(dx, dz);
+
+      // 记录规避/压制烟幕
+      if (t.smokeTimer > 0) {
+        t.smokeTimer -= dt;
+        t.thinking -= dt;
+        if (t.thinking <= 0) {
+          t.thinking = 0.16;
+          const rear = new V3(-Math.sin(t.rig.yaw), 0, -Math.cos(t.rig.yaw)).multiplyScalar(2.8);
+          const p = new V3(t.rig.pos.x + rear.x + (this.rnd() - 0.5) * 1.5, 1.6, t.rig.pos.z + rear.z + (this.rnd() - 0.5) * 1.5);
+          this.effects.dust(p, new V3((this.rnd() - 0.5) * 2.4, 1.2 + this.rnd(), (this.rnd() - 0.5) * 2.4), 1.8);
+        }
+      }
+
+      // 炮塔瞄准：预判玩家运动（按当前距离估算飞行时间）+ 车身稳定
+      const tofEst = dist / SHELL_V;
+      const ax = this.playerPos.x + playerVel.x * tofEst * 0.75;
+      const az = this.playerPos.z + playerVel.z * tofEst * 0.75;
+      t.rig.aimPoint.set(ax, 1.15, az);
+      t.rig.mouseAimEnabled = false;
+
+      switch (t.state) {
+        case 'advance': {
+          this.driveTo(t, t.waypoint, 0.72, dt);
+          if (dist <= 345 || t.stateTimer <= 0) this.enterState(t, 'hold', 3.6 + this.rnd() * 2.8);
+          break;
+        }
+        case 'hold': {
+          // 停车射击；若玩家拉远 >420m 则继续推进
+          t.rig.update(dt, { throttle: 0, steer: 0, manualTurret: 0, manualElev: 0 });
+          if (dist > 430) this.enterState(t, 'advance', 6);
+          else if (t.stateTimer <= 0) {
+            if (this.rnd() < 0.62) this.enterState(t, 'flank', 5.5 + this.rnd() * 2.5);
+            else this.enterState(t, 'advance', 5 + this.rnd() * 2);
+          }
+          break;
+        }
+        case 'flank': {
+          this.driveTo(t, t.waypoint, 0.78, dt);
+          const wdx = t.waypoint.x - t.rig.pos.x, wdz = t.waypoint.z - t.rig.pos.z;
+          if (Math.hypot(wdx, wdz) < 28 || t.stateTimer <= 0) this.enterState(t, 'hold', 3.2 + this.rnd() * 2.4);
+          break;
+        }
+        case 'evade': {
+          // 倒车脱离并转向（车体后撤，炮塔继续保持瞄准）
+          const away = new V3(t.rig.pos.x - this.playerPos.x, 0, t.rig.pos.z - this.playerPos.z);
+          if (away.lengthSq() < 1) away.set(-dx, 0, -dz);
+          away.normalize().multiplyScalar(120).add(t.rig.pos);
+          this.driveTo(t, away, -0.8, dt);
+          if (t.stateTimer <= 0) {
+            t.flankSign = (t.flankSign === 1 ? -1 : 1) as 1 | -1;
+            this.enterState(t, 'flank', 6);
+          }
+          break;
+        }
+        case 'suppressed': {
+          // APS 拦截后：紧急倒车 + 切换侧翼
+          const away = new V3(t.rig.pos.x - this.playerPos.x, 0, t.rig.pos.z - this.playerPos.z).normalize().multiplyScalar(110).add(t.rig.pos);
+          this.driveTo(t, away, -0.9, dt);
+          if (t.stateTimer <= 0) this.enterState(t, 'flank', 6.5);
+          break;
+        }
+        default:
+          break;
+      }
+
+      // 开火判定
+      this.fireWithCheck(t, playerVel);
+      void cameraPos;
+    }
+  }
+
+  private resolveImpact(s: EnemyShell, playerTank: TankRig): void {
+    const p = new V3().fromArray(s.impact);
+    const px = playerTank.root.position.x;
+    const pz = playerTank.root.position.z;
+    const horiz = Math.hypot(p.x - px, p.z - pz);
+    this.effects.explosion(p, 0.95);
+    sound.play('explosion', { gain: 1.0, rate: 1.0, distance: p.distanceTo(this.camApprox()) });
+    let dmg = 0;
+    if (horiz < 4.2) dmg = 26;
+    else if (horiz < 10) dmg = (10 - horiz) * 2.1;
+    if (dmg > 0.2) {
+      const center = new V3(px, 1.5, pz);
+      this.effects.sparkBurst(center, 0xffb060, horiz < 4.2 ? 18 : 8);
+      sound.play('metalHit', { gain: 1.0, distance: p.distanceTo(this.camApprox()) });
+      this.callbacks.onPlayerDamage(dmg, p, s.impact, 'shell');
+    }
+  }
+
+  debug(): {
+    alive: number;
+    total: number;
+    totalShots: number;
+    kills: number;
+    shells: number;
+    lastFire: { ownerId: number; muzzle: number[]; muzzleDir: number[]; dir: number[]; elevationDeg?: number; tof: number; apex: number; impact: number[] } | null;
+    list: Array<{ id: number; name: string; state: string; hp: number; pos: number[]; dist: number; cooldown: number; shotsFired: number; intercepted: number; stateTimer: number }>;
+    threats: Array<{ shellId: number; ownerId: number; progress: number; remaining: number; pos: number[]; distToPlayer: number }>;
+  } {
+    const list = this.tanks.map((t) => ({
+      id: t.id,
+      name: t.name,
+      state: t.state,
+      hp: Math.round(t.hp),
+      pos: [Number(t.rig.pos.x.toFixed(1)), 0, Number(t.rig.pos.z.toFixed(1))],
+      dist: Number(Math.hypot(t.rig.pos.x - this.playerPos.x, t.rig.pos.z - this.playerPos.z).toFixed(1)),
+      cooldown: Number(t.cooldown.toFixed(2)),
+      shotsFired: t.shotsFired,
+      intercepted: t.intercepted,
+      stateTimer: Number(t.stateTimer.toFixed(2)),
+    }));
+    return {
+      alive: this.tanks.filter((t) => t.state !== 'dead').length,
+      total: this.tanks.length,
+      totalShots: this.totalShots,
+      kills: this.totalKills,
+      shells: this.shells.length,
+      lastFire: this.lastFireInfo,
+      list,
+      threats: this.getThreats().map((s) => ({
+        shellId: s.shellId,
+        ownerId: s.ownerId,
+        progress: Number((s.elapsed / s.tof).toFixed(3)),
+        remaining: Number(s.remaining.toFixed(2)),
+        pos: s.pos.toArray().map((v) => Number(v.toFixed(1))),
+        distToPlayer: Number(s.distToPlayer.toFixed(1)),
+      })),
+    };
+  }
+}

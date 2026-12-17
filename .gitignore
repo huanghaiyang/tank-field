@@ -1,0 +1,139 @@
+# ============================================
+# Blender
+# ============================================
+# Blender 自动备份文件
+*.blend1
+*.blend2
+*.blend3
+*.blend4
+*.blend5
+
+# Blender 临时渲染/预览目录
+blender/_preview/
+blender/_preview/
+**/_preview/
+**/_render/
+**/_temp/
+
+# Blender 渲染日志
+blender/*.log
+blender/_build.log
+blender/_final_render.log
+blender/_front_preview.log
+blender/_preview.log
+blender/_render_final.log
+blender/_render_final_v4.log
+
+# 根目录的临时 Python 检查脚本（以 _ 开头的辅助脚本）
+# 如果需要提交某一个，在对应文件路径加 ! 前缀即可
+/_*.py
+blender/_*.py
+
+# ============================================
+# Python
+# ============================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+ENV/
+
+# ============================================
+# Node.js / Vite / TypeScript
+# ============================================
+node_modules/
+web/node_modules/
+
+# Vite 构建输出
+web/dist/
+dist/
+
+# Vite 缓存
+.vite/
+
+# 环境变量
+.env
+.env.local
+.env.*.local
+
+# npm / yarn 日志
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Playwright 输出
+web/test-results/
+web/playwright-report/
+
+# ============================================
+# Rust / Cargo
+# ============================================
+server/target/
+target/
+
+# ============================================
+# IDE / 编辑器
+# ============================================
+# VS Code
+.vscode/
+*.code-workspace
+
+# JetBrains / PyCharm
+.idea/
+*.iml
+
+# Sublime Text
+*.sublime-project
+*.sublime-workspace
+
+# Vim
+*.swp
+*.swo
+*~
+
+# ============================================
+# 系统文件
+# ============================================
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+$RECYCLE.BIN/
+
+# ============================================
+# 临时文件 / 压缩包
+# ============================================
+*.zip
+*.rar
+*.7z
+*.tar
+*.gz
+*.tmp
+*.bak
+*.cache
+
+# 通用日志文件
+*.log
+
+# ============================================
+# 渲染大文件（可选保留，取消注释即忽略）
+# ============================================
+# renders/
+# assets_pdf/
+
+# ============================================
+# GLB / GLTF 二进制产物（通常由构建流程生成，可按需开启）
+# ============================================
+# blender/assets/*.glb
+# web/public/models/*.glb

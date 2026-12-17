@@ -1,0 +1,280 @@
+/** 程序化 WebAudio 音效系统：全部声音在本地合成（无外部音频文件），首次用户手势解锁。 */
+
+export type SoundName =
+  | 'cannon'
+  | 'explosion'
+  | 'mg'
+  | 'aps'
+  | 'enemyCannon'
+  | 'rifle'
+  | 'metalHit'
+  | 'reload'
+  | 'deploy'
+  | 'ui'
+  | 'alarm';
+
+interface PlayOpts {
+  gain?: number;
+  rate?: number;
+  pan?: number;
+  /** 与听者（相机）的距离（米），用于简单衰减 */
+  distance?: number;
+}
+
+function mulberry(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function makeBuffer(ctx: AudioContext, seconds: number, fn: (t: number, sr: number, rnd: () => number) => number): AudioBuffer {
+  const sr = ctx.sampleRate;
+  const n = Math.max(1, Math.floor(seconds * sr));
+  const buf = ctx.createBuffer(1, n, sr);
+  const data = buf.getChannelData(0);
+  const rnd = mulberry(0x51f15e + n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    data[i] = Math.max(-1, Math.min(1, fn(t, sr, rnd)));
+  }
+  return buf;
+}
+
+function buildBuffers(ctx: AudioContext): Record<SoundName, AudioBuffer> {
+  const cannon = makeBuffer(ctx, 1.15, (t, _sr, rnd) => {
+    const crack = (rnd() * 2 - 1) * Math.exp(-t * 42) * 0.95;
+    const boom = Math.sin(2 * Math.PI * (58 * Math.exp(-t * 2.2) + 26) * t) * Math.exp(-t * 3.4) * 0.85;
+    // 低频隆隆（一阶低通噪声）
+    const rumbleNoise = (rnd() * 2 - 1) * Math.exp(-t * 3.1);
+    return (crack + boom + rumbleNoise * 0.55) * 0.95;
+  });
+
+  const explosion = makeBuffer(ctx, 2.0, (t, _sr, rnd) => {
+    const n = rnd() * 2 - 1;
+    const sub = Math.sin(2 * Math.PI * (46 * Math.exp(-t * 1.4) + 22) * t) * Math.exp(-t * 1.9) * 0.8;
+    const body = n * Math.exp(-t * 2.3) * 0.7;
+    const crack = (rnd() * 2 - 1) * Math.exp(-t * 22) * 0.9;
+    const debris = t > 0.18 ? (rnd() * 2 - 1) * 0.12 * Math.exp(-(t - 0.18) * 2.6) * (rnd() > 0.82 ? 1 : 0.15) : 0;
+    return (sub + body + crack + debris) * 0.9;
+  });
+
+  const mg = makeBuffer(ctx, 0.13, (t, _sr, rnd) => {
+    const click = (rnd() * 2 - 1) * Math.exp(-t * 70) * 0.9;
+    const thump = Math.sin(2 * Math.PI * 150 * t) * Math.exp(-t * 38) * 0.75;
+    return (click + thump) * 0.85;
+  });
+
+  const aps = makeBuffer(ctx, 0.55, (t, _sr, rnd) => {
+    // 电磁脉冲 + 拦截弹破片爆闪
+    const zap = Math.sin(2 * Math.PI * (1900 * Math.exp(-t * 7) + 240) * t) * Math.exp(-t * 10) * 0.55;
+    const pop1 = (rnd() * 2 - 1) * Math.exp(-t * 55) * 0.95;
+    const pop2 = t > 0.055 ? (rnd() * 2 - 1) * Math.exp(-(t - 0.055) * 46) * 0.75 : 0;
+    const whoosh = (rnd() * 2 - 1) * Math.exp(-t * 6) * 0.35;
+    return (zap + pop1 + pop2 + whoosh) * 0.9;
+  });
+
+  const enemyCannon = makeBuffer(ctx, 1.0, (t, _sr, rnd) => {
+    const crack = (rnd() * 2 - 1) * Math.exp(-t * 36) * 0.7;
+    const boom = Math.sin(2 * Math.PI * (50 * Math.exp(-t * 2) + 22) * t) * Math.exp(-t * 3.0) * 0.8;
+    const body = (rnd() * 2 - 1) * Math.exp(-t * 2.6) * 0.45;
+    return (crack + boom + body) * 0.85;
+  });
+
+  const rifle = makeBuffer(ctx, 0.18, (t, _sr, rnd) => {
+    const click = (rnd() * 2 - 1) * Math.exp(-t * 90) * 0.85;
+    const thump = Math.sin(2 * Math.PI * 210 * t) * Math.exp(-t * 48) * 0.6;
+    return (click + thump) * 0.8;
+  });
+
+  const metalHit = makeBuffer(ctx, 0.32, (t, _sr, rnd) => {
+    const ping =
+      Math.sin(2 * Math.PI * 840 * t) * 0.5 +
+      Math.sin(2 * Math.PI * 1370 * t) * 0.35 +
+      Math.sin(2 * Math.PI * 2260 * t) * 0.22;
+    const click = (rnd() * 2 - 1) * Math.exp(-t * 95) * 0.8;
+    return (ping * Math.exp(-t * 16) + click) * 0.7;
+  });
+
+  const reload = makeBuffer(ctx, 0.7, (t, _sr, rnd) => {
+    const c1 = t < 0.12 ? (rnd() * 2 - 1) * Math.exp(-t * 60) * 0.8 : 0;
+    const c2 = t > 0.34 ? (rnd() * 2 - 1) * Math.exp(-(t - 0.34) * 50) * 0.85 : 0;
+    const servo = Math.sin(2 * Math.PI * (140 + 120 * t) * t) * 0.18 * (t > 0.08 && t < 0.42 ? 1 : 0);
+    return (c1 + c2 + servo) * 0.75;
+  });
+
+  const deploy = makeBuffer(ctx, 0.5, (t) => {
+    const f = 190 + 260 * t;
+    const env = Math.min(1, t / 0.04) * Math.exp(-t * 3.2);
+    return Math.sin(2 * Math.PI * f * t) * env * 0.32 + Math.sin(2 * Math.PI * f * 2.01 * t) * env * 0.12;
+  });
+
+  const ui = makeBuffer(ctx, 0.06, (t, _sr, rnd) => (rnd() * 2 - 1) * Math.exp(-t * 120) * 0.5);
+
+  const alarm = makeBuffer(ctx, 0.6, (t) => {
+    const f = t < 0.28 ? 720 : 540;
+    const env = Math.min(1, t / 0.02) * Math.exp(-(t % 0.3) * 2.2);
+    return Math.sign(Math.sin(2 * Math.PI * f * t)) * env * 0.16;
+  });
+
+  return { cannon, explosion, mg, aps, enemyCannon, rifle, metalHit, reload, deploy, ui, alarm };
+}
+
+class SoundSystem {
+  private ctx: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private buffers: Record<SoundName, AudioBuffer> | null = null;
+  private engineSrc: AudioBufferSourceNode | null = null;
+  private engineGain: GainNode | null = null;
+  private engineFilter: BiquadFilterNode | null = null;
+  private trackGain: GainNode | null = null;
+  private trackSrc: AudioBufferSourceNode | null = null;
+  muted = false;
+  unlocked = false;
+  plays = 0;
+  lastSound = '';
+
+  private ensure(): boolean {
+    if (this.ctx) return true;
+    try {
+      const AC: typeof AudioContext | undefined = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AC) return false;
+      const ctx = new AC();
+      this.ctx = ctx;
+      this.master = ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : 0.85;
+      this.master.connect(ctx.destination);
+      this.buffers = buildBuffers(ctx);
+      this.startLoops();
+      return true;
+    } catch {
+      this.ctx = null;
+      return false;
+    }
+  }
+
+  /** 首次指针/键盘手势时调用（浏览器自动播放策略） */
+  unlock(): void {
+    if (!this.ensure()) return;
+    const ctx = this.ctx!;
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+    this.unlocked = true;
+  }
+
+  setMuted(m: boolean): void {
+    this.muted = m;
+    if (this.master && this.ctx) {
+      this.master.gain.setTargetAtTime(m ? 0 : 0.85, this.ctx.currentTime, 0.03);
+    }
+  }
+
+  toggleMute(): boolean {
+    this.setMuted(!this.muted);
+    return this.muted;
+  }
+
+  private startLoops(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.master) return;
+    // 发动机低频循环
+    const eng = makeBuffer(ctx, 2.4, (t) => {
+      const f = 34 + 6 * Math.sin(2 * Math.PI * 0.42 * t);
+      const hum = Math.sin(2 * Math.PI * f * t) * 0.5 + Math.sin(2 * Math.PI * f * 2.02 * t) * 0.2 + Math.sin(2 * Math.PI * f * 3.1 * t) * 0.08;
+      const turb = Math.sin(2 * Math.PI * 410 * t + Math.sin(2 * Math.PI * 0.7 * t) * 2) * 0.05;
+      return (hum + turb) * 0.6;
+    });
+    const src = ctx.createBufferSource();
+    src.buffer = eng;
+    src.loop = true;
+    const flt = ctx.createBiquadFilter();
+    flt.type = 'lowpass';
+    flt.frequency.value = 260;
+    const g = ctx.createGain();
+    g.gain.value = 0.05;
+    src.connect(flt).connect(g).connect(this.master);
+    src.start();
+    this.engineSrc = src;
+    this.engineGain = g;
+    this.engineFilter = flt;
+
+    // 履带金属质感循环
+    const trk = makeBuffer(ctx, 1.2, (t, _sr, rnd) => {
+      const beat = Math.sin(2 * Math.PI * (16 / 1.2) * t) > 0.55 ? 1 : 0.12;
+      const n = rnd() * 2 - 1;
+      return n * beat * 0.45 + Math.sin(2 * Math.PI * 88 * t) * beat * 0.12;
+    });
+    const tsrc = ctx.createBufferSource();
+    tsrc.buffer = trk;
+    tsrc.loop = true;
+    const tflt = ctx.createBiquadFilter();
+    tflt.type = 'bandpass';
+    tflt.frequency.value = 520;
+    tflt.Q.value = 0.8;
+    const tg = ctx.createGain();
+    tg.gain.value = 0;
+    tsrc.connect(tflt).connect(tg).connect(this.master);
+    tsrc.start();
+    this.trackSrc = tsrc;
+    this.trackGain = tg;
+  }
+
+  /** 每帧更新发动机/履带音量（speed m/s，throttle -1..1） */
+  updateEngine(speed: number, steering: number, throttle: number): void {
+    if (!this.ctx || !this.engineGain || !this.master) return;
+    const now = this.ctx.currentTime;
+    const sn = Math.min(1, Math.abs(speed) / 6.2);
+    const load = Math.min(1, Math.abs(speed) / 3.2) + Math.abs(steering) * 0.12 + Math.abs(throttle) * 0.18;
+    const engVol = 0.045 + sn * 0.09 + Math.abs(throttle) * 0.025;
+    this.engineGain.gain.setTargetAtTime(engVol, now, 0.12);
+    if (this.engineFilter) this.engineFilter.frequency.setTargetAtTime(220 + sn * 480 + Math.abs(throttle) * 120, now, 0.15);
+    if (this.engineSrc) this.engineSrc.playbackRate.setTargetAtTime(0.82 + sn * 0.55 + Math.abs(throttle) * 0.08, now, 0.15);
+    if (this.trackGain) this.trackGain.gain.setTargetAtTime(Math.min(0.12, load * 0.085), now, 0.1);
+    if (this.trackSrc) this.trackSrc.playbackRate.setTargetAtTime(0.76 + sn * 0.75, now, 0.12);
+  }
+
+  play(name: SoundName, opts: PlayOpts = {}): void {
+    if (!this.ensure() || !this.ctx || !this.buffers || !this.master) return;
+    const ctx = this.ctx;
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+    const dist = opts.distance ?? 0;
+    let g = (opts.gain ?? 1) / (1 + dist / 55);
+    if (g < 0.008) return;
+    g = Math.min(1.5, g);
+    try {
+      const src = ctx.createBufferSource();
+      src.buffer = this.buffers[name];
+      src.playbackRate.value = Math.max(0.3, Math.min(2.5, opts.rate ?? 1));
+      const gain = ctx.createGain();
+      gain.gain.value = g;
+      if (typeof ctx.createStereoPanner === 'function' && opts.pan) {
+        const panner = ctx.createStereoPanner();
+        panner.pan.value = Math.max(-1, Math.min(1, opts.pan));
+        src.connect(gain).connect(panner).connect(this.master);
+      } else {
+        src.connect(gain).connect(this.master);
+      }
+      src.start();
+      this.plays++;
+      this.lastSound = name;
+    } catch {
+      /* 音频节点失败不影响主循环 */
+    }
+  }
+
+  debugState(): { state: string; muted: boolean; unlocked: boolean; plays: number; last: string; engine: number; track: number } {
+    return {
+      state: this.ctx?.state ?? 'none',
+      muted: this.muted,
+      unlocked: this.unlocked,
+      plays: this.plays,
+      last: this.lastSound,
+      engine: this.engineGain ? Number(this.engineGain.gain.value.toFixed(3)) : 0,
+      track: this.trackGain ? Number(this.trackGain.gain.value.toFixed(3)) : 0,
+    };
+  }
+}
+
+export const sound = new SoundSystem();
