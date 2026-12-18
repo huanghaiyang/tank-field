@@ -12,6 +12,10 @@ export type SoundName =
   | 'deploy'
   | 'droneLaunch'
   | 'droneFly'
+  | 'apsLaunch'
+  | 'echo'
+  | 'blinker'
+  | 'droneDown'
   | 'ui'
   | 'alarm';
 
@@ -133,6 +137,38 @@ function buildBuffers(ctx: AudioContext): Record<SoundName, AudioBuffer> {
     return (rotor + buzz) * env * 0.8;
   });
 
+  // v11 APS 电磁弹射发射：电磁线圈“咔嗒”+ 高压气嘶鸣 + 弹丸出管的呼啸
+  const apsLaunch = makeBuffer(ctx, 0.42, (t, _sr, rnd) => {
+    const clack = t < 0.03 ? Math.sin(2 * Math.PI * 1400 * t) * Math.exp(-t * 180) * 0.7 : 0;
+    const pop = Math.sin(2 * Math.PI * (160 * Math.exp(-t * 9) + 70) * t) * Math.exp(-t * 26) * 0.85;
+    const hiss = (rnd() * 2 - 1) * Math.exp(-t * 11) * 0.5;
+    // 出管呼啸：频率快速下扫的带 噪声
+    const wf = 1300 * Math.exp(-t * 6) + 300;
+    const whoosh = Math.sin(2 * Math.PI * wf * t + (rnd() - 0.5) * 0.6) * Math.exp(-t * 9) * 0.28;
+    return (clack + pop + hiss + whoosh) * 0.9;
+  });
+
+  // 无人机 Echo 声呐脉冲：可听化提示音（下扫正弦 + 长混响尾）
+  const echo = makeBuffer(ctx, 1.1, (t) => {
+    const f = 1180 * Math.exp(-t * 1.9) + 320;
+    const ping = Math.sin(2 * Math.PI * f * t) * Math.exp(-t * 3.2) * 0.6;
+    const ping2 = t > 0.22 ? Math.sin(2 * Math.PI * (f * 0.985) * (t - 0.22)) * Math.exp(-(t - 0.22) * 5.5) * 0.24 : 0;
+    return (ping + ping2) * 0.85;
+  });
+
+  // 转向灯继电器：短促“嗒”声
+  const blinker = makeBuffer(ctx, 0.05, (t, _sr, rnd) =>
+    (Math.sin(2 * Math.PI * 920 * t) * 0.5 + (rnd() * 2 - 1) * Math.exp(-t * 260) * 0.5) * Math.exp(-t * 150) * 0.8
+  );
+
+  // 无人机被击落：断裂 + 下坠啸叫 + 撞击闷响
+  const droneDown = makeBuffer(ctx, 0.85, (t, _sr, rnd) => {
+    const hit = (rnd() * 2 - 1) * Math.exp(-t * 42) * 0.9;
+    const zip = Math.sin(2 * Math.PI * (900 * Math.exp(-t * 3.2) + 90) * t) * Math.exp(-t * 5) * 0.35;
+    const thud = t > 0.28 ? Math.sin(2 * Math.PI * 68 * (t - 0.28)) * Math.exp(-(t - 0.28) * 16) * 0.75 : 0;
+    return (hit + zip + thud) * 0.85;
+  });
+
   const ui = makeBuffer(ctx, 0.06, (t, _sr, rnd) => (rnd() * 2 - 1) * Math.exp(-t * 120) * 0.5);
 
   const alarm = makeBuffer(ctx, 0.6, (t) => {
@@ -141,7 +177,7 @@ function buildBuffers(ctx: AudioContext): Record<SoundName, AudioBuffer> {
     return Math.sign(Math.sin(2 * Math.PI * f * t)) * env * 0.16;
   });
 
-  return { cannon, explosion, mg, aps, enemyCannon, rifle, metalHit, reload, deploy, droneLaunch, droneFly, ui, alarm };
+  return { cannon, explosion, mg, aps, enemyCannon, rifle, metalHit, reload, deploy, droneLaunch, droneFly, apsLaunch, echo, blinker, droneDown, ui, alarm };
 }
 
 class SoundSystem {
@@ -287,18 +323,21 @@ class SoundSystem {
     void dt;
   }
 
-  /** 每帧更新发动机/履带音量（speed m/s，throttle -1..1） */
-  updateEngine(speed: number, steering: number, throttle: number): void {
+  /** 每帧更新发动机/履带音量（speed m/s，throttle -1..1，v12：boost = Shift 引擎加力 → 涡轮升频/升压至 50 km/h） */
+  updateEngine(speed: number, steering: number, throttle: number, boost = false): void {
     if (!this.ctx || !this.engineGain || !this.master) return;
     const now = this.ctx.currentTime;
     const sn = Math.min(1, Math.abs(speed) / 6.2);
+    // 加力段：6.2 → 13.89 m/s 归一为 0…1；刚按下 Shift 尚未提速时也给 0.3 的涡轮建压声
+    const snBoost = Math.min(1, Math.max(0, (Math.abs(speed) - 6.2) / (50 / 3.6 - 6.2)));
+    const b = Math.max(snBoost, boost ? 0.3 : 0);
     const load = Math.min(1, Math.abs(speed) / 3.2) + Math.abs(steering) * 0.12 + Math.abs(throttle) * 0.18;
-    const engVol = 0.045 + sn * 0.09 + Math.abs(throttle) * 0.025;
+    const engVol = 0.045 + sn * 0.09 + Math.abs(throttle) * 0.025 + b * 0.05;
     this.engineGain.gain.setTargetAtTime(engVol, now, 0.12);
-    if (this.engineFilter) this.engineFilter.frequency.setTargetAtTime(220 + sn * 480 + Math.abs(throttle) * 120, now, 0.15);
-    if (this.engineSrc) this.engineSrc.playbackRate.setTargetAtTime(0.82 + sn * 0.55 + Math.abs(throttle) * 0.08, now, 0.15);
-    if (this.trackGain) this.trackGain.gain.setTargetAtTime(Math.min(0.12, load * 0.085), now, 0.1);
-    if (this.trackSrc) this.trackSrc.playbackRate.setTargetAtTime(0.76 + sn * 0.75, now, 0.12);
+    if (this.engineFilter) this.engineFilter.frequency.setTargetAtTime(220 + sn * 480 + Math.abs(throttle) * 120 + b * 320, now, 0.15);
+    if (this.engineSrc) this.engineSrc.playbackRate.setTargetAtTime(0.82 + sn * 0.55 + Math.abs(throttle) * 0.08 + b * 0.32, now, 0.15);
+    if (this.trackGain) this.trackGain.gain.setTargetAtTime(Math.min(0.14, load * 0.085 + b * 0.022), now, 0.1);
+    if (this.trackSrc) this.trackSrc.playbackRate.setTargetAtTime(0.76 + sn * 0.75 + b * 0.42, now, 0.12);
   }
 
   play(name: SoundName, opts: PlayOpts = {}): void {

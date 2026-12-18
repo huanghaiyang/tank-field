@@ -23,6 +23,35 @@ export function hasRelief(): boolean {
 }
 
 /**
+ * 地表材质分类（v11：供履带轨迹 / 扬尘 / 小地图 / 无人机 Echo 按场景自适应；新场景只需注册自己的 SurfaceFn）
+ *  - sand     松软细沙（压痕深、边缘发散、留痕久）
+ *  - gravel   砾石/干河床（压痕中等、颗粒碎屑）
+ *  - hardpack 硬质土/夯土（压痕浅）
+ *  - rock     岩面（仅浅色擦痕）
+ *  - concrete 混凝土/沥青（轮胎/履带橡胶印，清晰、留痕久）
+ */
+export type SurfaceKind = 'sand' | 'gravel' | 'hardpack' | 'rock' | 'concrete';
+export type SurfaceFn = (x: number, z: number) => SurfaceKind;
+const FLAT_SURFACE: SurfaceFn = () => 'concrete';
+let activeSurface: SurfaceFn = FLAT_SURFACE;
+let surfaceTag = 0;
+
+/** 切换地表材质提供者：传 null 表示默认（平坦试炼场 = concrete）；tag 用于缓存失效 */
+export function setSurfaceProvider(fn: SurfaceFn | null, tag = 0): void {
+  activeSurface = fn ?? FLAT_SURFACE;
+  surfaceTag = fn ? tag : 0;
+}
+
+export function surfaceAt(x: number, z: number): SurfaceKind {
+  return activeSurface(x, z);
+}
+
+/** 当前场景标识（0 = 默认/试炼场，其余由场景注册；轨迹/粒子系统据此切换外观档案） */
+export function currentSurfaceTag(): number {
+  return surfaceTag;
+}
+
+/**
  * 射线与地形求交：返回沿射线的距离 t（未命中返回 -1）。
  * 平坦关卡直接解析求交；沙漠关卡采用自适应步长行进 + 14 次二分精化，精度 < 1 mm。
  */

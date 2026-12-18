@@ -77,6 +77,8 @@ export interface DriveInput {
   manualTurret: number;
   /** -1 压低 … +1 抬高 */
   manualElev: number;
+  /** v12：引擎加力（Shift，最高 50 km/h） */
+  boost?: boolean;
 }
 
 export interface MuzzleState {
@@ -89,10 +91,17 @@ export interface TankRigOptions {
   simple?: boolean;
   /** 是否启用软体天线（默认 simple=false 时启用） */
   softAntenna?: boolean;
+  /**
+   * 仅 simple 模式：传入的 ARK9_ROOT 子树已经过 optimizeSimple 合并（来自另一辆 simple 模板的克隆），
+   * 跳过再次合并 —— 多辆友军共享同一批 BufferGeometry / 材质，避免重复合并与几何内存翻倍
+   */
+  preMerged?: boolean;
 }
 
 const MAX_FWD = 6.2;
 const MAX_REV = 3.4;
+/** v12：引擎加力（Shift）最高速度 50 km/h = 13.889 m/s */
+export const BOOST_SPEED = 50 / 3.6;
 const TRACK_HALF = 0.9;
 const RECOIL_STROKE = 0.32;
 const ELEV_MIN = -8 * Math.PI / 180;
@@ -139,6 +148,8 @@ const COLLISION_PROBES: readonly number[] = [
 const _aimLocal = new THREE.Vector3();
 const _rcwsLocal = new THREE.Vector3();
 const _q1 = new THREE.Quaternion();
+const _q2 = new THREE.Quaternion();
+const _v2 = new THREE.Vector3();
 const _axisX = new THREE.Vector3(1, 0, 0);
 const _axisZ = new THREE.Vector3(0, 0, 1);
 const _instMat = new THREE.Matrix4();
@@ -203,9 +214,20 @@ export class TankRig {
   private bustleHatch: THREE.Object3D | null = null;
   private mastBaseY = 0;
   private bustleBaseQuat = new THREE.Quaternion();
-  /** 雷达阵列旋转角（rad，常转：待机 1.15 rad/s、战斗姿态 2.1 rad/s） */
+  /** 雷达阵列旋转角（rad，常转：待机 1.15 rad/s、战斗姿态 2.1 rad/s、来袭威胁越近越快 +最多 8.2 rad/s） */
   radarAngle = 0;
   radarSpinRate = 0;
+  /** 雷达威胁增益 0..1（v11：APS 按最近来袭弹距离写入，转速 = 1.15 + 0.95·deploy + 8.2·threat²） */
+  radarThreat = 0;
+  /** 主动防御发射器挂点（v11 炮塔侧颊 ARK9_APS_L / ARK9_APS_R） */
+  private apsPods: { L: THREE.Object3D | null; R: THREE.Object3D | null } = { L: null, R: null };
+  /** 无人机弹射管舱盖（v11 程序化铰链翻盖，随发射开合） */
+  private droneCaps: Array<{ pivot: THREE.Group; open: number; mirror: boolean }> = [];
+  /** 转向灯：off / left（驾驶员左侧 = +X）/ right */
+  signalMode: 'off' | 'left' | 'right' = 'off';
+  private signalLamps: Array<{ mat: THREE.MeshBasicMaterial; glow: THREE.Sprite; side: 'left' | 'right' }> = [];
+  private signalLit = false;
+  private signalBlinkCount = 0;
   /** 炮口制退器中心（gunRecoil 局部坐标 z：制退器 bbox 整机 z 7.38–7.80，gunRecoil 原点 z 0.85） */
   private static readonly BRAKE_LOCAL_Z = 6.74;
   /** 无人机弹射管内的折叠无人机节点（RIG_Drone_D01..D06，放出时隐藏对应节点） */
@@ -266,6 +288,9 @@ export class TankRig {
   yawRate = 0;
   odometer = 0;
   time = 0;
+  /** v12：引擎加力（Shift）。boost=本帧是否请求加力；boostK=涡轮加力压力 0…1（平滑，用于音效/UI） */
+  boost = false;
+  boostK = 0;
   /** 关卡边界（沙漠关卡把车体限制在平坦战斗走廊内，避免驶出地形平整区）；null 表示默认 ±950 */
   bounds: { xMin: number; xMax: number; zMin: number; zMax: number } | null = null;
 
@@ -368,6 +393,8 @@ export class TankRig {
       }
       this.bustleHatch = get('RIG_Bustle_Hatch') ?? null;
       if (this.bustleHatch) this.bustleBaseQuat.copy(this.bustleHatch.quaternion);
+      this.apsPods.L = get('ARK9_APS_L') ?? null;
+      this.apsPods.R = get('ARK9_APS_R') ?? null;
 
       // 软体天线：克隆几何，记录顶点基准与高度范围（几何局部 +Y 向上）
       if (softAntenna) {
@@ -432,14 +459,168 @@ export class TankRig {
     }
 
     if (this.simple) {
-      this.optimizeSimple();
+      if (!opts.preMerged) this.optimizeSimple();
     } else {
       // 履带链节实例化：592 个链节 primitive → 8 个 InstancedMesh
       for (const data of [this.trackL, this.trackR]) {
         this.buildTrackInstances(data);
       }
       this.optimizePlayer(softAntenna);
+      this.buildV11Hardware();
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // v11 硬件：无人机弹射管铰链舱盖（×6）+ 车体四角琥珀色转向灯
+  // 必须晚于 optimizePlayer（静态合并）执行：这些节点需要独立运动，不能被并入静态网格
+  // -------------------------------------------------------------------------
+  private buildV11Hardware(): void {
+    // ---- 1) 无人机弹射管舱盖 ----
+    // 弹射管排布（炮塔局部）：3 列（x = −0.28 / 0 / +0.28）× 2 排（z = −1.42 / −1.68），管内径 ≈ Ø0.20，管口顶面 y ≈ 0.63
+    // 每管一片装甲翻盖：铰链在管口罩壳后缘（z = zc − 0.112），绕局部 X 轴向上翻开 105°
+    const lidMat = new THREE.MeshStandardMaterial({ name: 'Cap_Armor_TitaniumGrey', color: 0x5d646c, metalness: 0.62, roughness: 0.46 });
+    const lidEdgeMat = new THREE.MeshStandardMaterial({ name: 'Cap_Metal_Gunmetal', color: 0x2b2f34, metalness: 0.88, roughness: 0.36 });
+    const lidStripeMat = new THREE.MeshStandardMaterial({ name: 'Cap_Accent_Orange', color: 0xe0661a, metalness: 0.35, roughness: 0.45 });
+    const lidGeo = new THREE.BoxGeometry(0.212, 0.02, 0.216);
+    const lidInsetGeo = new THREE.BoxGeometry(0.168, 0.008, 0.172);
+    const lidStripeGeo = new THREE.BoxGeometry(0.214, 0.022, 0.042);
+    const hingeGeo = new THREE.CylinderGeometry(0.016, 0.016, 0.22, 8);
+    hingeGeo.rotateZ(Math.PI / 2);
+    const CAP_Y = 0.648;
+    for (let i = 0; i < this.dronePods.length; i++) {
+      const lp = this.dronePods[i].position;
+      const pivot = new THREE.Group();
+      pivot.name = `RIG_DroneCap_${String(i + 1).padStart(2, '0')}`;
+      pivot.position.set(lp.x, CAP_Y, lp.z - 0.11);
+      const lid = new THREE.Mesh(lidGeo, lidMat);
+      lid.position.set(0, 0.012, 0.11);
+      lid.castShadow = true;
+      lid.receiveShadow = true;
+      pivot.add(lid);
+      const inset = new THREE.Mesh(lidInsetGeo, lidEdgeMat);
+      inset.position.set(0, 0.024, 0.11);
+      pivot.add(inset);
+      const stripe = new THREE.Mesh(lidStripeGeo, lidStripeMat);
+      stripe.position.set(0, 0.013, 0.185);
+      pivot.add(stripe);
+      const hinge = new THREE.Mesh(hingeGeo, lidEdgeMat);
+      hinge.position.set(0, 0.0, 0.0);
+      pivot.add(hinge);
+      // 弹射管口密封圈（固定件，衬托“舱盖打开后露出管口”）
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.092, 0.012, 6, 16), lidEdgeMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(lp.x, CAP_Y - 0.012, lp.z);
+      this.turretYaw.add(ring);
+      this.turretYaw.add(pivot);
+      this.droneCaps.push({ pivot, open: 0, mirror: false });
+    }
+
+    // ---- 2) 转向灯：车体四角翼子板顶面（前 z=+3.22，后 z=−3.26；驾驶员左侧 = +X）----
+    const lampGeo = new THREE.BoxGeometry(0.15, 0.055, 0.11);
+    const lampHousingGeo = new THREE.BoxGeometry(0.19, 0.03, 0.15);
+    const housingMat = new THREE.MeshStandardMaterial({ name: 'Signal_Housing', color: 0x1d2024, metalness: 0.8, roughness: 0.42 });
+    // 径向辉光贴图（琥珀色）
+    const gc = document.createElement('canvas');
+    gc.width = gc.height = 64;
+    const gctx = gc.getContext('2d')!;
+    const grad = gctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, 'rgba(255,214,140,1)');
+    grad.addColorStop(0.28, 'rgba(255,158,48,0.78)');
+    grad.addColorStop(0.62, 'rgba(255,120,20,0.22)');
+    grad.addColorStop(1, 'rgba(255,100,10,0)');
+    gctx.fillStyle = grad;
+    gctx.fillRect(0, 0, 64, 64);
+    const glowTex = new THREE.CanvasTexture(gc);
+    glowTex.colorSpace = THREE.SRGBColorSpace;
+    const spots: Array<{ x: number; y: number; z: number; side: 'left' | 'right' }> = [
+      { x: 1.03, y: 1.515, z: 3.2, side: 'left' },
+      { x: -1.03, y: 1.515, z: 3.2, side: 'right' },
+      { x: 1.03, y: 1.515, z: -3.26, side: 'left' },
+      { x: -1.03, y: 1.515, z: -3.26, side: 'right' },
+    ];
+    for (const sp of spots) {
+      const housing = new THREE.Mesh(lampHousingGeo, housingMat);
+      housing.position.set(sp.x, sp.y - 0.035, sp.z);
+      housing.castShadow = false;
+      this.root.add(housing);
+      const mat = new THREE.MeshBasicMaterial({ name: 'FX_SignalLamp', color: 0x3a2410, toneMapped: false, fog: false });
+      const lamp = new THREE.Mesh(lampGeo, mat);
+      lamp.position.set(sp.x, sp.y, sp.z);
+      this.root.add(lamp);
+      const glowMat = new THREE.SpriteMaterial({ map: glowTex, color: 0xffb050, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+      const glow = new THREE.Sprite(glowMat);
+      glow.position.set(sp.x, sp.y, sp.z);
+      glow.scale.setScalar(0.82);
+      this.root.add(glow);
+      this.signalLamps.push({ mat, glow, side: sp.side });
+    }
+  }
+
+  /** 雷达威胁联动（APS 写入）：threat = clamp(1 − 最近来袭弹距离 / 预警距离, 0, 1) */
+  setRadarThreat(threat: number): void {
+    this.radarThreat = Math.max(0, Math.min(1, threat));
+  }
+
+  /** 炮塔回转节点（APS 发射器挂点与瞄准基准） */
+  getTurretObject(): THREE.Object3D {
+    return this.turretYaw;
+  }
+
+  /** 主动防御发射器挂点节点（ARK9_APS_L / ARK9_APS_R，位于炮塔侧颊） */
+  getApsPod(side: 'L' | 'R'): THREE.Object3D | null {
+    return this.apsPods[side];
+  }
+
+  /** 弹射管数量（= 舱盖数量） */
+  droneCapCount(): number {
+    return this.droneCaps.length;
+  }
+
+  /** 设置第 i 个弹射管舱盖开度（0 = 关闭，1 = 全开 105°；允许 1.0–1.12 的过冲回弹值） */
+  setDroneCapOpen(i: number, open: number): void {
+    const c = this.droneCaps[i];
+    if (!c) return;
+    const o = Math.max(0, Math.min(1.12, open));
+    c.open = o;
+    c.pivot.rotation.x = -o * 1.833; // 105° 全开
+  }
+
+  getDroneCapOpen(i: number): number {
+    return this.droneCaps[i]?.open ?? 0;
+  }
+
+  /** 弹射管轴线（炮塔局部 +Y 的世界方向；用于无人机活塞弹射与物理积分的初始方向） */
+  getDroneTubeAxis(out: THREE.Vector3): THREE.Vector3 {
+    return out.set(0, 1, 0).applyQuaternion(this.turretYaw.getWorldQuaternion(_q2));
+  }
+
+  /** 弹射管上端出口中心世界坐标（舱盖下方，管内折叠无人机的顶出起点） */
+  getDronePodExitWorld(i: number, out: THREE.Vector3): THREE.Vector3 {
+    const p = this.dronePods[i];
+    if (!p) return out.copy(this.pos);
+    p.getWorldPosition(out);
+    return out.addScaledVector(this.getDroneTubeAxis(_v2), 0.14);
+  }
+
+  /** 转向灯开关（再次调用同一方向即关闭；关闭时立即熄灭灯罩与辉光） */
+  setSignal(mode: 'off' | 'left' | 'right'): 'off' | 'left' | 'right' {
+    this.signalMode = mode === 'off' ? 'off' : this.signalMode === mode ? 'off' : mode;
+    if (this.signalMode === 'off') this.applySignalLamps(false);
+    return this.signalMode;
+  }
+
+  /** 点亮/熄灭全部转向灯罩（仅 signalMode 一侧点亮）与对应辉光精灵 */
+  private applySignalLamps(on: boolean): void {
+    this.signalLit = on;
+    for (const l of this.signalLamps) {
+      const active = on && l.side === this.signalMode;
+      l.mat.color.setHex(active ? 0xffa428 : 0x3a2410);
+      (l.glow.material as THREE.SpriteMaterial).opacity = active ? 0.95 : 0;
+    }
+  }
+
+  getSignalDebug(): { mode: string; lit: boolean; blinks: number; lamps: number } {
+    return { mode: this.signalMode, lit: this.signalLit, blinks: this.signalBlinkCount, lamps: this.signalLamps.length };
   }
 
   /** 玩家坦克静态合并：只合并永不运动的分总成（车体/炮塔壳体/炮座/炮管），保留全部可动部件 */
@@ -477,8 +658,22 @@ export class TankRig {
   /** 敌方 LOD 合并：车体+轮系+履带 → 每材质 1 网格；炮塔 / 炮座 / 炮管 各自按材质合并 */
   private optimizeSimple(): void {
     this.root.updateMatrixWorld(true);
-    const hullMeshes = collectMeshesExcluding(this.root, new Set([this.turretYaw]));
-    mergeMeshesByMaterial(hullMeshes, this.root, { castShadow: false, receiveShadow: false });
+    // v12：合并后的车体网格挂到 ARK9_ROOT 节点下（而非本 rig 的 root）—— 这样整辆车是一个自包含子树，
+    // 友军/敌军可以克隆 ARK9_ROOT 子树并以 preMerged 方式复用同一批几何（不再逐辆重新合并）
+    const hullNode = this.root.getObjectByName('ARK9_ROOT') ?? this.root;
+    const hullMeshes = collectMeshesExcluding(this.root, new Set([this.turretYaw])).filter((m) => {
+      // 简洁模式（敌坦/友军）不渲染完全封闭在车体内的内部件：省三角形、无视觉差异
+      let o: THREE.Object3D | null = m;
+      while (o && o !== this.root) {
+        if (o.name.startsWith('ARK9_INT_')) {
+          m.removeFromParent();
+          return false;
+        }
+        o = o.parent;
+      }
+      return true;
+    });
+    mergeMeshesByMaterial(hullMeshes, hullNode, { castShadow: false, receiveShadow: false });
     const turretMeshes = collectMeshesExcluding(this.turretYaw, new Set([this.gunPitch]));
     mergeMeshesByMaterial(turretMeshes, this.turretYaw, { castShadow: false, receiveShadow: false });
     const pitchMeshes = collectMeshesExcluding(this.gunPitch, new Set([this.gunRecoil]));
@@ -968,16 +1163,23 @@ export class TankRig {
     this.time += dt;
 
     // ---- 车体纵向速度 ----
-    const targetSpeed = input.throttle >= 0 ? input.throttle * MAX_FWD : input.throttle * MAX_REV;
+    // v12：按住 Shift 请求引擎加力 —— 巡航 22.3 km/h（MAX_FWD）之上由涡轮加力段把车速推到 50 km/h
+    const wantBoost = input.boost === true && input.throttle > 0.05;
+    this.boost = wantBoost;
+    const cruise = input.throttle >= 0 ? input.throttle * MAX_FWD : input.throttle * MAX_REV;
+    const targetSpeed = wantBoost ? Math.max(cruise, Math.min(1, input.throttle) * BOOST_SPEED) : cruise;
     if (Math.abs(input.throttle) < 0.01) {
       const dec = 2.4 * dt;
       this.speed = Math.sign(this.speed) * Math.max(0, Math.abs(this.speed) - dec);
     } else {
       const diff = targetSpeed - this.speed;
       const reversing = Math.sign(diff) !== Math.sign(this.speed) && Math.abs(this.speed) > 0.05;
-      const rate = (reversing ? 8.0 : 4.8) * dt;
+      const spooling = wantBoost && this.speed > MAX_FWD * 0.5;   // 加力加速段：涡轮建压，推力增长较缓（3.6 m/s²）
+      const bleeding = !wantBoost && this.speed > MAX_FWD + 0.01; // 松开加力：泄压回落至巡航
+      const rate = (reversing ? 8.0 : spooling ? 3.6 : bleeding ? 3.2 : 4.8) * dt;
       this.speed += Math.sign(diff) * Math.min(Math.abs(diff), rate);
     }
+    this.boostK += ((wantBoost ? 1 : 0) - this.boostK) * Math.min(1, dt * 3.2);
 
     // ---- 转向（履带差速 / 原地转向）----
     // Three.js 中 +Y 旋转会把车头 +Z 转向 +X（即驾驶员左侧），因此右转 (steer>0) 取负号
@@ -991,8 +1193,10 @@ export class TankRig {
     const fx = Math.sin(this.yaw);
     const fz = Math.cos(this.yaw);
     const ds = this.speed * dt;
-    const nx = clamp(this.pos.x + fx * ds, -950, 950);
-    const nz = clamp(this.pos.z + fz * ds, -950, 950);
+    // v12：沙漠地图面积 ×5 后旧 ±950 硬边界会卡住玩家 —— 只在无关卡边界时用默认 ±950，有 bounds 时由 bounds 约束
+    const lim = this.bounds ? 6000 : 950;
+    const nx = clamp(this.pos.x + fx * ds, -lim, lim);
+    const nz = clamp(this.pos.z + fz * ds, -lim, lim);
     if (this.simple) {
       this.pos.x = nx;
       this.pos.z = nz;
@@ -1222,9 +1426,20 @@ export class TankRig {
     if (this.mastLift) this.mastLift.position.y = this.mastBaseY + e * 0.75;
     // 雷达阵列常转：行军姿态慢速扫描（1.15 rad/s），战斗姿态桅杆升起后提速至 2.1 rad/s
     if (this.mastSpin) {
-      this.radarSpinRate = 1.15 + e * 0.95;
+      // 待机 1.15 rad/s → 战斗姿态 +0.95 → v11 威胁联动：来袭弹越近越快（threat 0..1 → +8.2·threat² rad/s）
+      const th = Math.max(0, Math.min(1, this.radarThreat));
+      this.radarSpinRate = 1.15 + e * 0.95 + th * th * 8.2;
       this.radarAngle = (this.radarAngle + dt * this.radarSpinRate) % (Math.PI * 2);
       this.mastSpin.rotation.y = this.radarAngle;
+    }
+
+    // ---- v11 转向灯：1.6 Hz 闪烁（亮 52% / 灭 48%），亮时灯罩自发光色 + 辉光 ----
+    if (this.signalLamps.length > 0) {
+      const on = this.signalMode !== 'off' && this.time * 1.6 % 1 < 0.52;
+      if (on !== this.signalLit) {
+        if (on) this.signalBlinkCount++;
+        this.applySignalLamps(on);
+      }
     }
     if (this.bustleHatch) {
       _q1.setFromAxisAngle(_axisX, -1.15 * e);

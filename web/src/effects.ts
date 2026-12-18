@@ -121,6 +121,107 @@ interface LightSlot {
   peak: number;
 }
 
+// ============================================================================
+// v11 炮口激波：空气动力学（Sedov–Taylor 强爆炸波 → 弱激波/声学衰减）
+// ============================================================================
+// 物理模型：
+//  1) 炮口高压燃气（数十 MPa）瞬间释放，把膛内势能 E 注入半径 R 的激波球；
+//     强激波阶段（M ≫ 1）自相似解： R(t) = β·(E·t²/ρ0)^(1/5)   (β = 1.033, γ = 1.4)
+//       · 前缘速度 U = dR/dt = 0.4·R/t，马赫数 M = U/c0
+//       · 峰值超压（Sedov 压力解系数 0.156）：Δp = 0.156·E / R³
+//    2) 当 U 衰减到声速（U = c0）时强激波解失效，转入弱激波/声学阶段：
+//       · 过渡时刻 t_t = (0.4β/c0)^(5/3)·(E/ρ0)^(1/3)，R_t = 2.5·c0·t_t
+//       · 过渡超压 Δp_t = 0.156·E/R_t³
+//       · 弱激波以声速传播 R(t) = R_t + c0·(t − t_t)，超压按球面几何衰减 Δp = Δp_t·(R_t/R)^1.15
+//  3) 视觉前缘半径 = R(t)，不透明度 ∝ (Δp/Δp_t)^0.55（超压太弱即不可见，自然截断）。
+//  4) 主炮能量分配（制退器分流）：炮口前向 48%，左右侧喷各 21.5%，后向泄流 9%。
+// 说明：c0 取 343 m/s（15 ℃ 标准声速，未计沙漠高温 +30 m/s 的小幅修正）。
+export interface BlastSample {
+  /** 激波年龄（s） */
+  t: number;
+  /** 激波前缘半径（m） */
+  R: number;
+  /** 前缘速度（m/s） */
+  speed: number;
+  /** 马赫数 */
+  mach: number;
+  /** 前缘峰值超压（Pa） */
+  dP: number;
+  /** 是否处于强激波（Sedov）阶段 */
+  strong: boolean;
+}
+const BLAST_C = 343;
+const BLAST_RHO = 1.18;
+const BLAST_BETA = 1.033;
+const BLAST_TWO5C5 = Math.pow(2.5 * BLAST_C, 5);
+const _blastOut: BlastSample = { t: 0, R: 0, speed: 0, mach: 0, dP: 0, strong: true };
+
+/** 激波状态解算（纯函数，供特效/探针共用）：给定爆炸能量 E(J) 与时间 t(s) */
+export function blastSample(E: number, t: number, out: BlastSample = _blastOut): BlastSample {
+  const tt = Math.cbrt((Math.pow(BLAST_BETA, 5) * E) / (BLAST_RHO * BLAST_TWO5C5));
+  const Rt = 2.5 * BLAST_C * tt;
+  const dPt = (0.156 * E) / (Rt * Rt * Rt);
+  out.t = t;
+  if (t < tt) {
+    const R = BLAST_BETA * Math.pow((E * t * t) / BLAST_RHO, 0.2);
+    out.R = R;
+    out.speed = R > 1e-9 ? (0.4 * R) / Math.max(t, 1e-9) : 0;
+    out.mach = out.speed / BLAST_C;
+    out.dP = R > 1e-9 ? (0.156 * E) / (R * R * R) : dPt * 1e3;
+    out.strong = true;
+  } else {
+    const R = Rt + BLAST_C * (t - tt);
+    out.R = R;
+    out.speed = BLAST_C;
+    out.mach = 1;
+    out.dP = dPt * Math.pow(Rt / R, 1.15);
+    out.strong = false;
+  }
+  return out;
+}
+
+/** 批量采样激波状态（纯函数；供验收探针 / 文档表格使用） */
+export function blastSeries(E: number, times: number[]): BlastSample[] {
+  return times.map((t) => ({ ...blastSample(E, t) }));
+}
+
+/** 各爆源的参考能量（J） */
+export const BLAST_ENERGY = {
+  /** 主炮炮口前向激波 */
+  muzzle: 1.35e6,
+  /** 制退器单侧喷口 */
+  brakeSide: 2.9e5,
+  /** 制退器后向泄流口 */
+  brakeBack: 1.1e5,
+  /** APS 拦截弹（70 mm 电磁弹射，燃气少、以动能为主） */
+  aps: 1.6e5,
+};
+
+interface BlastFront {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  E: number;
+  t: number;
+  /** 强激波→弱激波过渡之后的超压衰减比阈值（低于它即不可见并回收） */
+  cut: number;
+  peak: number;
+  /** 超压参考值 Δp_t（Pa），用于换算可见度 */
+  dPt: number;
+  /** 是否“涡环残影”（烟/热气团环）：不走激波解，按 R_v(t) = R0 + k·√t 缓慢膨胀 */
+  vortex: boolean;
+  r0: number;
+  k: number;
+  life: number;
+}
+
+interface DebrisPiece {
+  mesh: THREE.Mesh;
+  vel: V3;
+  spin: V3;
+  age: number;
+  life: number;
+}
+
 export interface ShotOptions {
   /** player = 橙金弹道；enemy = 赤红弹道 */
   kind?: 'player' | 'enemy';
@@ -128,6 +229,8 @@ export interface ShotOptions {
   autoExplode?: boolean;
   /** 玩家/敌方炮弹落地回调（命中判定） */
   onImpact?: (impact: V3) => void;
+  /** v12：友军炮弹不触发相机震动（spawnShot 内默认会叠加 shake） */
+  noShake?: boolean;
 }
 
 interface ActiveShot {
@@ -269,9 +372,17 @@ export class Effects {
   private spritePool: Array<{ sprite: THREE.Sprite; mat: THREE.SpriteMaterial; key: string }> = [];
   private ringMeshPool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
   private conePool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
-  /** 激波环（垂直于炮膛轴线，独立于地面冲击环池） */
+  /** 激波环网格池（v11：供空气动力学激波前缘与热气涡环复用） */
   private shockPool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
-  private shockRings: FxRing[] = [];
+  /** v11 空气动力学激波前缘（Sedov–Taylor）+ 热气涡环残影 */
+  private blasts: BlastFront[] = [];
+  /** v11 炮口/拦截弹口 3D 碎屑（金属屑、弹托碎片、燃气残渣） */
+  private debris: DebrisPiece[] = [];
+  private debrisPool: THREE.Mesh[] = [];
+  private debrisGeo = new THREE.BoxGeometry(0.028, 0.014, 0.036);
+  private debrisMat = new THREE.MeshStandardMaterial({ name: 'FX_DebrisMetal', color: 0x8a7f70, metalness: 0.85, roughness: 0.42, envMapIntensity: 1.1 });
+  private lastBlast: { E: number; t: number; R: number; mach: number; dP: number; strong: boolean; kind: string } | null = null;
+  private shockRingsLegacy: FxRing[] = [];
   /** 炮弹 / 子弹 3D 模型池 */
   private shellPool: ShellSets = { player: [], enemy: [], bullets: [] };
   private shellBodyMat!: THREE.MeshStandardMaterial;
@@ -291,7 +402,7 @@ export class Effects {
   /** 粒子密度倍率（画质菜单手动设定，0.25–1.5；仅缩放粒子数量，不改变单粒子质量/时长） */
   density = 1;
   /** 外部只读计数（调试/验收） */
-  stats = { lightsCreated: 0, shotsSpawned: 0, bursts: 0, shocksSpawned: 0, brakeJets: 0, shellsSpawned: 0, bulletsSpawned: 0 };
+  stats = { lightsCreated: 0, shotsSpawned: 0, bursts: 0, shocksSpawned: 0, brakeJets: 0, shellsSpawned: 0, bulletsSpawned: 0, debrisSpawned: 0, apsLaunches: 0, blastFrontsSpawned: 0 };
   /** 按密度缩放粒子数量（至少 1 个） */
   private dn(n: number): number {
     return Math.max(1, Math.round(n * Math.max(0.25, Math.min(1.5, this.density))));
@@ -469,32 +580,114 @@ export class Effects {
     }
   }
 
-  /** 激波环：环面垂直于轴线 axis（炮口激波 / 制退器侧向激波） */
-  private acquireShockRing(pos: V3, axis: V3, life: number, from: number, to: number, color: number, opacity: number): void {
+  /**
+   * 生成一道空气动力学激波前缘（v11，替代旧版 ease-out 贴片环）
+   * 前缘半径、马赫数、超压逐帧按 blastSample() 的 Sedov–Taylor → 声学衰减解析式推进。
+   */
+  private spawnBlastFront(origin: V3, axis: V3, E: number, color: number, peak: number, kind: string, extra?: { cut?: number; vortex?: boolean; life?: number }): void {
     let entry = this.shockPool.pop();
     if (!entry) {
       const mat = new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false,
+        color, transparent: true, opacity: peak, side: THREE.DoubleSide, depthWrite: false,
         blending: THREE.AdditiveBlending, fog: false,
       });
       entry = { mesh: new THREE.Mesh(this.unitRingGeo, mat), mat };
+      entry.mesh.frustumCulled = false;
     }
     entry.mat.color.setHex(color);
-    entry.mat.opacity = opacity;
-    entry.mat.userData.peak = opacity;
-    entry.mesh.position.copy(pos);
+    entry.mat.opacity = peak;
+    entry.mesh.position.copy(origin);
     _dirTmp.copy(axis).normalize();
     entry.mesh.quaternion.setFromUnitVectors(Z_AXIS, _dirTmp);
-    entry.mesh.scale.setScalar(from);
+    entry.mesh.visible = true;
     this.scene.add(entry.mesh);
-    this.shockRings.push({ obj: entry.mesh, isSprite: false, age: 0, life, from, to, mat: entry.mat });
+    const tt = Math.cbrt((Math.pow(BLAST_BETA, 5) * E) / (BLAST_RHO * BLAST_TWO5C5));
+    const Rt = 2.5 * BLAST_C * tt;
+    const dPt = (0.156 * E) / (Rt * Rt * Rt);
+    const vortex = extra?.vortex ?? false;
+    this.blasts.push({
+      mesh: entry.mesh,
+      mat: entry.mat,
+      E,
+      t: 0,
+      cut: extra?.cut ?? 0.045,
+      peak,
+      dPt,
+      vortex,
+      r0: vortex ? Rt * 0.92 : 0,
+      k: vortex ? 2.1 : 0,
+      life: extra?.life ?? (vortex ? 0.42 : 0.12),
+    });
     this.stats.shocksSpawned++;
+    if (!vortex) this.stats.blastFrontsSpawned++;
+    void kind;
   }
 
-  private releaseShockRing(r: FxRing): void {
-    this.scene.remove(r.obj);
-    if (this.shockPool.length < 24) this.shockPool.push({ mesh: r.obj as THREE.Mesh, mat: r.mat as THREE.MeshBasicMaterial });
-    else (r.mat as THREE.MeshBasicMaterial).dispose();
+  private releaseBlast(b: BlastFront): void {
+    this.scene.remove(b.mesh);
+    if (this.shockPool.length < 28) this.shockPool.push({ mesh: b.mesh, mat: b.mat });
+    else b.mat.dispose();
+  }
+
+  /** 3D 碎屑爆发（炮口碎屑 / 拦截弹发射管口金属屑与燃气残渣）：真实重力抛物线 + 自旋 */
+  debrisBurst(pos: V3, dir: V3, count = 10, speed = 16, spread = 0.55, colors?: [number, number][]): void {
+    const d = dir.clone().normalize();
+    const n = this.dn(count);
+    for (let i = 0; i < n; i++) {
+      let m = this.debrisPool.pop();
+      if (!m) {
+        m = new THREE.Mesh(this.debrisGeo, this.debrisMat);
+        m.frustumCulled = false;
+      }
+      m.visible = true;
+      m.scale.set(0.6 + Math.random() * 0.9, 0.6 + Math.random() * 0.7, 0.6 + Math.random() * 0.9);
+      m.position.copy(pos).addScaledVector(d, 0.05 + Math.random() * 0.25);
+      m.rotation.set(Math.random() * 6.28, Math.random() * 6.28, Math.random() * 6.28);
+      this.scene.add(m);
+      const rad = new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
+      rad.addScaledVector(d, -rad.dot(d)).normalize().multiplyScalar(spread * speed * (0.25 + Math.random() * 0.75));
+      const vel = d.clone().multiplyScalar(speed * (0.35 + Math.random() * 1.15)).add(rad);
+      vel.y += (Math.random() - 0.25) * 1.6;
+      const sp = 6 + Math.random() * 22;
+      this.debris.push({
+        mesh: m,
+        vel,
+        spin: new V3((Math.random() - 0.5) * sp, (Math.random() - 0.5) * sp, (Math.random() - 0.5) * sp),
+        age: 0,
+        life: 0.8 + Math.random() * 0.9,
+      });
+    }
+    this.stats.debrisSpawned += n;
+    void colors;
+  }
+
+  /** APS 拦截弹发射：管口闪光 + 燃气 + 3D 金属碎屑（弹托碎片）+ 小型激波前缘 + 点光 */
+  apsLaunchFx(pos: V3, dir: V3): void {
+    const d = dir.clone().normalize();
+    this.stats.apsLaunches++;
+    const p = pos.clone();
+    this.addSprite(this.flashTex, p.clone().addScaledVector(d, 0.18), 0.55, 1.5, 0.95, 0.0, 0.07, d.clone().multiplyScalar(16), {
+      color: 0xdff2ff, blending: THREE.AdditiveBlending, rot: 0,
+    });
+    this.addSprite(this.glowTex, p.clone().addScaledVector(d, 0.35), 0.4, 1.1, 0.8, 0.0, 0.1, d.clone().multiplyScalar(22), {
+      color: 0x8fd0ff, blending: THREE.AdditiveBlending,
+    });
+    // 管口碎屑：铜/钢弹托碎片 + 白色燃气残渣
+    this.debrisBurst(p, d, 12, 17, 0.62);
+    // 燃气烟
+    const smokeN = this.dn(4);
+    for (let i = 0; i < smokeN; i++) {
+      const spread = new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
+      spread.addScaledVector(d, -spread.dot(d));
+      const vel = d.clone().multiplyScalar(6 + Math.random() * 7).add(spread.multiplyScalar(3.5));
+      this.addSprite(this.smokeTex, p.clone().addScaledVector(d, 0.2 + Math.random() * 0.3), 0.4, 2.0 + Math.random() * 1.0, 0.5, 0.0, 0.45 + Math.random() * 0.4, vel, {
+        color: 0xaebbc4, grav: -0.4, drag: 2.6, spin: 0.6,
+      });
+    }
+    // 燃气激波前缘（小能量）+ 热气涡环
+    this.spawnBlastFront(p.clone().addScaledVector(d, 0.15), d, BLAST_ENERGY.aps, 0xd8eeff, 0.7, 'aps', { cut: 0.06 });
+    this.spawnBlastFront(p.clone().addScaledVector(d, 0.1), d, BLAST_ENERGY.aps, 0xa8d8ff, 0.2, 'aps-vortex', { vortex: true, life: 0.3 });
+    this.acquireLight(p.clone().addScaledVector(d, 0.4), 0x9fd6ff, 260, 18, 0.07);
   }
 
   private acquireShell(kind: 'player' | 'enemy'): THREE.Group {
@@ -625,12 +818,15 @@ export class Effects {
     // 拉长的焰锥（沿炮管方向，复用池化锥体）
     this.acquireCone(pos, d);
 
-    // —— 2) 激波：垂直于炮膛轴线的马赫盘薄环 ×2（内亮外暗）+ 前推激波锥 ——
-    // 尺寸按 140 mm 口径标定：主环终态半径 1.9 m（直径 3.8 m ≈ 1/2 车宽），不再用 6 m 级大环遮挡坦克
-    const shockP = pos.clone().addScaledVector(d, 0.30);
-    this.acquireShockRing(shockP, d, 0.20, 0.28, 1.9, 0xfff6e2, 0.8);
-    this.acquireShockRing(shockP, d, 0.30, 0.16, 1.15, 0xffc27a, 0.42);
-    this.acquireCone(shockP, d, { life: 0.16, sx: 0.85, sy: 0.36, color: 0xffe2b8, opacity: 0.5, grow: 1.8 });
+    // —— 2) 空气动力学激波（v11）：Sedov–Taylor 强激波 → 弱激波/声学衰减，逐帧由 blastSample() 解算前缘半径与超压 ——
+    //    主爆源 E = 1.35 MJ（140 mm 主炮 48% 燃气势能）：强激波相仅 1.4 ms（R_t ≈ 1.22 m, Δp_t ≈ 110 kPa），
+    //    随后以声速外扩、超压按 (R_t/R)^1.15 衰减；视觉不透明度 ∝ 超压比，弱到不可见时自动回收。
+    const shockP = pos.clone().addScaledVector(d, 0.28);
+    this.spawnBlastFront(shockP, d, BLAST_ENERGY.muzzle, 0xfff4dc, 0.96, 'muzzle');
+    // 前向超声速燃气射流核心（马赫盘后的高温射流）：短寿命锥体，尺寸随激波解推进
+    this.acquireCone(shockP, d, { life: 0.11, sx: 0.72, sy: 0.30, color: 0xffe2b8, opacity: 0.5, grow: 1.5 });
+    // 热气涡环残影（炮口烟/热燃气形成的涡环惯性外扩：R_v(t) = R0 + k·√t，半透明暖白）
+    this.spawnBlastFront(shockP.clone().addScaledVector(d, 0.25), d, BLAST_ENERGY.muzzle, 0xffd9a8, 0.24, 'muzzle-vortex', { vortex: true, life: 0.46 });
 
     // —— 3) 炮口硝烟：瞬态高速烟团（近口浓、向外径向扩散） + 慢速滞留烟幕 ——
     const smokeN = this.dn(12);
@@ -663,8 +859,9 @@ export class Effects {
         this.addSprite(this.glowTex, brake.center.clone().addScaledVector(sd, 0.55), 0.5, 1.25, 0.85, 0.0, 0.12, sd.clone().multiplyScalar(14), {
           color: 0xffa858, blending: THREE.AdditiveBlending,
         });
-        // 侧向喷流激波环（环面垂直于侧喷方向）：终态半径 1.0 m
-        this.acquireShockRing(brake.center.clone().addScaledVector(sd, 0.22), sd, 0.14, 0.18, 1.0, 0xfff0d0, 0.62);
+        // 侧向喷流激波前缘（能量 = 主爆源 21.5%：E = 290 kJ；Sedov 解 Δp_t ≈ 107 kPa, R_t ≈ 0.74 m）
+        this.spawnBlastFront(brake.center.clone().addScaledVector(sd, 0.20), sd, BLAST_ENERGY.brakeSide, 0xfff0d0, 0.9, 'brake-side');
+        this.spawnBlastFront(brake.center.clone().addScaledVector(sd, 0.16), sd, BLAST_ENERGY.brakeSide, 0xffe2b8, 0.22, 'brake-vortex', { vortex: true, life: 0.34 });
         this.acquireCone(brake.center.clone().addScaledVector(sd, 0.10), sd, {
           life: 0.12, sx: 0.36, sy: 0.34, color: 0xffe0b0, opacity: 0.7, grow: 1.2,
         });
@@ -683,6 +880,8 @@ export class Effects {
       this.addSprite(this.flashTex, brake.center.clone().addScaledVector(bd, 0.3), 0.5, 1.3, 0.8, 0.0, 0.1, bd.clone().multiplyScalar(7), {
         color: 0xffcf90, blending: THREE.AdditiveBlending,
       });
+      // 后向泄流激波前缘（E = 110 kJ，相当于主爆源 8%）
+      this.spawnBlastFront(brake.center.clone().addScaledVector(bd, 0.26), bd, BLAST_ENERGY.brakeBack, 0xffdcb0, 0.7, 'brake-back');
       const bn = this.dn(5);
       for (let i = 0; i < bn; i++) {
         const spread = new V3((Math.random() - 0.5) * 1.6, (Math.random() - 0.5) * 1.0, (Math.random() - 0.5) * 1.6);
@@ -766,7 +965,7 @@ export class Effects {
       autoExplode: opts.autoExplode ?? kind === 'player',
       onImpact: opts.onImpact,
     });
-    this.shake = Math.max(this.shake, kind === 'enemy' ? 0.12 : 0.28);
+    if (!opts.noShake) this.shake = Math.max(this.shake, kind === 'enemy' ? 0.12 : 0.28);
     return id;
   }
 
@@ -992,6 +1191,7 @@ export class Effects {
     this.sparkBurst(new V3(0, 8, 0));
     this.dust(new V3(0, 0.2, 0), new V3(0, 1, 0), 1);
     this.heatPuff(new V3(0, 2, 0), new V3(0, 1, 0), 1);
+    this.apsLaunchFx(new V3(0, 505, 0), d);
   }
 
   /** 清空所有在途特效（对象回收到池中，保留常驻点光源池与已编译材质） */
@@ -1007,8 +1207,14 @@ export class Effects {
       }
     }
     this.rings.length = 0;
-    for (const r of this.shockRings) this.releaseShockRing(r);
-    this.shockRings.length = 0;
+    for (const b of this.blasts) this.releaseBlast(b);
+    this.blasts.length = 0;
+    for (const d of this.debris) {
+      this.scene.remove(d.mesh);
+      if (this.debrisPool.length < 64) this.debrisPool.push(d.mesh);
+    }
+    this.debris.length = 0;
+    this.lastBlast = null;
     for (const c of this.cones) this.releaseCone(c);
     this.cones.length = 0;
     for (const s of this.shots) {
@@ -1032,9 +1238,10 @@ export class Effects {
 
   /** 调试/验收：当前活跃特效计数与最近一发炮弹模型信息 */
   debugState(): {
-    shots: number; shells: number; shockRings: number; cones: number; particles: number; mgTracers: number; bullets: number;
+    shots: number; shells: number; shockRings: number; blasts: number; debris: number; cones: number; particles: number; mgTracers: number; bullets: number;
     lastShell: { kind: 'player' | 'enemy'; pos: [number, number, number]; dir: [number, number, number]; childCount: number } | null;
-    stats: { lightsCreated: number; shotsSpawned: number; bursts: number; shocksSpawned: number; brakeJets: number; shellsSpawned: number; bulletsSpawned: number };
+    lastBlast: { E: number; t: number; R: number; mach: number; dP: number; strong: boolean; kind: string } | null;
+    stats: { lightsCreated: number; shotsSpawned: number; bursts: number; shocksSpawned: number; brakeJets: number; shellsSpawned: number; bulletsSpawned: number; debrisSpawned: number; apsLaunches: number; blastFrontsSpawned: number };
   } {
     let shells = 0;
     type ShellInfo = { kind: 'player' | 'enemy'; pos: [number, number, number]; dir: [number, number, number]; childCount: number };
@@ -1059,14 +1266,27 @@ export class Effects {
     return {
       shots: this.shots.length,
       shells,
-      shockRings: this.shockRings.length,
+      shockRings: this.blasts.length,
+      blasts: this.blasts.length,
+      debris: this.debris.length,
       cones: this.cones.length,
       particles: this.particles.length,
       mgTracers: this.mgTracers.length,
       bullets: this.mgTracers.length,
       lastShell,
+      lastBlast: this.lastBlast ? { ...this.lastBlast } : null,
       stats: this.stats,
     };
+  }
+
+  /** v11 空气动力学解算自查：对给定能量按时刻采样激波状态（供探针验证 R(t)/M/Δp 单调性） */
+  blastSeries(E: number, times: number[]): BlastSample[] {
+    const out: BlastSample[] = [];
+    for (const t of times) {
+      const s = blastSample(E, t);
+      out.push({ ...s });
+    }
+    return out;
   }
 
   /** 主循环更新；返回当前相机震动强度（随后由主程序衰减） */
@@ -1104,22 +1324,54 @@ export class Effects {
       r.obj.scale.setScalar(s);
       r.mat.opacity = 0.85 * (1 - t) * (1 - t);
     }
-    // 激波环（垂直于炮膛轴线的马赫盘 / 制退器侧向激波）
-    for (let i = this.shockRings.length - 1; i >= 0; i--) {
-      const r = this.shockRings[i];
-      r.age += dt;
-      const t = Math.min(1, r.age / r.life);
-      if (r.age >= r.life) {
-        this.releaseShockRing(r);
-        this.shockRings.splice(i, 1);
+    // v11 空气动力学激波前缘（Sedov–Taylor 强激波 → 弱激波/声学衰减）+ 热气涡环残影
+    for (let i = this.blasts.length - 1; i >= 0; i--) {
+      const b = this.blasts[i];
+      b.t += dt;
+      if (b.vortex) {
+        // 热气涡环：R_v(t) = r0 + k·√t（涡环惯性膨胀，速度随时间递减），不透明度随时间指数衰减
+        const u = Math.min(1, b.t / b.life);
+        if (u >= 1) {
+          this.releaseBlast(b);
+          this.blasts.splice(i, 1);
+          continue;
+        }
+        const R = b.r0 + b.k * Math.sqrt(b.t);
+        b.mesh.scale.setScalar(R);
+        b.mat.opacity = b.peak * Math.pow(1 - u, 1.4);
         continue;
       }
-      // 激波前缘：极快（ease-out 四次方）扩张后骤停
-      const e = 1 - Math.pow(1 - t, 4);
-      const s = r.from + (r.to - r.from) * e;
-      r.obj.scale.setScalar(s);
-      const peak = (r.mat.userData.peak as number | undefined) ?? 0.85;
-      r.mat.opacity = peak * Math.pow(1 - t, 1.6);
+      const s = blastSample(b.E, b.t);
+      // 可见度 ∝ 超压比（弱于 cut 即不可见）；强激波相峰值 1，转入声学相后按 (Δp/Δp_t)^0.55 衰减
+      const q = s.dP / b.dPt;
+      if (q < b.cut || b.t > 0.16) {
+        this.releaseBlast(b);
+        this.blasts.splice(i, 1);
+        continue;
+      }
+      b.mesh.scale.setScalar(s.R * 1.04);
+      b.mat.opacity = b.peak * Math.pow(Math.min(1, q), 0.55);
+      // 记录最近一次（非涡环）激波状态供探针读取
+      this.lastBlast = { E: b.E, t: b.t, R: s.R, mach: s.mach, dP: s.dP, strong: s.strong, kind: 'front' };
+    }
+    // v11 3D 碎屑（重力 + 自旋）
+    for (let i = this.debris.length - 1; i >= 0; i--) {
+      const d = this.debris[i];
+      d.age += dt;
+      if (d.age >= d.life) {
+        this.scene.remove(d.mesh);
+        if (this.debrisPool.length < 64) this.debrisPool.push(d.mesh);
+        this.debris.splice(i, 1);
+        continue;
+      }
+      d.vel.y -= 9.81 * dt;
+      d.vel.multiplyScalar(Math.max(0, 1 - 0.35 * dt));
+      d.mesh.position.addScaledVector(d.vel, dt);
+      d.mesh.rotation.x += d.spin.x * dt;
+      d.mesh.rotation.y += d.spin.y * dt;
+      d.mesh.rotation.z += d.spin.z * dt;
+      const k = 1 - d.age / d.life;
+      d.mesh.scale.setScalar(Math.max(0.05, k * k));
     }
     // 焰锥 / 激波锥
     for (let i = this.cones.length - 1; i >= 0; i--) {

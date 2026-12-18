@@ -175,6 +175,8 @@ export class EnemySoldiers {
     return this.waveRngSeed / 4294967296;
   }
 
+  /** 单位是否投射 / 接收阴影（由画质「光照」档控制；新生成波次沿用该设定） */
+  unitShadows = false;
   /** 在坦克前方随机方位/距离生成 3 组 × 3 人（每组三角楔形散开） */
   spawnWave(playerPos: THREE.Vector3, playerYaw: number): void {
     this.clearAll();
@@ -232,9 +234,9 @@ export class EnemySoldiers {
     model.traverse((o) => {
       const mesh = o as THREE.SkinnedMesh;
       if (!mesh.isMesh) return;
-      // 保留 GLB 自带的 2K PBR 材质（基色/金属粗糙度/法线贴图）；不进入玩家阴影通道（步兵距车 200m+，在阴影相机外）
-      mesh.castShadow = false;
-      mesh.receiveShadow = false;
+      // 保留 GLB 自带的 2K PBR 材质（基色/金属粗糙度/法线贴图）；阴影投射由画质「光照」档（setUnitShadows）统一开关
+      mesh.castShadow = this.unitShadows;
+      mesh.receiveShadow = this.unitShadows;
       // 关闭逐网格视锥剔除（骨骼包围盒不准），改为整根节点按包围球显隐（见 update）
       mesh.frustumCulled = false;
     });
@@ -606,6 +608,21 @@ export class EnemySoldiers {
     }
     this.soldiers.length = 0;
     this.targetId = null;
+  }
+
+  /** v11 光影：统一开关全部步兵（含已阵亡待淡出者）网格的阴影投射 / 接收 */
+  setUnitShadows(on: boolean): void {
+    this.unitShadows = on;
+    for (const s of this.soldiers) {
+      s.model.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const mat = mesh.material as THREE.Material | THREE.Material[] | null;
+        if (Array.isArray(mat) ? mat.some((m) => m && m.transparent) : !!mat && mat.transparent) return;
+        mesh.castShadow = on;
+        mesh.receiveShadow = on;
+      });
+    }
   }
 
   /** 鼠标指向拾取：存活步兵的瞄准包围球（地面中心 x,z、球心高度 y、半径 r） */

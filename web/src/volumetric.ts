@@ -1,0 +1,163 @@
+import * as THREE from 'three';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+
+/**
+ * 体积雾 / 大气散射后期通道（v11：真实光影解算的一部分）
+ * ---------------------------------------------------------------------------
+ *  - 读取场景颜色 + 深度缓冲（EffectComposer 的 RenderTarget 带 DepthTexture），逐像素反投影世界坐标；
+ *  - 对视线 [0, D] 解析积分指数高度雾 σ(h) = σ0·exp(−max(0, h−h0)/H)：
+ *      τ = σ0·e^{−(ro.y−h0)/H} · (1 − e^{−rd.y·D/H}) / (rd.y/H)   （rd.y→0 时退化为 σ0·D·e^{−…}）
+ *  - 单次散射：使用 Henyey–Greenstein 相函数 P(cosθ)（g=0.72，前向散射强 → 太阳方向雾更亮）
+ *      颜色 = 场景色·e^{−τ} + 雾环境色·(1−e^{−τ}) + 太阳色·P(cosθ)·uSunStrength·(1−e^{−τ})
+ *  - 远景（天空像素 depth=1）不叠加（天空着色器自带地平线沙尘衰减）；
+ *  - 质量档（quality）：0=关闭；1=仅高度雾（无太阳散射）；2=高度雾 + 太阳相函数散射。
+ */
+
+const vertexShader = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+
+const fragmentShader = /* glsl */ `
+precision highp float;
+uniform sampler2D tDiffuse;
+uniform sampler2D tDepth;
+uniform mat4 uInvViewProj;
+uniform vec3 uCameraPos;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uFogColor;
+uniform float uDensity;      // σ0 (1/m)
+uniform float uHeightBase;   // h0 (m)
+uniform float uHeightFalloff;// 1/H (1/m)
+uniform float uSunStrength;
+uniform float uMaxDist;
+uniform float uTime;
+varying vec2 vUv;
+
+float hgPhase(float cosT, float g) {
+  float g2 = g * g;
+  float denom = pow(max(1e-4, 1.0 + g2 - 2.0 * g * cosT), 1.5);
+  return (1.0 - g2) / (4.0 * 3.14159265 * denom);
+}
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+  vec4 scene = texture2D(tDiffuse, vUv);
+  float depth = texture2D(tDepth, vUv).x;
+  if (depth >= 0.99995) {
+    gl_FragColor = scene;
+    return;
+  }
+  // 反投影到世界坐标
+  vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+  vec4 world = uInvViewProj * ndc;
+  world /= world.w;
+  vec3 ray = world.xyz - uCameraPos;
+  float D = min(length(ray), uMaxDist);
+  vec3 rd = normalize(ray);
+
+  // 指数高度雾解析积分
+  float base = uDensity * exp(-clamp((uCameraPos.y - uHeightBase) * uHeightFalloff, -6.0, 12.0));
+  float b = rd.y * uHeightFalloff;
+  float tau;
+  if (abs(b) < 1e-4) {
+    tau = base * D;
+  } else {
+    tau = base * (1.0 - exp(-clamp(b * D, -30.0, 30.0))) / b;
+  }
+  tau = clamp(tau, 0.0, 8.0);
+  float trans = exp(-tau);
+  float scat = 1.0 - trans;
+
+  float cosT = dot(rd, normalize(uSunDir));
+  float phase = hgPhase(cosT, 0.72);
+  // 多重散射近似：前向散射项 + 各向同性背景
+  vec3 sunTerm = uSunColor * uSunStrength * (phase * 0.85 + 0.10 * 0.0796) * mix(0.35, 1.0, smoothstep(-0.2, 0.65, cosT));
+
+  vec3 col = scene.rgb * trans + uFogColor * scat + sunTerm * scat;
+  // 抖动去色带
+  col += (hash12(vUv * 1024.0 + fract(uTime) * 7.0) - 0.5) * 0.004 * scat;
+  gl_FragColor = vec4(col, scene.a);
+}
+`;
+
+export class VolumetricFogPass extends Pass {
+  material: THREE.ShaderMaterial;
+  private fsQuad: FullScreenQuad;
+  /** 0 关闭 / 1 仅高度雾 / 2 高度雾 + 太阳散射 */
+  quality = 2;
+  constructor() {
+    super();
+    this.needsSwap = true;
+    this.material = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: null },
+        tDepth: { value: null },
+        uInvViewProj: { value: new THREE.Matrix4() },
+        uCameraPos: { value: new THREE.Vector3() },
+        uSunDir: { value: new THREE.Vector3(0.3, 0.5, -0.6).normalize() },
+        uSunColor: { value: new THREE.Color(1.0, 0.82, 0.6) },
+        uFogColor: { value: new THREE.Color(0.62, 0.52, 0.42) },
+        uDensity: { value: 0.0035 },
+        uHeightBase: { value: 0.0 },
+        uHeightFalloff: { value: 0.026 },
+        uSunStrength: { value: 0.55 },
+        uMaxDist: { value: 520 },
+        uTime: { value: 0 },
+      },
+      vertexShader,
+      fragmentShader,
+      depthTest: false,
+      depthWrite: false,
+    });
+    this.fsQuad = new FullScreenQuad(this.material);
+  }
+
+  /** 每帧由主程序写入相机矩阵 / 太阳 / 雾参数 */
+  sync(camera: THREE.PerspectiveCamera, sunDir: THREE.Vector3, sunColor: THREE.Color, fogColor: THREE.Color, opts: { density: number; heightBase: number; falloff: number; sunStrength: number }): void {
+    const u = this.material.uniforms;
+    (u.uInvViewProj.value as THREE.Matrix4).multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse);
+    (u.uCameraPos.value as THREE.Vector3).setFromMatrixPosition(camera.matrixWorld);
+    (u.uSunDir.value as THREE.Vector3).copy(sunDir).normalize();
+    (u.uSunColor.value as THREE.Color).copy(sunColor);
+    (u.uFogColor.value as THREE.Color).copy(fogColor);
+    u.uDensity.value = opts.density;
+    u.uHeightBase.value = opts.heightBase;
+    u.uHeightFalloff.value = opts.falloff;
+    u.uSunStrength.value = this.quality >= 2 ? opts.sunStrength : 0;
+  }
+
+  render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget): void {
+    if (this.quality <= 0) {
+      // 关闭：直接拷贝（仍需输出到 writeBuffer）
+      const mat = this.material;
+      mat.uniforms.tDiffuse.value = readBuffer.texture;
+      this.material.uniforms.uDensity.value = 0;
+      mat.uniforms.tDepth.value = readBuffer.depthTexture;
+      this.material.uniforms.uTime.value = performance.now() * 0.001;
+      renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+      this.fsQuad.render(renderer);
+      return;
+    }
+    const u = this.material.uniforms;
+    u.tDiffuse.value = readBuffer.texture;
+    u.tDepth.value = readBuffer.depthTexture;
+    u.uTime.value = performance.now() * 0.001;
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.fsQuad.render(renderer);
+  }
+
+  dispose(): void {
+    this.material.dispose();
+    this.fsQuad.dispose();
+  }
+}

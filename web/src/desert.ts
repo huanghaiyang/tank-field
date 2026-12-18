@@ -28,8 +28,13 @@ export interface DesertTheme {
   envIntensity: number;
 }
 
+/** v12：沙漠战场面积 ×5 —— 线性尺度 ×√5（≈2.2361），地形 / 河道 / 道具 / 沙暴幕 / 雾距 / 活动边界全部按同比例外扩 */
+export const MAP_SCALE = Math.sqrt(5);
+export const MAP_AREA_RATIO = 5;
+
 export const DESERT_THEME: DesertTheme = {
-  fog: { color: 0xca9058, near: 240, far: 2600 },
+  // v12：战场面积 ×5（线性 ×√5）→ 雾的可视纵深同步外扩（near/far × MAP_SCALE），沙暴幕 / 远景台地一起外推
+  fog: { color: 0xca9058, near: 240 * MAP_SCALE, far: 2600 * MAP_SCALE },
   bg: 0xca9058,
   sky: { top: 0x123869, horizon: 0xee8c3e, sun: 0xffb266, haze: 0xcc8448, hazeStrength: 0.34, sunDisc: 1.0 },
   hemi: { sky: 0x86b3d0, ground: 0xa8744a, intensity: 0.78 },
@@ -42,7 +47,8 @@ export const DESERT_THEME: DesertTheme = {
 };
 
 // 战斗区范围（玩家、敌坦、步兵均在此范围内活动；区内为缓起伏沙丘，区外过渡为大沙丘）
-export const DESERT_FLAT = { xMax: 620, zMin: -600, zMax: 680 };
+// v12：由 1240 × 1280 m 扩大到 2773 × 2862 m（面积 5×）
+export const DESERT_FLAT = { xMax: 620 * MAP_SCALE, zMin: -600 * MAP_SCALE, zMax: 680 * MAP_SCALE };
 export function desertClampTank(pos: THREE.Vector3): void {
   const x = Math.max(-(DESERT_FLAT.xMax - 18), Math.min(DESERT_FLAT.xMax - 18, pos.x));
   const z = Math.max(DESERT_FLAT.zMin + 18, Math.min(DESERT_FLAT.zMax - 18, pos.z));
@@ -104,7 +110,7 @@ export function desertHeight(x: number, z: number): number {
   const dz = Math.max(0, DESERT_FLAT.zMin - z, z - DESERT_FLAT.zMax);
   const d = Math.hypot(dx, dz);
   if (d <= 6) return h;
-  const t = smoothstep(6, 520, d);
+  const t = smoothstep(6, 520 * MAP_SCALE, d);
   const warp = Math.sin(x * 0.004 + z * 0.003) * 46 + Math.sin(x * 0.011 - z * 0.006) * 19;
   const ridge = Math.sin((x * 0.9 + z * 0.42 + warp) * 0.0125);
   const dune = Math.pow(0.5 + 0.5 * ridge, 1.7);
@@ -546,8 +552,9 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
 
     // ---------------- 地形（自适应网格：核心战斗区 6 m 高密，远景逐级放粗，总跨度 3600 m）----------------
     // 旧网格 24 m/格无法解析 35–180 m 波长的沙丘；改为非均匀坐标轴的规则网格：
-    //   X：0–126 m 步长 6 m → 126–306 m 步长 9 m → 306–648 m 步长 16 m → 648–1110 m 步长 27 m → 1110–1800 m 步长 60 m
-    //   Z：-1800→-640 步长 40 m → -640→-300 步长 11 m → -300→360 步长 6 m（车后近景与主战区）→ 360→720 步长 7 m → 720→1800 步长 20/55 m
+    //   v12（地图 ×5）：X：0–260 m 步长 8 → 260–620 步长 12 → 620–1200 步长 20 → 1200–2000 步长 34 → 2000–4200 步长 80
+    //                  Z：-4200→-1400 步长 90 → -1400→-640 步长 20 → -640→760 步长 8（出生点与主战区）→ 760→1500 步长 10 → 1500→2600 步长 28 → 2600→4200 步长 70
+    //   顶点数 289×380 ≈ 11 万（v11 为 181×256 ≈ 4.6 万），三角形约 21.9 万，仍为单次静态网格、不参与每帧更新
     const xs: number[] = [];
     {
       const half: number[] = [];
@@ -555,19 +562,19 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       const pushTo = (to: number, step: number): void => {
         while (x < to - 1e-6) { x = Math.min(to, x + step); half.push(x); }
       };
-      pushTo(126, 6); pushTo(306, 9); pushTo(648, 16); pushTo(1110, 27); pushTo(1800, 60);
+      pushTo(260, 8); pushTo(620, 12); pushTo(1200, 20); pushTo(2000, 34); pushTo(4200, 80);
       for (let i = half.length - 1; i >= 0; i--) xs.push(-half[i]);
       xs.push(0);
       for (const v of half) xs.push(v);
     }
     const zs: number[] = [];
     {
-      let z = -1800;
+      let z = -4200;
       zs.push(z);
       const pushTo = (to: number, step: number): void => {
         while (z < to - 1e-6) { z = Math.min(to, z + step); zs.push(z); }
       };
-      pushTo(-640, 40); pushTo(-300, 11); pushTo(360, 6); pushTo(720, 7); pushTo(1200, 20); pushTo(1800, 55);
+      pushTo(-1400, 90); pushTo(-640, 20); pushTo(760, 8); pushTo(1500, 10); pushTo(2600, 28); pushTo(4200, 70);
     }
     const TNX = xs.length, TNZ = zs.length;
     const terrainGeo = new THREE.BufferGeometry();
@@ -626,7 +633,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         if (positions[i] < minY) minY = positions[i];
         if (positions[i] > maxY) maxY = positions[i];
       }
-      this.terrainStats = { verts: vcount, tris: indices.length / 3, minY, maxY, stepX: 6 };
+      this.terrainStats = { verts: vcount, tris: indices.length / 3, minY, maxY, stepX: 8 };
     }
     const terrain = new THREE.Mesh(terrainGeo, sandMat);
     terrain.receiveShadow = true;
@@ -637,7 +644,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
     this.group.add(terrain);
 
     const farPlane = new THREE.Mesh(
-      new THREE.PlaneGeometry(16000, 16000),
+      new THREE.PlaneGeometry(24000, 24000),
       new THREE.MeshStandardMaterial({ color: 0xc58f5a, roughness: 1.0, metalness: 0.0, envMapIntensity: 0.2 })
     );
     farPlane.rotation.x = -Math.PI / 2;
@@ -647,7 +654,8 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
 
     // 干涸砾石河床通道（窄干河谷，RGBA 顶点色做边缘羽化；含两道车辙；贴合沙丘起伏 + 浅谷下切）
     {
-      const z0 = -320, z1 = 790, dz = 2.0;
+      // v12：河床随地图 ×5 延长（z = −715 … +1767，步长仍 2 m）
+      const z0 = -320 * MAP_SCALE, z1 = 790 * MAP_SCALE, dz = 2.0;
       const steps = Math.round((z1 - z0) / dz);
       const colsT = [-1, -0.95, -0.88, -0.8, -0.71, -0.61, -0.5, -0.38, -0.25, -0.12, 0, 0.12, 0.25, 0.38, 0.5, 0.61, 0.71, 0.8, 0.88, 0.95, 1];
       const nCols = colsT.length;
@@ -694,7 +702,8 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
     const shardNames: Record<string, string> = { A: 'PrismShard_A', B: 'PrismShard_B', C: 'PrismShard_C' };
     const shardTop: Record<string, number> = { A: 18.4, B: 11.9, C: 7.1 };
     // 注意：车后视角看向 +Z 时，屏幕左侧为 +X（因此棱镜区放 +X，残骸带放 −X）
-    const shardPlacements: Placement[] = [
+    // v12：坐标先按 v11 原尺度书写，再统一 × MAP_SCALE 外扩；并追加 6 根外圈晶柱，让 5× 战场的大纵深里仍有棱镜地貌
+    const shardPlacements: Placement[] = ([
       { name: 'A', x: 33, z: 88, s: 1.38, yaw: 0.5, rx: -0.05, rz: 0.07 },
       { name: 'B', x: 45, z: 112, s: 1.45, yaw: 2.1, rx: 0.07, rz: -0.09 },
       { name: 'A', x: 60, z: 146, s: 1.08, yaw: 1.7, rx: 0.04, rz: 0.09 },
@@ -707,7 +716,14 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       { name: 'B', x: 108, z: 204, s: 1.15, yaw: 1.5, rx: 0.06, rz: -0.06 },
       { name: 'C', x: 24, z: 102, s: 0.9, yaw: 0.2, rx: 0.08, rz: 0.05 },
       { name: 'B', x: 36, z: 166, s: 0.95, yaw: 2.6, rx: -0.04, rz: 0.1 },
-    ];
+      // —— 追加：外圈棱镜坠落带（原尺度坐标）——
+      { name: 'A', x: 132, z: 262, s: 1.5, yaw: 1.1, rx: -0.06, rz: 0.08 },
+      { name: 'B', x: 158, z: 318, s: 1.3, yaw: 2.5, rx: 0.05, rz: -0.07 },
+      { name: 'C', x: 118, z: 352, s: 1.15, yaw: 0.6, rx: 0.07, rz: 0.06 },
+      { name: 'A', x: 176, z: 226, s: 1.02, yaw: 2.0, rx: -0.04, rz: -0.09 },
+      { name: 'C', x: 148, z: 416, s: 1.3, yaw: 1.4, rx: 0.09, rz: 0.04 },
+      { name: 'B', x: 196, z: 372, s: 0.92, yaw: 0.15, rx: -0.07, rz: 0.05 },
+    ] as Placement[]).map((p) => ({ ...p, x: p.x * MAP_SCALE, z: p.z * MAP_SCALE }));
     const shardMatMap: Record<string, THREE.Material> = { PrismObsidian: obsidianMat, PrismEmber: this.emberMat };
     // 晶柱实测外形（prism_shards.glb）：高 H，底半径 r0 → 顶半径 r1；碰撞体用沿晶柱脊线的球链近似（12 球，随倾角旋转）
     const SHARD_SHAPE: Record<string, { h: number; r0: number; r1: number }> = {
@@ -753,15 +769,16 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
     {
       const rng = mulberry(0x9e3779b1);
       const debrisMatrices: THREE.Matrix4[] = [];
-      const clusters = [
+      const clusters = ([
         [34, 92], [46, 114], [62, 148], [82, 184], [28, 72], [70, 160], [96, 130],
-      ];
+        [132, 262], [158, 318], [118, 352], [176, 226], [148, 416], [196, 372],
+      ] as Array<[number, number]>).map(([x, z]) => [x * MAP_SCALE, z * MAP_SCALE] as [number, number]);
       const m4 = new THREE.Matrix4();
       const q = new THREE.Quaternion();
       const eu = new THREE.Euler();
       const v = new THREE.Vector3();
       const sc = new THREE.Vector3();
-      for (let i = 0; i < 46; i++) {
+      for (let i = 0; i < 72; i++) {
         const c = clusters[i % clusters.length];
         const a = rng() * Math.PI * 2;
         const r = 2 + rng() * 11;
@@ -782,7 +799,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       this.group.add(obsDebris);
 
       const emberGeom = new THREE.OctahedronGeometry(0.42, 0);
-      const emberN = 18;
+      const emberN = 30;
       const emberDebris = new THREE.InstancedMesh(emberGeom, this.emberDebrisMat, emberN);
       for (let i = 0; i < emberN; i++) {
         const c = clusters[i % clusters.length];
@@ -805,12 +822,15 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
     // 棱镜地面光晕（加法混合 Sprite，配合 Bloom 形成琥珀透光氛围）
     {
       const glowTex = makeGlowTexture();
-      const glows: Array<{ x: number; y: number; z: number; sx: number; sy: number; op: number }> = [
+      const glows: Array<{ x: number; y: number; z: number; sx: number; sy: number; op: number }> = ([
         { x: 36, y: 3.0, z: 94, sx: 17, sy: 10, op: 0.17 },
         { x: 50, y: 2.2, z: 124, sx: 13, sy: 7, op: 0.12 },
         { x: 78, y: 2.8, z: 172, sx: 20, sy: 11, op: 0.14 },
         { x: 30, y: 1.5, z: 76, sx: 8, sy: 4.5, op: 0.14 },
-      ];
+        { x: 134, y: 2.8, z: 264, sx: 18, sy: 10, op: 0.14 },
+        { x: 160, y: 2.6, z: 322, sx: 16, sy: 9, op: 0.12 },
+        { x: 120, y: 2.0, z: 356, sx: 12, sy: 7, op: 0.12 },
+      ] as Array<{ x: number; y: number; z: number; sx: number; sy: number; op: number }>).map((g) => ({ ...g, x: g.x * MAP_SCALE, z: g.z * MAP_SCALE }));
       glows.forEach((g, i) => {
         const mat = new THREE.SpriteMaterial({
           map: glowTex,
@@ -833,14 +853,18 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
 
     // ---------------- 道具：货运舱残骸 ----------------
     const wreckNames: Record<string, string> = { A: 'CargoWreck_A', B: 'CargoWreck_B' };
-    const wreckPlacements: Placement[] = [
+    const wreckPlacements: Placement[] = ([
       { name: 'A', x: -36, z: 118, s: 1.5, yaw: 0.48, rx: 0.12, rz: 0.08, y: -0.5 },
       { name: 'B', x: -58, z: 152, s: 1.7, yaw: -0.95, rx: -0.10, rz: 0.22, y: -0.45 },
       { name: 'A', x: -92, z: 206, s: 1.85, yaw: -2.3, rx: 0.16, rz: 0.14, y: -1.0 },
       { name: 'B', x: -40, z: 78, s: 1.2, yaw: 1.15, rx: -0.12, rz: 0.24, y: -0.35 },
       { name: 'B', x: -118, z: 158, s: 1.35, yaw: 2.8, rx: 0.08, rz: -0.16, y: -0.55 },
       { name: 'A', x: -76, z: 104, s: 1.15, yaw: 1.9, rx: -0.10, rz: -0.12, y: -0.5 },
-    ];
+      // —— 追加：外圈残骸带（原尺度坐标）——
+      { name: 'A', x: -148, z: 292, s: 1.6, yaw: 0.9, rx: 0.1, rz: -0.14, y: -0.6 },
+      { name: 'B', x: -184, z: 218, s: 1.4, yaw: -1.7, rx: -0.08, rz: 0.16, y: -0.4 },
+      { name: 'A', x: -126, z: 376, s: 1.75, yaw: 2.4, rx: 0.14, rz: 0.1, y: -0.8 },
+    ] as Placement[]).map((p) => ({ ...p, x: p.x * MAP_SCALE, z: p.z * MAP_SCALE }));
     // 残骸实测外形（cargo_wreck.glb）：本地中心 / 半尺寸
     const WRECK_SHAPE: Record<string, { cx: number; cy: number; cz: number; hx: number; hy: number; hz: number }> = {
       A: { cx: 1.02, cy: 2.47, cz: 0.87, hx: 6.9, hy: 2.62, hz: 3.12 },
@@ -880,7 +904,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       Mesa_B: { r: 85, h: 44.9 },
       Mesa_C: { r: 52, h: 89.8 },
     };
-    const mesaPlacements: Placement[] = [
+    const mesaPlacements: Placement[] = ([
       { name: 'Mesa_A', x: -600, z: 1120, s: 3.0, yaw: 0.4 },
       { name: 'Mesa_C', x: 180, z: 1300, s: 2.3, yaw: 1.2 },
       { name: 'Mesa_B', x: 600, z: 1160, s: 2.7, yaw: 2.0 },
@@ -891,7 +915,14 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       { name: 'Mesa_A', x: 120, z: -1040, s: 2.8, yaw: 1.1 },
       { name: 'Mesa_B', x: -440, z: -940, s: 2.4, yaw: 2.2 },
       { name: 'Mesa_C', x: 1220, z: -480, s: 2.4, yaw: 0.5 },
-    ];
+      // —— v12 追加：5× 战场中远圈新增 6 座台地（原尺度坐标）——
+      { name: 'Mesa_C', x: 240, z: 900, s: 2.6, yaw: 0.8 },
+      { name: 'Mesa_B', x: -260, z: 760, s: 2.9, yaw: 1.4 },
+      { name: 'Mesa_A', x: 420, z: 300, s: 2.3, yaw: 2.4 },
+      { name: 'Mesa_C', x: -390, z: -120, s: 2.5, yaw: 0.2 },
+      { name: 'Mesa_B', x: 320, z: -260, s: 2.2, yaw: 1.7 },
+      { name: 'Mesa_A', x: -140, z: 520, s: 2.0, yaw: 1.0 },
+    ] as Placement[]).map((p) => ({ ...p, x: p.x * MAP_SCALE, z: p.z * MAP_SCALE }));
     for (const p of mesaPlacements) {
       const src = rocksGltf.scene.getObjectByName(p.name);
       if (!src) continue;
@@ -941,19 +972,23 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       const v = new THREE.Vector3();
       const s3 = new THREE.Vector3();
       let tries = 0;
-      while (lists[0].length + lists[1].length + lists[2].length < 130 && tries++ < 900) {
-        const z = -260 + rng() * 960;
-        const x = (rng() > 0.5 ? 1 : -1) * (26 + Math.pow(rng(), 1.35) * 430);
+      // v12：面积 ×5 → 岩石 130→230（分布范围按 MAP_SCALE 外扩）
+      while (lists[0].length + lists[1].length + lists[2].length < 230 && tries++ < 1800) {
+        const z = (-260 + rng() * 960) * MAP_SCALE;
+        const x = (rng() > 0.5 ? 1 : -1) * (26 + Math.pow(rng(), 1.35) * 430) * MAP_SCALE;
         const cx = riverCenter(z);
         const hw = riverHalfWidth(z) + 8;
         if (Math.abs(x - cx) < hw) continue;
-        if (Math.hypot(x, z) < 16) continue;
-        // 避开晶柱区（屏幕左，+X）与残骸带（屏幕右，−X）
-        if (x > 20 && x < 140 && z > 52 && z < 222) continue;
-        if (x < -22 && x > -140 && z > 58 && z < 226) continue;
+        if (Math.hypot(x, z) < 16 * MAP_SCALE) continue;
+        // 避开晶柱区（屏幕左，+X）与残骸带（屏幕右，−X）—— 分区矩形按 MAP_SCALE 外扩
+        if (x > 20 * MAP_SCALE && x < 140 * MAP_SCALE && z > 52 * MAP_SCALE && z < 222 * MAP_SCALE) continue;
+        if (x < -22 * MAP_SCALE && x > -140 * MAP_SCALE && z > 58 * MAP_SCALE && z < 226 * MAP_SCALE) continue;
+        // 外圈晶柱 / 残骸 / 台地避开（追加道具的原尺度包围盒）
+        if (x > 110 * MAP_SCALE && x < 205 * MAP_SCALE && z > 215 * MAP_SCALE && z < 430 * MAP_SCALE) continue;
+        if (x < -115 * MAP_SCALE && x > -195 * MAP_SCALE && z > 205 * MAP_SCALE && z < 390 * MAP_SCALE) continue;
         const h = desertHeight(x, z);
         // 大岩石分布更远
-        const farBias = Math.abs(x) > 120 ? 1 : 0.65;
+        const farBias = Math.abs(x) > 120 * MAP_SCALE ? 1 : 0.65;
         const s = (0.35 + Math.pow(rng(), 2.1) * 2.6) * farBias;
         const kind = rng() < 0.42 ? 0 : rng() < 0.6 ? 1 : 2;
         v.set(x, h - 0.08 * s, z);
@@ -970,10 +1005,10 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
           makeEllipsoid('rock', rcx, v.y + rs.cy * s3.y, rcz, rs.rx * s3.x * 0.94, rs.ry * s3.y * 0.96, rs.rz * s3.z * 0.94, eu.y)
         );
       }
-      // 近景碎石
-      for (let i = 0; i < 240; i++) {
-        const z = -40 + rng() * 620;
-        const x = (rng() > 0.5 ? 1 : -1) * (8 + Math.pow(rng(), 1.2) * 200);
+      // 近景碎石（v12：240→420，范围 × MAP_SCALE）
+      for (let i = 0; i < 420; i++) {
+        const z = (-40 + rng() * 620) * MAP_SCALE;
+        const x = (rng() > 0.5 ? 1 : -1) * (8 + Math.pow(rng(), 1.2) * 200) * MAP_SCALE;
         const s = 0.06 + Math.pow(rng(), 2.0) * 0.34;
         v.set(x, desertHeight(x, z) + s * 0.12, z);
         eu.set(rng() * 0.5, rng() * 6.28, rng() * 0.5);
@@ -1030,14 +1065,15 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       const v = new THREE.Vector3();
       const s3 = new THREE.Vector3();
       let tries = 0, count = 0;
-      while (count < 150 && tries++ < 1200) {
-        const z = -280 + rng() * 1000;
-        const x = (rng() > 0.5 ? 1 : -1) * (20 + Math.pow(rng(), 1.25) * 460);
+      // v12：枯灌木 150→260，范围 × MAP_SCALE
+      while (count < 260 && tries++ < 2200) {
+        const z = (-280 + rng() * 1000) * MAP_SCALE;
+        const x = (rng() > 0.5 ? 1 : -1) * (20 + Math.pow(rng(), 1.25) * 460) * MAP_SCALE;
         const cx = riverCenter(z);
         if (Math.abs(x - cx) < riverHalfWidth(z) - 4) continue;
-        if (Math.hypot(x, z) < 15) continue;
-        if (x > 20 && x < 140 && z > 52 && z < 222) continue;
-        if (x < -22 && x > -140 && z > 58 && z < 226) continue;
+        if (Math.hypot(x, z) < 15 * MAP_SCALE) continue;
+        if (x > 20 * MAP_SCALE && x < 140 * MAP_SCALE && z > 52 * MAP_SCALE && z < 222 * MAP_SCALE) continue;
+        if (x < -22 * MAP_SCALE && x > -140 * MAP_SCALE && z > 58 * MAP_SCALE && z < 226 * MAP_SCALE) continue;
         const s = 0.65 + Math.pow(rng(), 1.6) * 1.25;
         const h = desertHeight(x, z);
         v.set(x, h - 0.04, z);
@@ -1065,17 +1101,19 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       if (src) {
         const ring = src.clone(true);
         replaceByMap(ring, {});
-        const ringY = desertHeight(-150, 1140) + 6;
-        ring.position.set(-150, ringY, 1140);
-        ring.scale.setScalar(1.45);
+        // v12：环轨随地图外推（位置 × MAP_SCALE、尺度同比放大以保持同一视张角）
+        const RING_X = -150 * MAP_SCALE, RING_Z = 1140 * MAP_SCALE, RING_S = 1.45 * MAP_SCALE;
+        const ringY = desertHeight(RING_X, RING_Z) + 6;
+        ring.position.set(RING_X, ringY, RING_Z);
+        ring.scale.setScalar(RING_S);
         ring.rotation.y = 0.2;
         ring.name = 'RiftRingWreck';
         this.group.add(ring);
-        // —— 遮挡体：竖直圆环（R=124 主半径 / tube=18 管半径，本地单位；随放置缩放 1.45 与偏航 0.2） ——
+        // —— 遮挡体：竖直圆环（R=124 主半径 / tube=18 管半径，本地单位；随放置缩放 RING_S 与偏航 0.2） ——
         const rc = Math.cos(0.2), rs_ = Math.sin(0.2);
-        const rcx = -150 + (-11.7 * rc + 0.8 * rs_) * 1.45;
-        const rcz = 1140 + (11.7 * rs_ + 0.8 * rc) * 1.45;
-        this.colliders.push(makeTorus('ring', rcx, ringY + 56.8 * 1.45, rcz, 124 * 1.45, 18 * 1.45, 0.2));
+        const rcx = RING_X + (-11.7 * rc + 0.8 * rs_) * RING_S;
+        const rcz = RING_Z + (11.7 * rs_ + 0.8 * rc) * RING_S;
+        this.colliders.push(makeTorus('ring', rcx, ringY + 56.8 * RING_S, rcz, 124 * RING_S, 18 * RING_S, 0.2));
       }
     }
 
@@ -1107,8 +1145,9 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         this.stormMats.push(mat);
         this.group.add(mesh);
       };
-      mkWall(1560, 420, 112, -1.55, 3.1, 0.98, 1.0, 0xdd8f44, 0x3f2414, 0xff9440);
-      mkWall(1120, 260, 62, -1.15, 2.3, 0.95, 1.65, 0xc47c38, 0x33200f, 0xff8434);
+      // v12：沙暴幕半径 / 高度 / 抬升按 MAP_SCALE 外推（与雾距同比例，保持地平线沙暴墙的画面占比）
+      mkWall(1560 * MAP_SCALE, 420 * MAP_SCALE, 112 * MAP_SCALE, -1.55, 3.1, 0.98, 1.0, 0xdd8f44, 0x3f2414, 0xff9440);
+      mkWall(1120 * MAP_SCALE, 260 * MAP_SCALE, 62 * MAP_SCALE, -1.15, 2.3, 0.95, 1.65, 0xc47c38, 0x33200f, 0xff8434);
     }
 
     // ---------------- 风沙粒子（随相机循环包裹）----------------
@@ -1143,7 +1182,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         this.group.add(pts);
         this.windLayers.push({ points: pts, pos, speed: speedMul, size });
       };
-      mkWind(950, [150, 34, 150], 0.34, 0.55, 0xf6d2a0, 1.0);
+      mkWind(1150, [150, 34, 150], 0.34, 0.55, 0xf6d2a0, 1.0);
       mkWind(320, [170, 26, 170], 2.1, 0.11, 0xe8b27a, 0.75);
       mkWind(220, [120, 20, 120], 5.2, 0.06, 0xdca26a, 0.55);
     }

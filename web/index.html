@@ -5,27 +5,50 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="description" content="ARK-9 棱镜科幻主战坦克可动模型预览：Vite + Three.js 纯前端单机（无后端）" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <title>ARK-9「棱镜」可动预览 · Vite + Three.js 单机版</title>
+    <title>ARK-9「棱镜」· 战术指挥预览 v12</title>
   </head>
   <body>
     <canvas id="scene"></canvas>
 
     <!-- 鼠标跟随准星（隐藏系统光标） -->
     <div id="cursor-reticle" aria-hidden="true">
-      <svg viewBox="0 0 64 64" width="64" height="64">
-        <circle cx="32" cy="32" r="21" fill="none" stroke="#58dcff" stroke-opacity="0.85" stroke-width="1.6" stroke-dasharray="36 21" />
-        <circle cx="32" cy="32" r="12" fill="none" stroke="#aef0ff" stroke-opacity="0.55" stroke-width="1" />
-        <path d="M32 2 V16 M32 48 V62 M2 32 H16 M48 32 H62" stroke="#d6f8ff" stroke-width="2.2" stroke-linecap="round" fill="none" />
-        <circle cx="32" cy="32" r="2.4" fill="#ff8a3c" />
-        <path d="M32 21 L36 27 H28 Z" fill="#ff8a3c" fill-opacity="0.9" />
+      <svg viewBox="0 0 64 64" width="68" height="68">
+        <circle cx="32" cy="32" r="24" fill="none" stroke="#58dcff" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="5 4" />
+        <circle cx="32" cy="32" r="19" fill="none" stroke="#7fe6ff" stroke-opacity="0.9" stroke-width="1.8" stroke-dasharray="40 22" stroke-linecap="round" />
+        <circle cx="32" cy="32" r="9" fill="none" stroke="#aef0ff" stroke-opacity="0.5" stroke-width="1" />
+        <path d="M32 1 V13 M32 51 V63 M1 32 H13 M51 32 H63" stroke="#d6f8ff" stroke-width="2" stroke-linecap="round" fill="none" />
+        <path d="M22 22 L27 22 M22 22 L22 27 M42 22 L37 22 M42 22 L42 27 M22 42 L27 42 M22 42 L22 37 M42 42 L37 42 M42 42 L42 37" stroke="#58dcff" stroke-width="1.6" fill="none" />
+        <circle cx="32" cy="32" r="2.2" fill="#ff8a3c" />
+        <path d="M32 22 L35.6 27.4 H28.4 Z" fill="#ff8a3c" fill-opacity="0.95" />
       </svg>
+      <span class="hit-tag">可命中</span>
     </div>
     <div id="aim-readout" aria-hidden="true"></div>
 
+    <!-- v12：右键按住 → 4× 光学瞄具（圆形遮罩 + 分划刻度，跟随鼠标） -->
+    <div id="scope-overlay" aria-hidden="true">
+      <div class="scope-mask"></div>
+      <div class="scope-ring">
+        <svg viewBox="0 0 240 240" width="240" height="240">
+          <circle cx="120" cy="120" r="116" fill="none" stroke="rgba(120,232,255,0.55)" stroke-width="1.4" />
+          <circle cx="120" cy="120" r="104" fill="none" stroke="rgba(120,232,255,0.28)" stroke-width="1" stroke-dasharray="3 6" />
+          <path d="M120 8 V64 M120 176 V232 M8 120 H64 M176 120 H232" stroke="rgba(190,244,255,0.85)" stroke-width="1.6" fill="none" />
+          <path d="M120 64 V96 M120 144 V176 M64 120 H96 M144 120 H176" stroke="rgba(190,244,255,0.55)" stroke-width="1.2" fill="none" />
+          <path d="M104 120 H136 M120 104 V136" stroke="rgba(190,244,255,0.9)" stroke-width="1.2" fill="none" />
+          <g stroke="rgba(190,244,255,0.5)" stroke-width="1.1" fill="none">
+            <path d="M96 198 H112 M128 198 H144 M96 190 H104 M128 190 H136 M96 182 H100 M128 182 H132" />
+          </g>
+          <circle cx="120" cy="120" r="2.4" fill="rgba(255,140,70,0.95)" />
+        </svg>
+        <span id="scope-mag">×4.0</span>
+        <span id="scope-readout">—</span>
+      </div>
+    </div>
+
     <div id="loading">
       <div class="load-box">
-        <div class="load-kicker">ARK-9 PRISM · INTERACTIVE PBR PREVIEW</div>
-        <h1>ARK-9「棱镜」可动模型预览</h1>
+        <div class="load-kicker">ARK-9 PRISM // TACTICAL SYSTEMS v12</div>
+        <h1>ARK-9「棱镜」战术指挥预览</h1>
         <div class="load-bar"><div id="load-fill"></div></div>
         <div id="load-text">正在初始化 WebGL 渲染器…</div>
       </div>
@@ -34,29 +57,30 @@
     <div id="ui">
       <header class="topbar">
         <div class="brand">
-          <div class="brand-mark">ARK<span>-9</span></div>
+          <div class="brand-mark"><span class="bm-brk">[</span>ARK<span>-9</span><span class="bm-brk">]</span></div>
           <div class="brand-text">
-            <h1>「棱镜」科幻主战坦克 · 可动预览</h1>
-            <p>Blender 可动模型 → GLB 层级 → Three.js 实时 PBR ｜ 纯前端单机：火控弹道由浏览器本地实时求解</p>
+            <h1>「棱镜」科幻主战坦克 <em>//</em> 战术指挥终端</h1>
+            <p>PRISM MAIN BATTLE TANK · 纯前端单机 · 引擎加力 50 km/h / 10 车友军集团冲锋 / 命中三维剖面</p>
           </div>
         </div>
         <div class="top-meta">
           <span class="pill ok" id="backend-pill"><i></i><span id="val-backend">单机离线 · 本地火控</span></span>
           <button class="chip chip-level" id="level-chip" type="button" title="选择关卡 (L)"><span id="level-chip-text">关卡 · 赤漠棱镜</span></button>
           <button class="chip chip-quality" id="quality-chip" type="button" title="打开画质设置 (P)"><span id="quality-chip-text">画质 · 高</span></button>
-          <span class="chip">Vite 8</span>
-          <span class="chip">Three.js r187</span>
-          <span class="chip">本地火控</span>
-          <span class="chip">PBR ×8</span>
+          <span class="chip chip-ghost">V12</span>
+          <span class="chip chip-ghost">THREE r187</span>
         </div>
       </header>
 
+      <div class="col col-left">
       <aside class="panel telemetry">
-        <div class="panel-head"><span class="dot cyan"></span>车辆遥测 <small>TELEMETRY</small></div>
+        <div class="panel-head"><i class="idx">01</i><span class="dot cyan"></span>车辆遥测 <small>TELEMETRY</small></div>
         <div class="speed-row">
           <div class="speed-val"><span id="val-speed">0.0</span><small>km/h</small></div>
           <div class="speed-tag" id="val-motion">驻车</div>
         </div>
+        <div class="kv"><span>引擎加力</span><b id="val-boost" class="mono">待命</b></div>
+        <div class="kv"><span>瞄具 / 视角</span><b id="val-scope" class="mono">×1.0 环视</b></div>
         <div class="kv"><span>航向</span><b id="val-heading" class="mono">000°</b></div>
         <div class="kv"><span>炮塔方位</span><b id="val-turret" class="mono">+0.0°</b></div>
         <div class="kv"><span>火炮仰角</span><b id="val-elev" class="mono">+0.0°</b></div>
@@ -64,49 +88,91 @@
         <div class="kv"><span>行驶里程</span><b id="val-odo" class="mono">0.0 m</b></div>
         <div class="kv"><span>姿态</span><b id="val-pose">行军姿态</b></div>
         <div class="kv"><span>主炮弹药</span><b id="val-ammo" class="mono">24 / 24</b></div>
-        <div class="spec-line">140 mm 滑膛炮 · 真实空心炮膛 · 后坐 0.32 m · 全重 58 t</div>
+        <div class="kv"><span>转向灯</span><b id="val-signal" class="mono">—</b></div>
+        <div class="kv"><span>Echo 侦察</span><b id="val-echo" class="mono">无巡航机</b></div>
+        <div class="spec-line">140 mm 滑膛炮 · 空心炮膛 · 后坐 0.32 m · 全重 58 t · 6 管蜂群弹射舱</div>
       </aside>
 
+      <!-- v11 小地图 / 战术态势屏：车头朝上，雷达扫描 + 无人机 Echo 点亮敌我接触 -->
+      <aside class="panel minimap-panel" id="minimap-panel" aria-label="战术小地图">
+        <div class="panel-head"><i class="idx">03</i><span class="dot cyan"></span>战术态势 <small>TAC-MAP · 230m</small></div>
+        <div class="mm-wrap">
+          <canvas id="minimap" width="440" height="440" aria-label="小地图"></canvas>
+          <div class="mm-brackets" aria-hidden="true"></div>
+          <div class="mm-scan" aria-hidden="true"></div>
+        </div>
+        <div class="mm-legend">
+          <span><i class="lg self"></i>本车</span>
+          <span><i class="lg ally"></i>友军</span>
+          <span><i class="lg drone"></i>蜂群</span>
+          <span><i class="lg radar"></i>雷达接触</span>
+          <span><i class="lg echo"></i>Echo 接触</span>
+          <span><i class="lg threat"></i>来袭弹</span>
+        </div>
+        <div class="mm-readout" id="mm-status">无人机 巡航 0 · Echo 脉冲 0 · 雷达 1.2 rad/s · 威胁 0%</div>
+      </aside>
+      </div>
+
+      <div class="col col-right">
       <aside class="panel firelog">
-        <div class="panel-head"><span class="dot orange"></span>火控弹道 <small>LOCAL FIRE CONTROL</small></div>
+        <div class="panel-head"><i class="idx">02</i><span class="dot orange"></span>火控弹道 <small>FIRE CONTROL</small></div>
         <div class="kv"><span>解算器</span><b id="val-solver" class="mono">待命</b></div>
         <div class="kv"><span>水平射程</span><b id="val-range" class="mono">— m</b></div>
         <div class="kv"><span>飞行时间</span><b id="val-tof" class="mono">— s</b></div>
         <div class="kv"><span>弹道顶点</span><b id="val-apex" class="mono">— m</b></div>
         <div class="kv"><span>落点坐标</span><b id="val-impact" class="mono">—</b></div>
         <div class="kv"><span>命中表面</span><b id="val-hit" class="mono">—</b></div>
-        <div class="log-title">射击记录</div>
+        <div class="kv"><span>可命中目标</span><b id="val-canhit" class="mono">—</b></div>
+        <div class="log-title">// 射击记录</div>
         <ol id="shot-list" class="shot-list"><li class="empty">尚未开火 — 按 空格 或点击场景发射主炮</li></ol>
-        <div class="spec-line">本地实时求解：初速 260 m/s（实装 1750 m/s）· 240 Hz 积分 + 二次阻力 · 地形与遮挡体（晶柱 / 残骸 / 岩石 / 台地）统一碰撞</div>
+        <div class="spec-line">初速 260 m/s（实装 1750 m/s）· 240 Hz 积分 + 二次阻力 · 地形与遮挡体统一碰撞 · 激波按 Sedov–Taylor 解算</div>
       </aside>
+
+      <div class="action-bar" aria-label="武器与系统">
+        <button class="act act-fire" data-action="fire" title="主炮开火 (空格)"><b>主炮开火</b><small>SPACE</small></button>
+        <button class="act act-toggle" id="btn-aps" data-action="aps" title="主动防御系统开关 (F)"><b>主动防御</b><small id="lbl-aps">F · 开</small></button>
+        <button class="act act-toggle" id="btn-auto" data-action="auto" title="30mm 自动索敌开关（仅对步兵）(T)"><b>自动索敌</b><small id="lbl-auto">T · 开</small></button>
+        <button class="act" data-action="mg" title="30mm 遥控武器站点射 (V)"><b>机枪</b><small>V</small></button>
+        <button class="act act-toggle" id="btn-drone" data-action="drone" title="放飞「蜂群」折叠翼无人机：舱盖开启 → 垂直弹射 → 展翼 → 常驻绕飞 (B)"><b>无人机</b><small id="lbl-drone">B · 6/6</small></button>
+        <button class="act" data-action="echo" title="手动触发无人机 Echo 扫描 (N)"><b>Echo 扫描</b><small>N</small></button>
+        <button class="act act-mini" data-action="sig-left" title="左转向灯 (J)"><b>◀ 左灯</b><small>J</small></button>
+        <button class="act act-mini" data-action="sig-right" title="右转向灯 (K)"><b>右灯 ▶</b><small>K</small></button>
+        <button class="act" data-action="deploy" title="战斗姿态展开/收起 (X)"><b>战斗姿态</b><small>X</small></button>
+        <button class="act" data-action="reload" title="装填主炮 (G)"><b>装填</b><small>G</small></button>
+        <button class="act act-third act-toggle" id="btn-sound" data-action="sound" title="音效开关 (M)"><b>音效</b><small id="lbl-sound">M · 开</small></button>
+        <button class="act act-third" data-action="reset" title="复位视角 (R)"><b>视角复位</b><small>R</small></button>
+        <button class="act act-third" data-action="quality" title="画质分级设置（手动调节，不自动降画质）(P)"><b>画质</b><small id="lbl-quality">P · 高</small></button>
+        <button class="act act-third" data-action="level" title="选择关卡（赤漠棱镜 / 试炼场）(L)"><b>关卡</b><small id="lbl-level">L · 赤漠</small></button>
+      </div>
+      </div>
 
       <div class="battle-strip" id="battle-strip">
         <div class="bs-item"><span>装甲</span><b id="val-armor" class="mono">100%</b></div>
         <div class="bs-item"><span>主动防御</span><b id="val-aps" class="mono">待命</b></div>
         <div class="bs-item"><span>30mm 索敌</span><b id="val-rcws" class="mono">开</b></div>
         <div class="bs-item"><span>敌军步兵</span><b id="val-inf" class="mono">9</b></div>
-        <div class="bs-item"><span>敌军坦克</span><b id="val-etank" class="mono">2</b></div>
-        <div class="bs-item"><span>拦截</span><b id="val-aps-kills" class="mono">0</b></div>
+        <div class="bs-item"><span>敌军坦克</span><b id="val-etank" class="mono">6</b></div>
+        <div class="bs-item"><span>友军集群</span><b id="val-ally" class="mono">10/10</b></div>
+        <div class="bs-item"><span>APS 拦截</span><b id="val-aps-kills" class="mono">0</b></div>
       </div>
 
       <div class="hint-bar" id="hint-bar">
         <span><kbd>W</kbd><kbd>S</kbd> 前进/后退</span>
         <span><kbd>A</kbd><kbd>D</kbd> 左转/右转</span>
-        <span><kbd>鼠标</kbd> 指哪打哪（自动解算炮塔 / 仰角 / 弹道）</span>
-        <span><kbd>Q</kbd><kbd>E</kbd> 炮塔</span>
-        <span><kbd>Z</kbd><kbd>C</kbd> 俯仰</span>
+        <span><kbd>Shift</kbd> 引擎加力 50 km/h</span>
+        <span><kbd>鼠标</kbd> 指哪打哪</span>
         <span><kbd>空格</kbd> 开火</span>
         <span><kbd>V</kbd> 机枪</span>
         <span><kbd>F</kbd> 主动防御</span>
-        <span><kbd>T</kbd> 自动索敌</span>
-        <span><kbd>B</kbd> 无人机放飞</span>
-        <span><kbd>M</kbd> 音效</span>
+        <span><kbd>B</kbd> 无人机</span>
+        <span><kbd>N</kbd> Echo 扫描</span>
+        <span><kbd>J</kbd><kbd>K</kbd> 左/右转向灯</span>
         <span><kbd>X</kbd> 战斗姿态</span>
         <span><kbd>G</kbd> 装填</span>
-        <span><kbd>R</kbd> 复位视角</span>
+        <span><kbd>R</kbd> 视角</span>
         <span><kbd>P</kbd> 画质</span>
         <span><kbd>L</kbd> 关卡</span>
-        <span class="drag-tip">左/右键拖动 绕坦克旋转视角（右键拖动时炮管锁定）· 滚轮缩放</span>
+        <span class="drag-tip">中键拖动 绕车旋转视角 · 滚轮缩放 · 右键按住 4× 瞄具</span>
       </div>
 
       <div class="dpad" aria-label="行驶控制">
@@ -116,59 +182,80 @@
         <button class="pad pad-right" data-hold="right" title="右转 (D)">▶<small>右转</small></button>
       </div>
 
-      <div class="action-bar" aria-label="武器与系统">
-        <button class="act act-fire" data-action="fire" title="主炮开火 (空格)"><b>开火</b><small>SPACE</small></button>
-        <button class="act" data-action="mg" title="30mm 遥控武器站点射 / 自动索敌开火 (V)"><b>机枪</b><small>V</small></button>
-        <button class="act act-toggle" id="btn-drone" data-action="drone" title="放飞「蜂群」折叠翼无人机：气压弹射 → 展开机翼 → 倾转绕飞 (B)"><b>无人机</b><small id="lbl-drone">B · 6/6</small></button>
-        <button class="act act-toggle" id="btn-aps" data-action="aps" title="主动防御系统开关 (F)"><b>主动防御</b><small id="lbl-aps">F · 开</small></button>
-        <button class="act act-toggle" id="btn-auto" data-action="auto" title="30mm 自动索敌开关（仅对步兵）(T)"><b>自动索敌</b><small id="lbl-auto">T · 开</small></button>
-        <button class="act" data-action="deploy" title="战斗姿态展开/收起 (X)"><b>战斗姿态</b><small>X</small></button>
-        <button class="act" data-action="reload" title="装填主炮 (G)"><b>装填</b><small>G</small></button>
-        <button class="act act-third act-toggle" id="btn-sound" data-action="sound" title="音效开关 (M)"><b>音效</b><small id="lbl-sound">M · 开</small></button>
-        <button class="act act-third" data-action="reset" title="复位视角 (R)"><b>视角复位</b><small>R</small></button>
-        <button class="act act-third" data-action="quality" title="画质分级设置（手动调节，不自动降画质）(P)"><b>画质</b><small id="lbl-quality">P · 高</small></button>
-        <button class="act act-third" data-action="level" title="选择关卡（赤漠棱镜 / 试炼场）(L)"><b>关卡</b><small id="lbl-level">L · 赤漠</small></button>
-      </div>
-
       <!-- 画质分级菜单：所有画质项完全手动设定并持久化，禁止/不存在任何自动降低画质的逻辑 -->
       <div id="quality-panel" class="panel quality-panel hidden" role="dialog" aria-label="画质设置">
         <div class="panel-head">
-          <span class="dot cyan"></span>画质设置 <small>MANUAL QUALITY</small>
+          <i class="idx">Q</i><span class="dot cyan"></span>画质细分 <small>MANUAL QUALITY MATRIX</small>
           <button id="quality-close" class="q-close" type="button" title="关闭 (Esc)">✕</button>
         </div>
         <div class="q-presets" role="group" aria-label="画质预设">
           <button class="q-preset" type="button" data-preset="low"><b>低</b><small>0.75× · 无阴影</small></button>
-          <button class="q-preset" type="button" data-preset="medium"><b>中</b><small>1.0× · 1024</small></button>
-          <button class="q-preset" type="button" data-preset="high"><b>高</b><small>原生 · 2048</small></button>
-          <button class="q-preset" type="button" data-preset="ultra"><b>极致</b><small>2.0× · 4096</small></button>
+          <button class="q-preset" type="button" data-preset="medium"><b>中</b><small>1.0× · 1024 · FXAA</small></button>
+          <button class="q-preset" type="button" data-preset="high"><b>高</b><small>1.5× · 2048 · 体积雾</small></button>
+          <button class="q-preset" type="button" data-preset="ultra"><b>极致</b><small>2.0× · 4096 · MSAA</small></button>
         </div>
-        <div class="q-row">
-          <label for="q-dpr">渲染分辨率倍率 <b id="q-dpr-val" class="mono">1.00×</b></label>
-          <input id="q-dpr" type="range" min="0.6" max="2" step="0.05" value="1" />
-          <small id="q-dpr-note">固定像素比 · 不随帧率自动变化</small>
-        </div>
-        <div class="q-row q-inline">
-          <label for="q-shadows">阴影质量</label>
-          <select id="q-shadows">
-            <option value="0">关闭</option>
-            <option value="1024">低 · 1024</option>
-            <option value="2048">高 · 2048</option>
-            <option value="4096">极致 · 4096</option>
-          </select>
-        </div>
-        <div class="q-row q-inline">
-          <label for="q-aniso">各向异性过滤</label>
-          <select id="q-aniso">
-            <option value="1">1×</option>
-            <option value="2">2×</option>
-            <option value="4">4×</option>
-            <option value="8">8×</option>
-            <option value="16">16×</option>
-          </select>
-        </div>
-        <div class="q-row">
-          <label for="q-fx">特效粒子密度 <b id="q-fx-val" class="mono">1.00×</b></label>
-          <input id="q-fx" type="range" min="0.25" max="1.5" step="0.05" value="1" />
+        <div class="q-grid">
+          <div class="q-row">
+            <label for="q-dpr">渲染分辨率倍率 <b id="q-dpr-val" class="mono">1.00×</b></label>
+            <input id="q-dpr" type="range" min="0.6" max="2" step="0.05" value="1" />
+            <small id="q-dpr-note">固定像素比 · 不随帧率自动变化</small>
+          </div>
+          <div class="q-row q-inline">
+            <label for="q-shadows"><span class="q-tag s">阴影</span>阴影贴图</label>
+            <select id="q-shadows">
+              <option value="0">关闭</option>
+              <option value="1024">低 · 1024</option>
+              <option value="2048">高 · 2048</option>
+              <option value="4096">极致 · 4096</option>
+            </select>
+          </div>
+          <div class="q-row q-inline">
+            <label for="q-shadow-filter"><span class="q-tag s">阴影</span>滤波算法</label>
+            <select id="q-shadow-filter">
+              <option value="pcf">PCF 锐利（半径 1）</option>
+              <option value="soft">PCF 柔化（半径 3.2）</option>
+              <option value="vsm">VSM 方差阴影</option>
+            </select>
+          </div>
+          <div class="q-row q-inline">
+            <label for="q-lighting"><span class="q-tag l">光照</span>光照 / 环境反射</label>
+            <select id="q-lighting">
+              <option value="0">基础 · 仅直射光</option>
+              <option value="1">标准 · Room IBL + 补光</option>
+              <option value="2">电影级 · 天空 IBL + 轮廓光 + 单位投影</option>
+            </select>
+          </div>
+          <div class="q-row q-inline">
+            <label for="q-volfog"><span class="q-tag f">体积雾</span>大气散射</label>
+            <select id="q-volfog">
+              <option value="0">关闭</option>
+              <option value="1">指数高度雾</option>
+              <option value="2">高度雾 + 太阳 HG 散射</option>
+            </select>
+          </div>
+          <div class="q-row q-inline">
+            <label for="q-aa"><span class="q-tag a">抗锯齿</span>边缘平滑</label>
+            <select id="q-aa">
+              <option value="0">关闭</option>
+              <option value="1">FXAA（后期）</option>
+              <option value="2">MSAA 4×</option>
+              <option value="3">MSAA 4× + FXAA</option>
+            </select>
+          </div>
+          <div class="q-row q-inline">
+            <label for="q-aniso"><span class="q-tag t">贴图</span>各向异性过滤</label>
+            <select id="q-aniso">
+              <option value="1">1×</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+              <option value="8">8×</option>
+              <option value="16">16×</option>
+            </select>
+          </div>
+          <div class="q-row">
+            <label for="q-fx"><span class="q-tag e">特效</span>粒子 / 特效密度 <b id="q-fx-val" class="mono">1.00×</b></label>
+            <input id="q-fx" type="range" min="0.25" max="1.5" step="0.05" value="1" />
+          </div>
         </div>
         <div class="q-toggles">
           <label class="q-check"><input type="checkbox" id="q-bloom" /><span>泛光 Bloom</span></label>
@@ -184,19 +271,19 @@
       <!-- 关卡选择：赤漠棱镜（沙暴 / 棱镜晶柱 / 残骸带 / 环轨）与试炼场（原试验场） -->
       <div id="level-panel" class="panel level-panel hidden" role="dialog" aria-label="关卡选择">
         <div class="panel-head">
-          <span class="dot orange"></span>选择关卡 <small>LEVEL SELECT</small>
+          <i class="idx">L</i><span class="dot orange"></span>选择关卡 <small>LEVEL SELECT</small>
           <button id="level-close" class="q-close" type="button" title="关闭 (Esc)">✕</button>
         </div>
         <div class="level-grid">
           <button class="level-card" data-level="desert" type="button">
             <div class="level-thumb" style="background-image: url('./levels/desert/thumb_desert.jpg')">
-              <span class="level-badge">新 · 沙漠战场</span>
+              <span class="level-badge">沙漠战场</span>
               <span class="level-current">当前关卡</span>
             </div>
             <div class="level-info">
               <div class="level-title"><b>赤漠棱镜</b><small>SCARLET DUNES · PRISM RIFT</small></div>
               <p>黄昏低角度逆光下的干涸砾石河床。左侧黑曜棱镜晶柱斜插沙海、裂缝透出琥珀光脉；右侧锈蚀货运舱残骸带；远处沙暴墙翻滚压境，断裂环轨横亘天际。</p>
-              <div class="level-chips"><span>低角度夕阳</span><span>棱镜发光</span><span>双层沙暴墙</span><span>风沙粒子</span><span>沙丘 / 台地</span></div>
+              <div class="level-chips"><span>低角度夕阳</span><span>天空 IBL</span><span>体积沙尘</span><span>棱镜发光</span><span>沙丘 / 台地</span><span>v12 面积 ×5</span><span>10 车友军冲锋</span></div>
             </div>
           </button>
           <button class="level-card" data-level="trial" type="button">
@@ -207,11 +294,36 @@
             <div class="level-info">
               <div class="level-title"><b>试炼场</b><small>TRIAL RANGE</small></div>
               <p>ARK-9 原始混凝土试验场：冷色黄昏、停机环与方位刻度标线，适合近距离检视可动部件、PBR 材质与弹道解算。</p>
-              <div class="level-chips"><span>冷色黄昏</span><span>试验场标线</span><span>无风沙</span><span>近距离展示</span></div>
+              <div class="level-chips"><span>冷色黄昏</span><span>试验场标线</span><span>无风沙</span><span>混凝土压痕</span></div>
             </div>
           </button>
         </div>
         <div class="level-foot">沙漠场景素材（棱镜晶柱 / 货运残骸 / 砂岩台地 / 断裂环轨 / 枯灌木 + 4 套 PBR 贴图）由本地 Blender 与 numpy 程序化生成 ｜ 切换关卡将重置车辆与敌军部署 ｜ 按 <kbd>L</kbd> 打开</div>
+      </div>
+
+      <!-- v12：命中三维剖面（HIT X-RAY）—— 玩家主炮直接命中敌坦时弹出，显示装甲/入射角/穿深/侵入路径/被毁模块 -->
+      <div id="hitcam-panel" class="panel hitcam-panel hidden" role="dialog" aria-label="命中三维剖面">
+        <div class="panel-head">
+          <i class="idx">X</i><span class="dot orange"></span>命中剖面 <small id="hc-sub">HIT X-RAY · 三维断面</small>
+          <button id="hitcam-close" class="q-close" type="button" title="关闭">✕</button>
+        </div>
+        <div class="hc-body">
+          <canvas id="hitcam-canvas" width="608" height="340" aria-label="命中剖面三维视图"></canvas>
+          <div class="hc-verdict"><b id="hc-result">—</b><small id="hc-enemy">—</small></div>
+          <div class="hc-legend"><span><i class="hc-dot ray"></i>弹道</span><span><i class="hc-dot stop"></i>侵彻终点</span><span><i class="hc-dot mod"></i>命中模块</span></div>
+        </div>
+        <div class="hc-grid">
+          <div><span>命中部位</span><b id="hc-zone">—</b></div>
+          <div><span>法向装甲</span><b id="hc-armor">—</b></div>
+          <div><span>入射角</span><b id="hc-obl">—</b></div>
+          <div><span>等效装甲</span><b id="hc-eff">—</b></div>
+          <div><span>弹着速度</span><b id="hc-speed">—</b></div>
+          <div><span>垂直穿深</span><b id="hc-pen">—</b></div>
+          <div><span>剩余穿深</span><b id="hc-res">—</b></div>
+          <div><span>侵入深度</span><b id="hc-depth">—</b></div>
+        </div>
+        <div class="hc-module"><span>破坏效果</span><b id="hc-mod">—</b></div>
+        <div class="hc-hp"><span>敌坦耐久</span><div class="hc-hpbar"><i id="hc-hp-fill"></i></div><b id="hc-hp" class="mono">100 → 100</b></div>
       </div>
 
       <div id="rotate-tip" aria-hidden="true">↻ 横屏游玩体验更佳 · 单指拖动瞄准 / 轻点开火 / 双指缩放旋转视角</div>
