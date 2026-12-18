@@ -358,6 +358,27 @@ export function analyzeHit(params: {
   };
 }
 
+/**
+ * 剖面可见性：返回至少有一部分落在保留半空间内的模块 id（AABB × 半空间重叠判定）。
+ * side = 1：保留 x ≤ offset（入射侧为 +X，裁掉靠近镜头的 +X 半侧）；
+ * side = -1：保留 x ≥ -offset。
+ */
+export function sectionVisibleModules(modules: ModuleDef[], side: 1 | -1, offset: number): string[] {
+  const out: string[] = [];
+  for (const m of modules) {
+    let kept = false;
+    for (const b of m.boxes) {
+      if (side === 1) {
+        if (b.min[0] <= offset) { kept = true; break; }
+      } else if (b.max[0] >= -offset) {
+        kept = true; break;
+      }
+    }
+    if (kept) out.push(m.id);
+  }
+  return out;
+}
+
 /** 调试/探针：各部位的合成入射（局部入射点 + 外法线），沿外法线垂直入射 */
 export const ZONE_TEST_LOCAL: Record<HitZoneId, { entry: Vec; normal: Vec }> = {
   turret_front: { entry: [0.3, 2.45, 2.25], normal: [0, 0, 1] },

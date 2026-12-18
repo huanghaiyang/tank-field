@@ -770,7 +770,7 @@ v12f 说明：`ViewOffset` 方程取 Three.js `PerspectiveCamera.updateProjectio
 
 注：`v12_02_scope_4x.png` 由 `_probe_v12f.mjs` 在终版构建 `index-B2pb3Tit.js` 上拍摄；`v12_03_reticle_red_canhit.png`、`v12_07_friendly_charge.png`、`v12_00/08/09` 拍于 `index-BLCagrMe.js`，`v12_01/04/05/06` 拍于 v12 早期构建（`index-5pQ_7ro7.js` 系列）——这些构建与终版的差异仅在 `applyScopeFov`（右键瞄具改为 `setViewOffset` 以准星为中心放大）、`scope()` 钩子与 `state().fov` 读数，红准星 / 剖面 / boost / 震动 / 友军 / ×5 地图逻辑完全相同（`_probe_v12f.mjs` 在终版上重新验证了 `canHit` 红准星 `reticleHit true` 与 `canHit {kind:'tank', who:'敌坦 α'}`）。
 
-### 8.13 v13 LOD 细节层级 · 渲染管线快路径 · 首屏关键样式内联 · 右键炮长镜（炮管前向 + 2–12× 可调倍率）（最新）
+### 8.13 v13 LOD 细节层级 · 渲染管线快路径 · 首屏关键样式内联 · 右键炮长镜（炮管前向 + 2–12× 可调倍率）
 
 | # | 需求 | 实现位置 | 关键参数 / 逻辑 | 无头实测（Edge SwiftShader，1440×810，`?level=desert&fxscale=0.12`） |
 | --- | --- | --- | --- | --- |
@@ -863,6 +863,49 @@ v12f 说明：`ViewOffset` 方程取 Three.js `PerspectiveCamera.updateProjectio
 | `v13_scope_4_exit.png` | 松开右键：回到入镜前轨道位（fov 42、cam / target 复位） |
 | `v13_loading_critical.png` | 外部 JS/CSS 中止，仅内联 `#critical-css`：深色载入界面完整成型 |
 | `v13_loading_nocss.png` | 对照：移除 `#critical-css` 的同一时刻 → 白底无样式裸 DOM |
+
+### 8.14 v14 炮长镜鼠标随动 · 车体强制居中 · LOD 拉远与远模升级 · 全体履带痕 · 开局选关 · 全车剖切命中演示 · 开源真实音效 · 立体战术 AI · 视效升级 · 占点结算（最新）
+
+终版构建：`dist/assets/index-DvTzP5Cc.js` 1,042.79 kB（gzip 293.98 kB）、`index-DXXuY3xc.css` 33.69 kB、`dist/index.html` 27.75 kB、`dist/audio/` 20 个音频 + `CREDITS.md`（8,017,882 B）。验收：Playwright + Edge SwiftShader 1440×810，`?autostart=1&level=desert&fxscale=0.12`，交互一律 `preset('low')`。
+
+| # | 需求 | 实现 | 终版实测 |
+| --- | --- | --- | --- |
+| ① | 炮长镜放大后鼠标随动瞄准 | `main.ts`：`setScopeHeld(true)` 时以当前 `turretYawAngle / elev` 初始化 `mouseAimYaw/mouseAimElev`；`pointermove` 累加 `scopeAimDx/Dy`（`scopeMove(dx,dy)` 调试钩子）；每帧按 `sens = scopeFovNow·π/180 / innerHeight × SCOPE_MOUSE_GAIN(1.0)` 更新瞄准目标（右移 yaw 减、上移 elev 增），炮塔/火炮按正常转速追赶，相机始终取实际炮管指向；`scope()` 增 `mouseFollow/aimYawDeg/aimElevDeg/turretYawDeg/elevDeg`；`#scope-readout` 改「炮长镜 · 鼠标随动瞄准」，镜内 `#cursor-reticle` 透明度 0.95 | `_probe_v14d.log` `steps.scopeFinal`：真实鼠标右键按住 ×4（fov 10.96）：入镜 `aimYaw 0.29° → 右移 846,357 → −1.07°（turretYaw −1.51°）→ 左移 652,454 → +1.55°（turretYaw +1.10°）`，全程 `alignDeg 0`；`v14_scope_final.png` |
+| ①-1 | 镜位遮挡修复 | 镜位从炮塔后上方改为炮盾上方：`SCOPE_SIGHT_FWD = 2.35`、`SCOPE_SIGHT_UP = 1.0`（删除 `SCOPE_SIGHT_BACK`） | `s1`：`turretPos [-0.063,4.314,0.037]`、`sightPos [-0.114,5.314,2.386]`、`camPos [-0.131,5.322,2.357]` → 车体不再出现在镜内，`v14_scope_final.png` 视野干净 |
+| ② | 坦克主体始终在屏幕水平正中间 | 默认 `CAM_BEHIND_OFFSET (2.6,3.6,−11.5) → (0,3.8,−11.5)`；新增 `enforceTankHorizontalCenter()` 在 `controls.update()` 后把车体−目标残差同步补偿到 `controls.target` 与相机；`applyRideVibration` 删除水平 `ox` 位移，前后俯冲改用 `camera.translateZ(oz)` 沿光轴平移（沿世界 Z 平移在车体转向后会让相机偏离「相机—车体」连线，实测 2.7 px 偏移） | `_probe_v14e.log`（终版）：`stepSim 90×0.05s 油门 1 转向 0.45 加力` → `screenX 720.55 / 1440`（偏 0.55 px）、`targetErr [0,0]`；再 `60 步 反向 0.6` → `719.09`（偏 0.91 px）；`orbit(70,74,15)` 环绕 → `720.02`。残余 <1 px 来自横滚叠加到纵向偏置的投影 |
+| ③ | LOD 生效距离拉远 + 远模面数提升 | `tank.ts` `LOD_TIER1_DIST 40→110`、`LOD_TIER2_DIST 240→500`（迟滞 0.87 / 1.15）；`tank_lod.ts` 重做：LOD1 补程序化负重轮/主动轮/诱导轮/托带轮/履带带面，新增 `coalesceParts` 同挂点按材质合并（先统一非索引、按合并后材质总量判微型材质丢弃）；LOD2 升级为斜首上/裙板/履带/轮/楔形炮塔/RCWS/12 边炮管+制退器，复用 PBR 与米制 UV；`enemy_soldier.ts` `SOLDIER_LOD1_DIST 150→280`；`desert.ts` 岩石 300 m/体素 0.25、枯灌木 170 m/0.03、残骸 520 m/0.18、碎石体素 0.4 | 模板：L0 **365,396 tris**；LOD1 **65,396 tris / 18 网格**（hull 7 / turret 8 / gun 3 = 25,304 / 28,196 / 11,896）；LOD2 **2,168 tris / 5 网格**（2 / 2 / 1 = 1,860 / 156 / 152）；`__ARK9_LOD_STATS__` 与 `lod()` 一致；探针 60 m 友军全 LOD0、敌坦 LOD1/2 混排；140 m 友军全 LOD1；420 m 6 辆敌坦全 LOD2（13,008 tris）→ `v14_lod_near60.png`、`v14_lod_mid140.png`、`v14_lod_far420.png` |
+| ④ | 敌我坦克都有履带痕迹 | `trackmarks.ts` 重写为多车 `TrackMarks`：`Map<id, UnitTracks>`，每车 2 条独立环形带 `MAX_POINTS=420`（`FX_TrackMarks_{id}_{L|R}`）；新增 `updateUnit(id, root, speed, yawRate, kind)`；`enemy_tanks.ts` / `friendly_tanks.ts` 实现 `getTrackUnits()`（`enemy-{id}` / `friendly-{index}`）；`main.ts` `updateAllTrackMarks(dt)` 在帧循环与 `stepSim` 推进玩家 + 存活敌坦 + 存活友军；`debugState()` 保留 player 语义并加 `unitCount/units[]` | `_probe_v14`（终版）：`unitCount 17`（player 1 + enemy 6 + friendly 10）、`kinds [player,enemy,friendly]`、`totalEmitted 7,633`；敌坦 1,583 点（6/6 有痕）、友军 4,897 点（10/10 有痕）、玩家 796 点；终版 AI 战后 `v14_battle_ai_final.png` 可见双方遍布战场的履带；`v14_trackmarks_all.png`、`v14_tracks_battlefield.png` |
+| ⑤ | 进入游戏先选关卡 | `index.html` `#start-screen`（两张 `.start-card`：赤漠棱镜 / 试炼场，缩略图 `./levels/desert/thumb_desert.jpg`、`thumb_trial.jpg`）+ `style.css`；`main.ts` `preGameGate = urlParams.get('autostart') !== '1'`：未选关前 `dtSim=0`、屏蔽键盘/关卡面板；点卡片 `enterGameFromStart(id)` → 切关卡/重置战场/隐藏遮罩/播 `ui`；`?autostart=1` 仅自动化跳过；调试 `startScreen()/enterLevel(id)`、`state().startScreenOpen` | 新开页（无 autostart）：`open true`、两卡 396×285、z-index 85；点「试炼场」→ `level trial`、`overlayHidden true`、`startScreenOpen false`、居中 `ndcX 0` → `v14_start_select.png`、`v14_start_trial.png` |
+| ⑥ | 命中穿深演示每次命中必生效、剖面不能只有尾部 | `armor.ts` 新增 `sectionVisibleModules(modules, side, offset)`（原有导出保留）；`hitcam.ts` 重做：不再按入射法线单点裁剪，改为整车纵向竖直剖切（法向 ±X 平面 `x=±0.55 m`，靠入射侧保留半空间），相机正对剖面按包络取距，模块盒体/轮廓线/外壳共用 `clippingPlane`，加半透明盖板、1 m 网格、地面基线、1 m 比例尺，弹道线不裁剪；`enemy_tanks.ts` `damageAt` 重写：直击 = 水平距 <5.2 m 或弹道线段到车体中心 6.5 m 包络；先 `intersectTank` 射线求交，未穿车体则由落点到整车 AABB 最近表面合成入射点/外法线/分区再 `analyzeHit`；任何 `hit=true` 必有 `report`；`main.ts` `onImpact` 只要 `hitInfo.report` 就 `showHitReport(rp)` | `_probe_v14`：`hull_front / turret_rear / hull_side / turret_top / track` 5 个部位均 `cam.active true`、`cutPlane normal [-1,0,0], constant 0.55, side 1, offset 0.55`、`visibleModules [ammo,autoloader,breech,engine,fuel,crew,driver]`；`damageAlwaysReport` 3 例（带 ctx 偏移、8 m 带 ctx 溅射、6 m 无 ctx 纯溅射）全部 `hit true, hasReport true` → `v14_hitcam_hull_front.png`、`v14_hitcam_turret_rear.png`、`v14_hitcam_hull_side.png`、`v14_hitcam_turret_top.png`、`v14_hitcam_track.png` |
+| ⑦ | 下载开源真实音效逐条替换核对 | `audio.ts` 重写：17 个 `SoundName` + `engine/track/wind` 循环全部换为 OpenGameArt 真实采样（`fetch + decodeAudioData`，相对 `document.baseURI` 兼容 `/toy` 子路径；失败静默降级），保留全部公开 API 与 `debugState()`，新增 `assetInfo()`；`public/audio/` 20 个文件 + `CREDITS.md`（逐条作者/来源页/直链/许可证）；`main.ts` `soundAssets()/playSound()` | 20 文件 HTTP 200 全部 `loaded true`、`duration > 0`、`peak > 0`，总计 `8,017,882 B`（`track.wav` 3,908,118 / `engine.wav` 704,300 / `enemyCannon.wav` 441,044 / `explosion.wav` 264,644 / `cannon.wav` 64,850…）；17 个音效依次 `play()` 累计 `plays 78`、`state running`、`unlocked true`、`environment desert`。许可：CC0 为主，`cannon/aps/ui/alarm/engine/wind` 等 CC-BY，`rifle` CC-BY-SA 3.0（详见 `public/audio/CREDITS.md`） |
+| ⑧ | 敌我坦克复杂战术 AI（钳形/包围/撤退/掩护） | 新增 `tactical_ai.ts`：共享黑板 `reportContacts`、`FormationLayout`（楔形/横队/钳形左右翼/包围环 140–220 m）、`WaypointPlanner`（避障+分离+卡死脱困）、`TacticalDirector`（选战术/角色/目标/撤退反斜面/交替掩护轮换）；`enemy_tanks.ts` / `friendly_tanks.ts` 接入；高层战术 `advance/pincer/encircle/hold/overwatch/bound/flank/retreat/regroup`，角色 `leader/wingL/wingR/flanker/suppressor/bounder/rearGuard/scout`；敌坦可选玩家+友军目标、炮弹落点伤友军；友军带轻量血条/残骸；友军炮弹修正重力仰角补偿并沿弹道采样截断命中的敌坦（6 m 包络）后带 `HitContext` 走与玩家主炮同一套 `intersectTank/analyzeHit/applyHitReport`；`stepSim` 补 `effects.update(dtSim)` 使炮弹落点结算在确定性步进中真实触发；`friendlyTanks.debug()` 增 `shotLog` | `_probe_v14d.log`（终版）156 s 战斗：友军 `allyShots 97 / allyHits 41（42.3%）`、`dmgEvents 30`、`enemyAlive 2`、玩家击毁 10（含波次补充）；敌方战术 `pincer/retreat/encircle/overwatch/bound/advance`，我方 `pincer/encircle/overwatch/bound/advance`；敌方状态 `advance/suppressed/hold/flank/evade/dead`；角色 `leader/wingL/wingR/flanker/bounder/suppressor`；撤退自 **t=28.8 s** 首次触发（E1 hp 67 → `retreat/evade`，血量低至 43/35/34 仍反斜面后撤）；战斗时间轴 `t=48 aliveE 5 / kills 1` → `t=144 aliveE 3 / kills 9` → 终了 2 车存活；`v14_battle_ai_final.png` |
+| ⑨ | 继续升级视效 | `effects.ts`：爆炸多阶段火球（白热核心/橙金火球/橙红外焰/黑烟/沙尘柱/土块/3D 碎屑/跳弹火花/冲击波环/焦痕贴花池 ≤24/热脉冲光池 3 盏）；炮口双层火焰舌+滞留硝烟；`spawnShot` 弹尾余烬 0.05 s 节拍；`sparkBurst` 加装甲碎屑/落点尘柱；`volumetric.ts`：近地沙尘指数高度层 + HG 太阳散射 + 太阳光柱近似（tier 1/2 保持）；`heatHaze.ts`：三 Octave + 屏幕四边衰减；全部 API 兼容，`fxDebug` 增 `decals` | `_probe_v14`：`fire()` 后 `fxStep` 实测 `shots 1→0`、`cones 4`、`particles 26`、`decals 1` → `v14_vfx_muzzle.png`、`v14_vfx_explosion.png` |
+| ⑩ | 参考坦克世界玩法（占点/战局结算） | `main.ts`「棱镜信标」占点：圈心 `(0,150)` 半径 26 m，`CAP_RATE = 3.4%/s`（多人加速、敌占减速、双方同圈 contested），世界内青/绿/橙/红脉动地环+光柱+光核（相机距圈心 16 m 起渐隐光柱/光核、26 m 外全显）；HUD 顶栏 `#val-cap`；`#match-overlay` 结算（占满 100% 或全歼敌坦 → 胜利；玩家装甲第 3 次崩溃 → 失败），按钮 `#match-restart / #match-levels` + Enter 重开，`resetBattleForLevel()` 重置目标；调试 `objective()/restartMatch()/setCapProgress(v)` | `_probe_v14d.log`（终版）：开进圈 `allyIn 1`、`progress 51.7 / capturing / 占领中`；`setCapProgress(98)` 后 3 次步进 → `progress 100 / secured / 已占领 / match victory / overlayVisible true`、`#match-title` = 「战术胜利」；重开恢复 `progress 0 / neutral / playing / overlayHidden true` → `v14_objective_zone.png`、`v14_victory_final.png` |
+
+#### ⑪ v14 无头验收汇总
+
+| 探针 | 构建 | 结果 |
+| --- | --- | --- |
+| `_probe_v14.mjs`（综合：居中 / LOD / 履带 / 炮长镜 / VFX / 命中剖面 / `damageAlwaysReport` / 音效 / AI / 占点 / 开局选关） | 终版 `DvTzP5Cc` | `done true`、`errors []`、`fatal` 空，25 个步骤全部产出；`centerDefault screenX 720 / targetErr [0,0]`；`lod60` 友军 `0×10` 3,653,960 tris + 敌坦 `1,1,2,2,1,2` 202,692 tris / `lod140·240·420` 友军 `1×10` 653,960 tris、敌坦 420 m `2×6` 13,008 tris；`tracks` 7,633 点；`scope` 移动 `aimYaw 0.67 → −1.24°（elev +0.41°）`、×8 `fov 5.49`；`damageAlwaysReport` 3/3 `hit true, hasReport true`；`audio` 20/20 已加载、`plays 78`、`last alarm`；`objectiveVictory` guard 6 → `progress 100 / secured / victory / 战术胜利`；`objectiveRestart` 正常；`startScreen open true`（两卡 396×285、z 85）→ 点击试炼场 `level trial / overlayHidden true / center ndcX 0`；`perfLow calls 955 / fps 0.93（SwiftShader）`，`friendly LOD0×10 3,653,960 tris`、`enemy 1,1,1,2,1,1 329,148 tris` |
+| `_probe_v14b.mjs`（音效 bytes / 实时炮长镜 / 行进居中 / 友军命中 / 占点） | `anAX8D0K` | `assetInfo` `count 20, bad []`、`totalBytes 8,017,882`（ArrayBuffer detach 修复前 `bytes` 全 0，修复后正常） |
+| `_probe_v14c.mjs`（居中 / 友军 / 占点） | `anAX8D0K` | 居中 `ndcX 0 / screenX 720.01`；占点胜利正常 |
+| `_probe_v14d.mjs`（终版复核：新镜位炮长镜、AI 156 s 友军截断+HitContext、占点胜利） | 终版 `DvTzP5Cc` | `errors []`；`scopeFinal` 见 ①，AI 见 ⑧，占点见 ⑩；`v14_scope_final.png`、`v14_battle_ai_final.png`、`v14_victory_final.png` |
+| `_probe_v14e.mjs`（终版行进+转向+环绕居中） | 终版 `DvTzP5Cc` | `screenX 720.55 / 719.09 / 720.02`（1440 宽，目标 720），`targetErr [0,0]`，`cameraOffsetX` 0.056 / 0.01 / 13.507 |
+| 构建 | `tsc --noEmit` 0 错 + `vite build` | `dist/assets/index-DvTzP5Cc.js` 1,042.79 kB（gzip 293.98 kB）、`index-DXXuY3xc.css` 33.69 kB、`index.html` 27.75 kB；`dist/audio/` 20 文件 + `CREDITS.md` |
+
+- v14 证据截图（`renders/web_preview/`）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `v14_start_select.png` / `v14_start_trial.png` | 开局选关遮罩（赤漠棱镜 / 试炼场两张卡片）→ 点击试炼场进入 |
+| `v14_scope_enter.png` / `v14_scope_follow.png` / `v14_scope_live_follow.png` | 炮长镜进入 / 镜内鼠标随动（旧镜位） |
+| `v14_scope_final.png` | 终版新镜位（炮盾上方）×4 鼠标随动：密位分划、×4.0、读数「炮塔 −1.1° · 仰角 −8.0° · 落点 10 m · 炮长镜 ×4 · 鼠标随动」，镜内无车体遮挡 |
+| `v14_center_drive.png` | 行进+转向后车体居中 |
+| `v14_lod_near60.png` / `v14_lod_mid140.png` / `v14_lod_far420.png` | 60 m（友军全 LOD0）/ 140 m（全 LOD1）/ 420 m（敌坦全 LOD2） |
+| `v14_trackmarks_all.png` / `v14_tracks_battlefield.png` / `v14_battle_ai_final.png` | 玩家 1 + 敌 6 + 友 10 双履带痕；终版 156 s 战后战场俯视（多方向钳形/合围、双方履带遍布、残骸与弹道） |
+| `v14_hitcam_hull_front.png` / `v14_hitcam_turret_rear.png` / `v14_hitcam_hull_side.png` / `v14_hitcam_turret_top.png` / `v14_hitcam_track.png` | 5 个部位命中三维剖面：整车纵向剖切 + 内部模块 + 弹道 + 完整车头车尾 |
+| `v14_vfx_muzzle.png` / `v14_vfx_explosion.png` | 炮口双层火焰舌/硝烟/余烬；多阶段爆炸火球/黑烟/沙尘柱/冲击波/焦痕 |
+| `v14_objective_zone.png` / `v14_victory_final.png` / `v14_victory.png` / `v14_victory2.png` | 棱镜信标占点圈与光柱；占点胜利结算「战术胜利」+ 重新部署/切换关卡 |
 
 ## 9. 哔哩哔哩 Toy 上架流程
 

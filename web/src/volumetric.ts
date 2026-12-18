@@ -36,6 +36,9 @@ uniform float uHeightFalloff;// 1/H (1/m)
 uniform float uSunStrength;
 uniform float uMaxDist;
 uniform float uTime;
+uniform float uDustDensity;  // 近地沙尘附加浓度 σ_d (1/m)
+uniform float uDustHeight;   // 沙尘层厚度 H_d (m)
+uniform float uRayStrength; // 太阳体积光束强度系数
 varying vec2 vUv;
 
 float hgPhase(float cosT, float g) {
@@ -74,16 +77,33 @@ void main() {
   } else {
     tau = base * (1.0 - exp(-clamp(b * D, -30.0, 30.0))) / b;
   }
-  tau = clamp(tau, 0.0, 8.0);
+
+  // 近地沙尘层：贴地最浓，按 exp(-h/H_d) 高度衰减；视线水平时整层近似等厚
+  float hDust = max(world.y - uHeightBase, 0.0);
+  float dustSigma = uDustDensity * exp(-hDust / max(0.5, uDustHeight));
+  float bD = rd.y / max(0.5, uDustHeight);
+  float tauDust;
+  if (abs(bD) < 1e-4) {
+    tauDust = dustSigma * D;
+  } else {
+    tauDust = dustSigma * (1.0 - exp(-clamp(bD * D, -30.0, 30.0))) / bD;
+  }
+
+  tau = clamp(tau + tauDust, 0.0, 8.0);
   float trans = exp(-tau);
   float scat = 1.0 - trans;
 
   float cosT = dot(rd, normalize(uSunDir));
   float phase = hgPhase(cosT, 0.72);
-  // 多重散射近似：前向散射项 + 各向同性背景
-  vec3 sunTerm = uSunColor * uSunStrength * (phase * 0.85 + 0.10 * 0.0796) * mix(0.35, 1.0, smoothstep(-0.2, 0.65, cosT));
+  float forward = smoothstep(-0.2, 0.85, cosT);
+  // 两层散射：近场环境雾色 + 远场太阳前向散射（HG 相函数）
+  vec3 ambientScat = uFogColor * scat;
+  vec3 sunScat = uSunColor * uSunStrength * (phase * 0.85 + 0.10 * 0.0796) * mix(0.35, 1.0, forward);
+  // 太阳体积光束近似：视线贴近太阳方向时叠加一层柔和光柱（仅 tier 2：uSunStrength > 0 时生效）
+  float shaft = pow(max(cosT, 0.0), 18.0) * uRayStrength;
+  sunScat += uSunColor * shaft * scat;
 
-  vec3 col = scene.rgb * trans + uFogColor * scat + sunTerm * scat;
+  vec3 col = scene.rgb * trans + ambientScat + sunScat;
   // 抖动去色带
   col += (hash12(vUv * 1024.0 + fract(uTime) * 7.0) - 0.5) * 0.004 * scat;
   gl_FragColor = vec4(col, scene.a);
@@ -113,6 +133,9 @@ export class VolumetricFogPass extends Pass {
         uSunStrength: { value: 0.55 },
         uMaxDist: { value: 520 },
         uTime: { value: 0 },
+        uDustDensity: { value: 0.0022 },
+        uDustHeight: { value: 6.0 },
+        uRayStrength: { value: 0.5 },
       },
       vertexShader,
       fragmentShader,
@@ -134,6 +157,10 @@ export class VolumetricFogPass extends Pass {
     u.uHeightBase.value = opts.heightBase;
     u.uHeightFalloff.value = opts.falloff;
     u.uSunStrength.value = this.quality >= 2 ? opts.sunStrength : 0;
+    // 近地沙尘层：随基础密度派生，厚度固定；tier 1 仅保留高度雾+沙尘，tier 2 才叠加太阳光束
+    u.uDustDensity.value = opts.density * 0.62;
+    u.uDustHeight.value = 6.0;
+    u.uRayStrength.value = this.quality >= 2 ? 0.5 : 0;
   }
 
   render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget): void {
@@ -142,6 +169,7 @@ export class VolumetricFogPass extends Pass {
       const mat = this.material;
       mat.uniforms.tDiffuse.value = readBuffer.texture;
       this.material.uniforms.uDensity.value = 0;
+      this.material.uniforms.uDustDensity.value = 0;
       mat.uniforms.tDepth.value = readBuffer.depthTexture;
       this.material.uniforms.uTime.value = performance.now() * 0.001;
       renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);

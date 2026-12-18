@@ -4,8 +4,21 @@ import { sound } from './audio';
 import type { Effects } from './effects';
 import type { FireSolution, Vec3 } from './api';
 import { groundAt } from './terrain';
-import { analyzeHit, intersectTank, ZONE_TEST_LOCAL, ARMOR_ZONES, type HitReport, type HitZoneId } from './armor';
+import { analyzeHit, intersectTank, ZONE_TEST_LOCAL, ARMOR_ZONES, TANK_BOXES, type HitReport, type HitZoneId } from './armor';
 import type { TankLodTemplate } from './tank_lod';
+import { pointInAny } from './obstacles';
+import {
+  TacticalDirector,
+  WaypointPlanner,
+  reportContacts,
+  opposingContacts,
+  friendlyDamageTarget,
+  type Contact,
+  type RoleKind,
+  type TacticKind,
+  type UnitLike,
+  type Vec2,
+} from './tactical_ai';
 
 /** 敌军坦克：克隆 ARK-9 车体 + 赤红暗色涂装 + 复杂 AI 状态机（advance / hold / flank / evade / suppressed / dead）。 */
 
@@ -87,6 +100,11 @@ interface EnemyTank {
   /** 油箱起火：持续损伤剩余秒数 */
   burnT: number;
   burnTick: number;
+  // ---- 战术 AI 分层：编队 / 角色 / 高层战术 ----
+  group: number;
+  role: RoleKind;
+  tactic: TacticKind;
+  planned: Vec2;
 }
 
 type V3 = THREE.Vector3;
@@ -233,6 +251,12 @@ export class EnemyTanks {
   private lodEnabled = true;
   /** v13：炮长镜放大中由主循环写入的 LOD 距离增益（1–4），把远处敌坦有效距离拉近以在镜内保持 LOD1/更高精度 */
   lodZoom = 1;
+  /** 战术指挥（本侧高层战术 / 角色分配 / 威胁选目标 / 撤退重整） */
+  private director: TacticalDirector;
+  /** 路点规划（分离 / 侧向偏移 / 障碍绕行 / 卡死脱困） */
+  private planner: WaypointPlanner;
+  /** 己方集结点（撤退重整靠拢目标） */
+  private rally: Vec2 = [0, 0];
 
   constructor(scene: THREE.Scene, sourceTank: THREE.Object3D, effects: Effects, callbacks: EnemyTanksCallbacks, lodTemplate: TankLodTemplate | null = null) {
     this.scene = scene;
@@ -240,6 +264,8 @@ export class EnemyTanks {
     this.effects = effects;
     this.callbacks = callbacks;
     this.lodTemplate = lodTemplate;
+    this.director = new TacticalDirector({ side: 'enemy', retreatHp: 0.3 });
+    this.planner = new WaypointPlanner();
   }
 
   setLodEnabled(on: boolean): void {
@@ -356,6 +382,10 @@ export class EnemyTanks {
       reloadMul: 1,
       burnT: 0,
       burnTick: 0,
+      group: 0,
+      role: index === 0 ? 'leader' : 'wingR',
+      tactic: 'advance',
+      planned: [0, 0],
     };
     tank.rig.aimPoint.set(this.playerPos.x, this.playerPos.y + 1.15, this.playerPos.z);
     if (existing) {
@@ -375,6 +405,9 @@ export class EnemyTanks {
   deploy(playerPos: THREE.Vector3, playerYaw: number): void {
     this.playerPos.copy(playerPos);
     this.playerYaw = playerYaw;
+    this.director.reset();
+    for (const t of this.tanks) this.planner.reset(t.id);
+    this.rally = [playerPos.x, playerPos.z];
     for (let i = 0; i < ENEMY_SPAWNS.length; i++) {
       this.spawnTankAt(i, ENEMY_SPAWNS[i][0], ENEMY_SPAWNS[i][1]);
     }
@@ -442,21 +475,21 @@ export class EnemyTanks {
     t.rig.update(dt, input);
   }
 
-  /** 敌坦向玩家开火（带提前量 + 抛物线补偿的 240Hz 弹道） */
-  private fireAtPlayer(t: EnemyTank, playerVel: THREE.Vector3): void {
+  /** 敌坦向指定目标开火（带提前量 + 抛物线补偿的 240Hz 弹道）；目标可为玩家或友军接触点 */
+  private fireAtTarget(t: EnemyTank, tx: number, tz: number, tVel: THREE.Vector3): void {
     const rig = t.rig;
     const muzzle = rig.getMuzzle();
     const ox = muzzle.origin.x, oy = muzzle.origin.y, oz = muzzle.origin.z;
     const lead = this.rnd() * 0.7 + 0.35; // 提前量系数 0.35–1.0（不完全预测，给玩家机动空间）
-    // 提前量迭代（3 次）：解算器直接瞄准玩家脚下地面（弹着点，贴合地形高度），命中/溅射结算以弹着点水平距为准
-    const targetPt = new THREE.Vector3(this.playerPos.x, groundAt(this.playerPos.x, this.playerPos.z) + 0.05, this.playerPos.z);
+    // 提前量迭代（3 次）：解算器直接瞄准目标脚下地面（弹着点，贴合地形高度），命中/溅射结算以弹着点水平距为准
+    const targetPt = new THREE.Vector3(tx, groundAt(tx, tz) + 0.05, tz);
     let tt = Math.max(0.2, Math.hypot(targetPt.x - ox, targetPt.z - oz) / SHELL_V);
     let solved = solveAimDir(muzzle.origin, targetPt);
-    // 玩家静止时无需提前量迭代（直接省去 3 次弹道解算）
-    if (playerVel.x * playerVel.x + playerVel.z * playerVel.z > 0.01) {
+    // 目标静止时无需提前量迭代（直接省去 3 次弹道解算）
+    if (tVel.x * tVel.x + tVel.z * tVel.z > 0.01) {
       for (let k = 0; k < 3; k++) {
-        const lx = this.playerPos.x + playerVel.x * tt * lead;
-        const lz = this.playerPos.z + playerVel.z * tt * lead;
+        const lx = tx + tVel.x * tt * lead;
+        const lz = tz + tVel.z * tt * lead;
         targetPt.set(lx, groundAt(lx, lz) + 0.05, lz);
         solved = solveAimDir(muzzle.origin, targetPt);
         tt = Math.min(6, Math.max(0.2, solved.tof));
@@ -534,73 +567,160 @@ export class EnemyTanks {
     return this.tmpC.copy(this.playerPos).add(new V3(0, 3, -10));
   }
 
-  private fireWithCheck(t: EnemyTank, playerVel: THREE.Vector3): void {
+  /** 保留原接口：强制向玩家开火（调试探针） */
+  private fireAtPlayer(t: EnemyTank, playerVel: THREE.Vector3): void {
+    this.fireAtTarget(t, this.playerPos.x, this.playerPos.z, playerVel);
+  }
+
+  private fireWithCheck(t: EnemyTank, target: Contact | null, targetVel: THREE.Vector3): void {
     if (t.cooldown > 0 || t.state === 'dead' || t.state === 'suppressed' || t.gunJamT > 0) return;
-    const dx = this.playerPos.x - t.rig.pos.x;
-    const dz = this.playerPos.z - t.rig.pos.z;
+    if (!target) return;
+    const dx = target.x - t.rig.pos.x;
+    const dz = target.z - t.rig.pos.z;
     const dist = Math.hypot(dx, dz);
     if (dist < 45 || dist > 720) return;
     const m = t.rig.getMuzzle();
-    const want = new V3(dx, this.playerPos.y + 1.35 - m.origin.y, dz).normalize();
+    const want = new V3(dx, groundAt(target.x, target.z) + 1.35 - m.origin.y, dz).normalize();
     const ang = Math.acos(clamp(m.dir.dot(want), -1, 1));
     if (ang > 0.055) return;
-    this.fireAtPlayer(t, playerVel);
+    this.fireAtTarget(t, target.x, target.z, targetVel);
   }
 
   /** 主炮落点范围伤害（玩家/友军开火 → 命中敌坦）。
-   * v12：直接命中（水平距 < 5.2 m）且传入 HitContext（炮口起点 / 弹道末端方向 / 弹着速度）时，
-   * 用「车体局部系射线 × 整车包围盒」反算命中面 → 装甲分区 / 入射角 / 等效装甲 / 穿深 / 侵入路径 / 内部模块。 */
+   *  直击判定：水平距 < 5.2 m，或弹道线段（炮口 → 落点）穿过敌坦 6.5 m 包络；
+   *  只要 result.hit 为 true（直击 / 擦边 / 溅射），result.report 必须始终存在：
+   *  先走原 cfg 射线求交；射线未穿车体时，用落点到车体 AABB 最近表面合成入射点 / 外法线，
+   *  再调 analyzeHit 生成完整穿深报告。 */
   damageAt(pos: V3, radius: number, maxDmg: number, ctx?: HitContext): { hit: boolean; killed: boolean; dmg: number; report?: HitReport } {
     const result: { hit: boolean; killed: boolean; dmg: number; report?: HitReport } = { hit: false, killed: false, dmg: 0 };
     for (const t of this.tanks) {
       if (t.state === 'dead') continue;
-      const d = Math.hypot(t.rig.pos.x - pos.x, t.rig.pos.z - pos.z);
-      if (d < 5.2 && ctx) {
-        const rep = this.resolveDirectHit(t, ctx, maxDmg);
-        if (rep) {
-          result.hit = true;
-          result.dmg = Math.max(result.dmg, rep.dmg);
-          result.report = rep;
-          this.applyHitReport(t, rep, new V3(pos.x, pos.y, pos.z));
-          if ((t.state as EnemyTankState) === 'dead' || t.hp <= 0) result.killed = true;
-          continue;
-        }
+      const center = new V3(t.rig.pos.x, groundAt(t.rig.pos.x, t.rig.pos.z) + 1.5, t.rig.pos.z);
+      const dH = Math.hypot(t.rig.pos.x - pos.x, t.rig.pos.z - pos.z);
+      const envelope = ctx ? this.segmentEnvelope(ctx.origin, pos, center, 6.5) : false;
+      const direct = dH < 5.2 || envelope;
+
+      let rep: HitReport | null = null;
+      if (direct && ctx) rep = this.resolveDirectHit(t, ctx, maxDmg, pos);
+
+      if (rep) {
+        result.hit = true;
+        result.dmg = Math.max(result.dmg, rep.dmg);
+        result.report = rep;
+        this.applyHitReport(t, rep, new V3(pos.x, pos.y, pos.z));
+        if ((t.state as EnemyTankState) === 'dead' || t.hp <= 0) result.killed = true;
+        continue;
       }
+
+      // 溅射 / 擦边 / 近失：按距离结算；造成伤害即合成穿深报告
       let dmg = 0;
-      if (d < 5.2) dmg = maxDmg;
-      else if (d < radius) dmg = maxDmg * 0.42 * (1 - d / radius) + 12;
+      if (dH < 5.2) dmg = maxDmg;
+      else if (dH < radius) dmg = maxDmg * 0.42 * (1 - dH / radius) + 12;
       if (dmg <= 0) continue;
       result.hit = true;
       result.dmg = Math.max(result.dmg, Math.round(dmg));
+      const splashRep = this.synthesizeSurfaceReport(t, pos, ctx, maxDmg);
+      if (splashRep) result.report = splashRep;
       this.applyDamage(t, dmg, new V3(t.rig.pos.x, 1.5, t.rig.pos.z));
       if (t.hp <= 0) result.killed = true;
     }
     return result;
   }
 
-  /** 直接命中：世界系炮口/方向 → 敌坦局部系 → 与车体/炮塔/履带包围盒求最近入射面 → analyzeHit（纯几何 + 穿深模型） */
-  private resolveDirectHit(t: EnemyTank, ctx: HitContext, maxDmg: number): HitReport | null {
+  /** 线段（o→p）到点 center 的 3D 距离是否 ≤ radius（包络直击判定） */
+  private segmentEnvelope(o: Vec, p: V3, center: V3, radius: number): boolean {
+    const dx = p.x - o[0], dy = p.y - o[1], dz = p.z - o[2];
+    const len2 = dx * dx + dy * dy + dz * dz;
+    let tt = len2 > 1e-9 ? ((center.x - o[0]) * dx + (center.y - o[1]) * dy + (center.z - o[2]) * dz) / len2 : 0;
+    tt = clamp(tt, 0, 1);
+    const qx = o[0] + dx * tt, qy = o[1] + dy * tt, qz = o[2] + dz * tt;
+    return Math.hypot(center.x - qx, center.y - qy, center.z - qz) <= radius;
+  }
+
+  /** 落点 pL 到整车外形 AABB 的最近表面：入射点 / 外法线 / 分区 / 面轴 */
+  private nearestSurface(pL: V3): { entry: V3; normal: Vec; zone: HitZoneId; axis: 0 | 1 | 2; sign: number } | null {
+    let best: { entry: V3; normal: Vec; zone: HitZoneId; axis: 0 | 1 | 2; sign: number; dist: number } | null = null;
+    for (const tb of TANK_BOXES) {
+      const b = tb.box;
+      const cx = clamp(pL.x, b.min[0], b.max[0]);
+      const cy = clamp(pL.y, b.min[1], b.max[1]);
+      const cz = clamp(pL.z, b.min[2], b.max[2]);
+      const d = Math.hypot(pL.x - cx, pL.y - cy, pL.z - cz);
+      if (best && best.dist <= d) continue;
+      // 命中面轴：差值最大的约束轴
+      const ex = Math.abs(pL.x - cx), ey = Math.abs(pL.y - cy), ez = Math.abs(pL.z - cz);
+      let axis: 0 | 1 | 2 = 0;
+      if (ey >= ex && ey >= ez) axis = 1;
+      else if (ez >= ex) axis = 2;
+      const pv = axis === 0 ? pL.x : axis === 1 ? pL.y : pL.z;
+      const sign = pv > (b.min[axis] + b.max[axis]) * 0.5 ? 1 : -1;
+      const normal: Vec = [0, 0, 0];
+      normal[axis] = sign;
+      let zone: HitZoneId;
+      if (tb.id === 'track') zone = 'track';
+      else if (axis === 1) zone = tb.id === 'turret' ? 'turret_top' : 'hull_top';
+      else if (axis === 2) zone = tb.id === 'turret' ? (sign > 0 ? 'turret_front' : 'turret_rear') : (sign > 0 ? 'hull_front' : 'hull_rear');
+      else zone = tb.id === 'turret' ? 'turret_side' : 'hull_side';
+      best = { entry: new V3(cx, cy, cz), normal, zone, axis, sign, dist: d };
+    }
+    return best;
+  }
+
+  /** 由落点最近表面合成一份完整穿深报告（射线未穿车体 / 溅射擦边兜底） */
+  private synthesizeSurfaceReport(t: EnemyTank, impact: V3, ctx: HitContext | undefined, maxDmg: number): HitReport | null {
+    t.rig.root.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(t.rig.root.matrixWorld).invert();
+    const pL = new V3(impact.x, impact.y, impact.z).applyMatrix4(inv);
+    const surf = this.nearestSurface(pL);
+    if (!surf) return null;
+    let dL: V3;
+    if (ctx) {
+      dL = new V3().fromArray(ctx.dir).transformDirection(inv).normalize();
+    } else {
+      dL = new V3(-surf.normal[0], -surf.normal[1], -surf.normal[2]);
+    }
+    const rangeM = Math.hypot(pL.x - surf.entry.x, pL.z - surf.entry.z);
+    return analyzeHit({
+      tankId: t.id,
+      tankName: t.name,
+      zone: surf.zone,
+      normal: surf.normal,
+      entry: [surf.entry.x, surf.entry.y, surf.entry.z],
+      dir: [dL.x, dL.y, dL.z],
+      speed: ctx ? ctx.speed : 180,
+      rangeM,
+      hp: t.hp,
+      maxDmg,
+    });
+  }
+
+  /** 直接命中：世界系炮口/方向 → 敌坦局部系 → 与车体/炮塔/履带包围盒求最近入射面 → analyzeHit（纯几何 + 穿深模型）。
+   *  射线未穿过车体时，退化为落点 AABB 最近表面合成入射。 */
+  private resolveDirectHit(t: EnemyTank, ctx: HitContext, maxDmg: number, impact: V3): HitReport | null {
     t.rig.root.updateMatrixWorld(true);
     const inv = new THREE.Matrix4().copy(t.rig.root.matrixWorld).invert();
     const oL = new V3().fromArray(ctx.origin).applyMatrix4(inv);
     const dL = new V3().fromArray(ctx.dir).transformDirection(inv).normalize();
     const hit = intersectTank(oL, dL);
-    if (!hit) return null;
-    const normal: Vec = [0, 0, 0];
-    normal[hit.axis] = hit.sign;
-    const rangeM = Math.hypot(hit.point.x - oL.x, hit.point.z - oL.z);
-    return analyzeHit({
-      tankId: t.id,
-      tankName: t.name,
-      zone: hit.zone,
-      normal,
-      entry: [hit.point.x, hit.point.y, hit.point.z],
-      dir: [dL.x, dL.y, dL.z],
-      speed: ctx.speed,
-      rangeM,
-      hp: t.hp,
-      maxDmg,
-    });
+    if (hit) {
+      const normal: Vec = [0, 0, 0];
+      normal[hit.axis] = hit.sign;
+      const rangeM = Math.hypot(hit.point.x - oL.x, hit.point.z - oL.z);
+      return analyzeHit({
+        tankId: t.id,
+        tankName: t.name,
+        zone: hit.zone,
+        normal,
+        entry: [hit.point.x, hit.point.y, hit.point.z],
+        dir: [dL.x, dL.y, dL.z],
+        speed: ctx.speed,
+        rangeM,
+        hp: t.hp,
+        maxDmg,
+      });
+    }
+    // 目标移动 / 落点偏移导致射线未穿车体：最近表面合成
+    return this.synthesizeSurfaceReport(t, impact, ctx, maxDmg);
   }
 
   /** 把剖面报告的破坏效果落到敌坦状态上（时序惩罚 / 殉爆 / 常规伤害与规避逻辑复用 applyDamage） */
@@ -681,6 +801,7 @@ export class EnemyTanks {
       this.enterState(t, 'evade', 4.2);
       t.smokeTimer = 4.2;
       t.cooldown = Math.max(t.cooldown, 2.4);
+      this.director.markRetreat(t.id);
     }
   }
 
@@ -775,7 +896,53 @@ export class EnemyTanks {
       }
     }
 
-    // 2) 敌坦 AI
+    // 2) 战术 AI：黑板上报 + 指挥部分配编队 / 角色 / 高层战术
+    const playerContact: Contact = {
+      id: -1,
+      x: this.playerPos.x,
+      z: this.playerPos.z,
+      vx: playerVel.x,
+      vz: playerVel.z,
+      hpFrac: 1,
+      alive: true,
+    };
+    const contacts: Contact[] = [playerContact, ...opposingContacts('enemy')];
+    const aliveTanks = this.tanks.filter((t) => t.state !== 'dead');
+    const unitsLike: UnitLike[] = aliveTanks.map((t) => ({
+      id: t.id,
+      x: t.rig.pos.x,
+      z: t.rig.pos.z,
+      yaw: t.rig.yaw,
+      speed: t.rig.speed,
+      hpFrac: Math.max(0, t.hp / t.maxHp),
+      alive: true,
+      group: t.group,
+      role: t.role,
+      tactic: t.tactic,
+    }));
+    let anchorX = this.playerPos.x, anchorZ = this.playerPos.z;
+    if (aliveTanks.length > 0) {
+      anchorX = 0; anchorZ = 0;
+      for (const t of aliveTanks) { anchorX += t.rig.pos.x; anchorZ += t.rig.pos.z; }
+      anchorX /= aliveTanks.length; anchorZ /= aliveTanks.length;
+    }
+    this.director.update(dt, unitsLike, contacts, [anchorX, anchorZ]);
+    // 指挥结果回写到单车
+    for (const u of unitsLike) {
+      const t = this.tanks.find((x) => x.id === u.id);
+      if (t) { t.group = u.group; t.role = u.role; t.tactic = u.tactic; }
+    }
+    reportContacts('enemy', unitsLike.map((u) => ({ id: u.id, x: u.x, z: u.z, vx: 0, vz: 0, hpFrac: u.hpFrac, alive: u.alive })));
+
+    // 目标群质心（钳形 / 包围合围参考点）
+    let centroidX = this.playerPos.x, centroidZ = this.playerPos.z;
+    if (contacts.length > 0) {
+      centroidX = 0; centroidZ = 0;
+      for (const c of contacts) { centroidX += c.x; centroidZ += c.z; }
+      centroidX /= contacts.length; centroidZ /= contacts.length;
+    }
+
+    // 3) 敌坦单车 AI
     for (const t of this.tanks) {
       // 血条 Sprite 始终悬于炮塔上方
       const barPos = this.tmpB.set(0, 4.5, 0);
@@ -847,11 +1014,76 @@ export class EnemyTanks {
         }
       }
 
-      // 炮塔瞄准：预判玩家运动（按当前距离估算飞行时间）+ 车身稳定
+      // ---- 战术 AI：威胁选目标 + 高层战术路点 + 避障 / 分离 / 脱困规划 ----
+      const hpFrac = Math.max(0, t.hp / t.maxHp);
+      const unitLike: UnitLike = {
+        id: t.id, x: t.rig.pos.x, z: t.rig.pos.z, yaw: t.rig.yaw, speed: t.rig.speed,
+        hpFrac, alive: true, group: t.group, role: t.role, tactic: t.tactic,
+      };
+      const target = this.director.pickTarget(unitLike, contacts, unitsLike);
+
+      // 撤退重整：低血量 / 模块受损 / 被压制单位脱离接触
+      if (t.tactic === 'retreat' && t.state !== 'evade' && t.state !== 'suppressed') {
+        this.enterState(t, 'evade', 4.5);
+        t.smokeTimer = Math.max(t.smokeTimer, 3.0);
+      }
+
+      let wp: Vec2;
+      const toC = Math.atan2(centroidX - t.rig.pos.x, centroidZ - t.rig.pos.z);
+      switch (t.tactic) {
+        case 'pincer': {
+          const wing = t.role === 'wingL' ? -1 : 1;
+          const ang = toC + wing * 0.5;
+          const r = 210 + this.rnd() * 50;
+          wp = [centroidX + Math.sin(ang) * r, centroidZ + Math.cos(ang) * r];
+          break;
+        }
+        case 'encircle': {
+          const idx = unitsLike.findIndex((u) => u.id === t.id);
+          wp = this.director.encircleWaypoint(Math.max(0, idx), unitsLike.length, [centroidX, centroidZ], 0.4);
+          break;
+        }
+        case 'overwatch': {
+          if (t.role === 'suppressor') {
+            // 压制组原地停留射击
+            wp = [t.rig.pos.x, t.rig.pos.z];
+          } else {
+            wp = [centroidX + Math.sin(toC) * 200, centroidZ + Math.cos(toC) * 200];
+          }
+          break;
+        }
+        case 'retreat': {
+          wp = this.director.retreatWaypoint(unitLike, target, this.rally, groundAt);
+          break;
+        }
+        case 'regroup': {
+          wp = [anchorX + Math.sin(toC + Math.PI) * 30, anchorZ + Math.cos(toC + Math.PI) * 30];
+          break;
+        }
+        default: {
+          wp = [centroidX + Math.sin(toC) * 300, centroidZ + Math.cos(toC) * 300];
+        }
+      }
+
+      const allies = aliveTanks.filter((o) => o.id !== t.id).map((o) => ({ x: o.rig.pos.x, z: o.rig.pos.z, speed: o.rig.speed }));
+      const plan = this.planner.plan(dt, {
+        id: t.id,
+        x: t.rig.pos.x,
+        z: t.rig.pos.z,
+        yaw: t.rig.yaw,
+        target: wp,
+        allies,
+        blocked: (ax, az, bx, bz) => pointInAny(bx, groundAt(bx, bz) + 1.2, bz) !== null,
+        detourSide: t.flankSign,
+      });
+      t.waypoint.set(plan.waypoint[0], 0, plan.waypoint[1]);
+      t.planned = plan.waypoint;
+
+      // 炮塔瞄准：预判目标运动（按当前距离估算飞行时间）+ 车身稳定
       const tofEst = dist / SHELL_V;
-      const ax = this.playerPos.x + playerVel.x * tofEst * 0.75;
-      const az = this.playerPos.z + playerVel.z * tofEst * 0.75;
-      t.rig.aimPoint.set(ax, groundAt(ax, az) + 1.15, az);
+      const aimX = target ? target.x + target.vx * tofEst * 0.75 : this.playerPos.x;
+      const aimZ = target ? target.z + target.vz * tofEst * 0.75 : this.playerPos.z;
+      t.rig.aimPoint.set(aimX, groundAt(aimX, aimZ) + 1.15, aimZ);
       t.rig.mouseAimEnabled = false;
 
       switch (t.state) {
@@ -903,7 +1135,7 @@ export class EnemyTanks {
       t.rig.syncWorld();
       // v13 LOD：按相机距离切档（430–620 m 出生即为 LOD2 远模，逼近到 320 m / 100 m 依次升档）
       t.rig.updateLod(cameraPos, this.lodEnabled, this.lodZoom);
-      this.fireWithCheck(t, playerVel);
+      this.fireWithCheck(t, target, playerVel);
       void cameraPos;
     }
   }
@@ -924,6 +1156,9 @@ export class EnemyTanks {
       sound.play('metalHit', { gain: 1.0, distance: p.distanceTo(this.camApprox()) });
       this.callbacks.onPlayerDamage(dmg, p, s.impact, 'shell');
     }
+    // 友军装甲群落点伤害（经黑板桥接；敌方炮弹同样会威胁友军）
+    const friendly = friendlyDamageTarget();
+    if (friendly) friendly.damageAt({ x: p.x, y: p.y, z: p.z }, 10, dmg);
   }
 
   /** v11 光影：统一开关全部敌坦网格的阴影投射 / 接收（v13：只作用于 L0 网格，LOD1/2 永不进阴影通道） */
@@ -962,20 +1197,36 @@ export class EnemyTanks {
     return out;
   }
 
+  /** 履带痕迹数据源：供主程序绘制两侧履带轨迹（id = enemy-<id>） */
+  getTrackUnits(): Array<{ id: string; root: THREE.Object3D; speed: number; yawRate: number; alive: boolean; kind: 'enemy' | 'friendly' }> {
+    return this.tanks.map((t) => ({
+      id: `enemy-${t.id}`,
+      root: t.rig.root,
+      speed: t.rig.speed,
+      yawRate: t.rig.yawRate,
+      alive: t.state !== 'dead',
+      kind: 'enemy',
+    }));
+  }
+
   debug(): {
     alive: number;
     total: number;
     totalShots: number;
     kills: number;
     shells: number;
+    tactic: TacticKind;
     lastFire: { ownerId: number; muzzle: number[]; muzzleDir: number[]; dir: number[]; elevationDeg?: number; tof: number; apex: number; impact: number[] } | null;
-    list: Array<{ id: number; name: string; state: string; hp: number; pos: number[]; dist: number; cooldown: number; shotsFired: number; intercepted: number; stateTimer: number; immoT: number; gunJamT: number; burnT: number; slowT: number; reloadMul: number }>;
+    list: Array<{ id: number; name: string; state: string; tactic: TacticKind; group: number; role: RoleKind; hp: number; pos: number[]; dist: number; cooldown: number; shotsFired: number; intercepted: number; stateTimer: number; immoT: number; gunJamT: number; burnT: number; slowT: number; reloadMul: number }>;
     threats: Array<{ shellId: number; ownerId: number; progress: number; remaining: number; pos: number[]; distToPlayer: number }>;
   } {
     const list = this.tanks.map((t) => ({
       id: t.id,
       name: t.name,
       state: t.state,
+      tactic: t.tactic,
+      group: t.group,
+      role: t.role,
       hp: Math.round(t.hp),
       pos: [Number(t.rig.pos.x.toFixed(1)), Number(groundAt(t.rig.pos.x, t.rig.pos.z).toFixed(2)), Number(t.rig.pos.z.toFixed(1))],
       dist: Number(Math.hypot(t.rig.pos.x - this.playerPos.x, t.rig.pos.z - this.playerPos.z).toFixed(1)),
@@ -995,6 +1246,7 @@ export class EnemyTanks {
       totalShots: this.totalShots,
       kills: this.totalKills,
       shells: this.shells.length,
+      tactic: this.director.tactic,
       lastFire: this.lastFireInfo,
       list,
       threats: this.getThreats().map((s) => ({

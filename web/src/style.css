@@ -490,8 +490,8 @@ body.scope-on #scope-overlay { display: block; }
   border-radius: 50%; filter: drop-shadow(0 0 12px rgba(60, 200, 255, 0.4));
 }
 .scope-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-/* 炮长镜内：鼠标准心让位于镜内中心分划（仅保留淡显，提示松开右键后恢复鼠标瞄准） */
-body.scope-on #cursor-reticle { opacity: 0.35; }
+/* 炮长镜内：准星跟随鼠标（v14：镜内移动鼠标直接随动瞄准，不再冻结炮管） */
+body.scope-on #cursor-reticle { opacity: 0.95; }
 #scope-mag {
   position: absolute; right: -92px; top: 34px; padding: 3px 8px; font: 700 12px/1.1 var(--mono); letter-spacing: 0.06em;
   color: #041018; background: var(--cyan); clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%); white-space: nowrap;
@@ -502,6 +502,76 @@ body.scope-on #cursor-reticle { opacity: 0.35; }
   background: rgba(4, 14, 20, 0.82); border: 1px solid var(--line); border-radius: 2px;
 }
 body.scope-on #aim-readout { opacity: 0.92; }
+
+/* ---------- v14 战局结算（占点 / 全歼） ---------- */
+.match-overlay {
+  position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center; cursor: default;
+  background: radial-gradient(ellipse at 50% 45%, rgba(12, 40, 54, 0.5), rgba(2, 7, 11, 0.82));
+  backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px);
+}
+.match-overlay.hidden { display: none; }
+.match-box {
+  width: min(520px, calc(100vw - 32px)); padding: 26px 28px 22px; text-align: center;
+  background: linear-gradient(168deg, rgba(9, 30, 42, 0.97), rgba(3, 10, 15, 0.98));
+  border: 1px solid var(--line-strong);
+  clip-path: polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px);
+  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.7), 0 0 40px rgba(80, 210, 240, 0.12);
+}
+.match-kicker { font: 700 10px/1 var(--mono); letter-spacing: 0.26em; color: var(--cyan); margin-bottom: 10px; }
+.match-box h2 { margin: 0 0 8px; font-size: 30px; letter-spacing: 0.14em; color: var(--green); text-shadow: 0 0 22px rgba(88, 242, 168, 0.4); }
+.match-overlay.defeat .match-box h2 { color: var(--red); text-shadow: 0 0 22px rgba(255, 86, 72, 0.45); }
+.match-overlay.defeat .match-kicker { color: var(--red); }
+.match-box p { margin: 0 0 16px; font-size: 12.5px; line-height: 1.65; color: var(--dim); }
+.match-actions { display: flex; justify-content: center; gap: 10px; }
+.match-actions .act { min-width: 150px; justify-content: center; }
+
+/* ---------- v14 开局选关（进入游戏前先选战场） ---------- */
+.start-screen {
+  position: fixed; inset: 0; z-index: 85; display: flex; align-items: center; justify-content: center;
+  cursor: default; background:
+    radial-gradient(ellipse at 50% 38%, rgba(30, 96, 126, 0.38), transparent 66%),
+    repeating-linear-gradient(0deg, rgba(95, 224, 255, 0.035) 0 1px, transparent 1px 4px),
+    rgba(2, 7, 11, 0.86);
+  backdrop-filter: blur(7px); -webkit-backdrop-filter: blur(7px);
+  animation: start-in 0.28s ease-out;
+}
+.start-screen.hidden { display: none; }
+@keyframes start-in { from { opacity: 0; } to { opacity: 1; } }
+.start-box {
+  width: min(860px, calc(100vw - 36px)); max-height: calc(100vh - 30px); overflow: auto; padding: 24px 26px 18px;
+  background: linear-gradient(165deg, rgba(9, 29, 40, 0.97), rgba(3, 10, 15, 0.98));
+  border: 1px solid var(--line-strong);
+  clip-path: polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px);
+  box-shadow: 0 34px 100px rgba(0, 0, 0, 0.72), inset 0 0 0 1px rgba(95, 224, 255, 0.05), 0 0 42px rgba(60, 190, 230, 0.12);
+}
+.start-kicker { font: 700 10px/1 var(--mono); letter-spacing: 0.3em; color: var(--cyan); margin-bottom: 10px; }
+.start-box h2 { margin: 0 0 8px; font-size: 25px; letter-spacing: 0.1em; color: #eefaff; }
+.start-sub { margin: 0 0 16px; font-size: 12.5px; line-height: 1.6; color: var(--dim); max-width: 720px; }
+.start-sub kbd { padding: 1px 6px; font: 700 11px/1.3 var(--mono); color: var(--cyan-soft); background: rgba(95, 224, 255, 0.1); border: 1px solid var(--line); border-radius: 2px; }
+.start-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.start-card {
+  position: relative; display: flex; flex-direction: column; text-align: left; padding: 0; overflow: hidden; cursor: pointer;
+  background: linear-gradient(165deg, rgba(10, 32, 44, 0.92), rgba(4, 12, 18, 0.96)); border: 1px solid var(--line);
+  clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+  transition: border-color 0.15s, transform 0.14s, box-shadow 0.15s;
+}
+.start-card:hover { border-color: var(--amber); transform: translateY(-2px); box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45), 0 0 26px rgba(255, 160, 70, 0.16); }
+.start-card.picked { border-color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(95, 224, 255, 0.35); }
+.start-card:disabled { opacity: 0.42; cursor: not-allowed; }
+.start-thumb { position: relative; width: 100%; height: 156px; background-size: cover; background-position: center; filter: saturate(1.1) contrast(1.04); }
+.start-thumb::after { content: ''; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(3, 10, 15, 0.02) 35%, rgba(3, 10, 15, 0.82) 100%); }
+.start-badge { position: absolute; left: 10px; top: 10px; z-index: 1; padding: 4px 8px; font: 700 10px/1 var(--mono); letter-spacing: 0.08em; color: #1b0c02; background: var(--amber); clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%); }
+.start-body { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px 8px; }
+.start-body b { font-size: 19px; letter-spacing: 0.08em; color: #f0fbff; }
+.start-body small { font: 600 9.5px/1.2 var(--mono); letter-spacing: 0.12em; color: var(--cyan); }
+.start-body span { margin-top: 4px; font-size: 11.5px; line-height: 1.55; color: var(--dim); }
+.start-go { margin: 2px 14px 13px; padding-top: 9px; border-top: 1px dashed var(--line-soft); font: 700 12px/1.2 var(--mono); letter-spacing: 0.06em; color: var(--amber); }
+.start-foot { display: flex; justify-content: space-between; gap: 12px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-soft); font: 600 10px/1.4 var(--mono); color: var(--dim-2); letter-spacing: 0.03em; }
+@media (max-width: 720px) {
+  .start-grid { grid-template-columns: 1fr; }
+  .start-thumb { height: 96px; }
+  .start-box { padding: 16px 14px 12px; }
+}
 
 /* ---------- 小地图图例：友军 ---------- */
 .lg.ally { background: #58f2c8; border-radius: 1px; width: 7px; height: 7px; }

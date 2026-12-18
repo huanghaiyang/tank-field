@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="description" content="ARK-9 棱镜科幻主战坦克可动模型预览：Vite + Three.js 纯前端单机（无后端）" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <title>ARK-9「棱镜」· 战术指挥预览 v13</title>
+    <title>ARK-9「棱镜」· 战术指挥预览 v14</title>
     <style id="critical-css">
       /* v13-③ 首屏关键样式内联：随 HTML 首包到达立即绘制深色底 + 载入面板（不依赖外部 CSS/JS 的加载与解析），杜绝白屏/无样式闪烁 */
       :root{--ink:#04090e;--line:rgba(96,196,228,.22);--cyan:#5fe0ff;--cyan-deep:#1d8fb8;--dim:#82a6b6;--text:#d8eff8;
@@ -52,7 +52,7 @@
     </div>
     <div id="aim-readout" aria-hidden="true"></div>
 
-    <!-- v13：右键按住 → 炮长镜（相机切到炮塔顶部瞄准位，圆形分划固定屏幕中心 = 炮管直线前方视野；滚轮 2–12× 调倍率） -->
+    <!-- v14：右键按住 → 炮长镜（相机切到炮塔顶部瞄准位，圆形分划 = 炮管指向；移鼠即随动瞄准，滚轮 2–12× 调倍率） -->
     <div id="scope-overlay" aria-hidden="true">
       <div class="scope-mask"></div>
       <div class="scope-ring">
@@ -76,10 +76,42 @@
 
     <div id="loading">
       <div class="load-box">
-        <div class="load-kicker">ARK-9 PRISM // TACTICAL SYSTEMS v13</div>
+        <div class="load-kicker">ARK-9 PRISM // TACTICAL SYSTEMS v14</div>
         <h1>ARK-9「棱镜」战术指挥预览</h1>
         <div class="load-bar"><div id="load-fill"></div></div>
         <div id="load-text">正在初始化 WebGL 渲染器…</div>
+      </div>
+    </div>
+
+    <!-- v14：进入游戏前的关卡选择（先选战场，再进入战斗；?autostart=1 仅供自动化探针跳过） -->
+    <div id="start-screen" class="start-screen hidden" role="dialog" aria-label="选择初始关卡">
+      <div class="start-box">
+        <div class="start-kicker">ARK-9 PRISM // DEPLOYMENT SELECT</div>
+        <h2>选择初始战场</h2>
+        <p class="start-sub">进入游戏前先确定作战关卡；进入后仍可按 <kbd>L</kbd> 或点击顶部「关卡」随时切换。画质保持当前手动设置，不会自动降档。</p>
+        <div class="start-grid">
+          <button class="start-card" data-start-level="desert" type="button">
+            <div class="start-thumb" style="background-image: url('./levels/desert/thumb_desert.jpg')">
+              <span class="start-badge">沙漠战场 · 推荐</span>
+            </div>
+            <div class="start-body">
+              <b>赤漠棱镜</b><small>SCARLET DUNES · PRISM RIFT</small>
+              <span>黄昏沙海 / 棱镜晶柱 / 残骸带 / 断裂环轨 · 6 敌坦 + 10 友军集群战术对抗</span>
+            </div>
+            <span class="start-go">进入战场 →</span>
+          </button>
+          <button class="start-card" data-start-level="trial" type="button">
+            <div class="start-thumb" style="background-image: url('./levels/desert/thumb_trial.jpg')">
+              <span class="start-badge">经典试炼场</span>
+            </div>
+            <div class="start-body">
+              <b>试炼场</b><small>TRIAL RANGE</small>
+              <span>ARK-9 原始混凝土试验场 · 近距检视可动部件 / PBR / 弹道解算</span>
+            </div>
+            <span class="start-go">进入试炼场 →</span>
+          </button>
+        </div>
+        <div class="start-foot"><span id="start-current">上次选择：赤漠棱镜</span><span>点击卡片立即部署 · 载入期间保持当前画质</span></div>
       </div>
     </div>
 
@@ -89,14 +121,14 @@
           <div class="brand-mark"><span class="bm-brk">[</span>ARK<span>-9</span><span class="bm-brk">]</span></div>
           <div class="brand-text">
             <h1>「棱镜」科幻主战坦克 <em>//</em> 战术指挥终端</h1>
-            <p>PRISM MAIN BATTLE TANK · 纯前端单机 · 引擎加力 50 km/h / 10 车友军集团冲锋 / 命中三维剖面</p>
+            <p>PRISM MAIN BATTLE TANK · 纯前端单机 · 钳形战术 AI / 全车剖切穿深 / 真实采样音效</p>
           </div>
         </div>
         <div class="top-meta">
           <span class="pill ok" id="backend-pill"><i></i><span id="val-backend">单机离线 · 本地火控</span></span>
           <button class="chip chip-level" id="level-chip" type="button" title="选择关卡 (L)"><span id="level-chip-text">关卡 · 赤漠棱镜</span></button>
           <button class="chip chip-quality" id="quality-chip" type="button" title="打开画质设置 (P)"><span id="quality-chip-text">画质 · 高</span></button>
-          <span class="chip chip-ghost">V13</span>
+          <span class="chip chip-ghost">V14</span>
           <span class="chip chip-ghost">THREE r187</span>
         </div>
       </header>
@@ -176,6 +208,7 @@
       </div>
 
       <div class="battle-strip" id="battle-strip">
+        <div class="bs-item"><span>棱镜信标</span><b id="val-cap" class="mono">0% · 待占领</b></div>
         <div class="bs-item"><span>装甲</span><b id="val-armor" class="mono">100%</b></div>
         <div class="bs-item"><span>主动防御</span><b id="val-aps" class="mono">待命</b></div>
         <div class="bs-item"><span>30mm 索敌</span><b id="val-rcws" class="mono">开</b></div>
@@ -298,7 +331,20 @@
         </div>
       </div>
 
-      <!-- 关卡选择：赤漠棱镜（沙暴 / 棱镜晶柱 / 残骸带 / 环轨）与试炼场（原试验场） -->
+      <!-- v14：占领信标 / 战局结算（坦克世界式占点胜负：我方占点或全歼敌坦获胜） -->
+    <div id="match-overlay" class="match-overlay hidden" role="dialog" aria-label="战局结算">
+      <div class="match-box">
+        <div class="match-kicker" id="match-kicker">TACTICAL OBJECTIVE COMPLETE</div>
+        <h2 id="match-title">战术胜利</h2>
+        <p id="match-sub">棱镜信标已占领。</p>
+        <div class="match-actions">
+          <button id="match-restart" class="act act-primary" type="button"><b>重新部署</b><small>ENTER</small></button>
+          <button id="match-levels" class="act" type="button"><b>切换关卡</b><small>L</small></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 关卡选择：赤漠棱镜（沙暴 / 棱镜晶柱 / 残骸带 / 环轨）与试炼场（原试验场） -->
       <div id="level-panel" class="panel level-panel hidden" role="dialog" aria-label="关卡选择">
         <div class="panel-head">
           <i class="idx">L</i><span class="dot orange"></span>选择关卡 <small>LEVEL SELECT</small>

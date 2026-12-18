@@ -13,13 +13,25 @@ import { solveFire } from './api';
 import { groundAt } from './terrain';
 import type { EnemyTanks } from './enemy_tanks';
 import type { TankLodTemplate } from './tank_lod';
+import { pointInAny } from './obstacles';
+import {
+  TacticalDirector,
+  WaypointPlanner,
+  reportContacts,
+  bindFriendlyTanks,
+  type Contact,
+  type RoleKind,
+  type TacticKind,
+  type UnitLike,
+  type Vec2,
+} from './tactical_ai';
 
 export const FRIENDLY_COUNT = 10;
 /** 冲锋速度（m/s）：22 m/s 过高，取 8.2 m/s ≈ 29.5 km/h（比敌坦 advance 0.72×6.2=4.46 m/s 更快，能形成追击态势） */
 const CHARGE_SPEED = 8.2;
 /** 锚点距最近敌坦 ≤ 该距离则停止推进（保持在敌坦 hold 圈 345 m 之外 ⇒ 170 m 时已与敌交火） */
 const STOP_DIST = 165;
-const ENEMY_LEAD = 0.8;
+const ENEMY_LEAD = 0.95;
 
 /** 楔形槽位：[横向偏移（+左, m）, 纵深偏移（+后, m）] —— 领队居中靠前，两翼展开，后续梯队跟进 */
 const SLOTS: Array<[number, number]> = [
@@ -47,6 +59,13 @@ interface FriendlyUnit {
   hits: number;
   targetId: number;
   dist: number;
+  /** 血量比例 0..1 */
+  hpFrac: number;
+  alive: boolean;
+  group: number;
+  role: RoleKind;
+  tactic: TacticKind;
+  planned: Vec2;
 }
 
 interface EnemyTrack {
@@ -81,6 +100,13 @@ export class FriendlyTanks {
   private tracks = new Map<number, EnemyTrack>();
   private lastDt = 0.016;
   private tmp = new THREE.Vector3();
+  /** 战术指挥 / 路点规划 */
+  private director: TacticalDirector;
+  private planner: WaypointPlanner;
+  /** 己方集结点（撤退重整靠拢目标） */
+  private rally: Vec2 = [0, 0];
+  /** v14 弹道调试：记录最近若干发友军炮弹的目标 / 落点 / 解算落点，便于验收定位命中率 */
+  private shotLog: Array<{ id: number; dist: number; target: [number, number, number]; muzzle: [number, number, number]; solImpact: [number, number, number]; impact: [number, number, number] | null; tof: number }> = [];
 
   constructor(scene: THREE.Scene, sourceTank: THREE.Object3D, effects: Effects, enemyTanks: EnemyTanks | null, callbacks: FriendlyCallbacks = {}, lodTemplate: TankLodTemplate | null = null) {
     this.scene = scene;
@@ -89,6 +115,9 @@ export class FriendlyTanks {
     this.enemyTanks = enemyTanks;
     this.callbacks = callbacks;
     this.lodTemplate = lodTemplate;
+    this.director = new TacticalDirector({ side: 'friendly', retreatHp: 0.25 });
+    this.planner = new WaypointPlanner();
+    bindFriendlyTanks(this);
   }
 
   private allyMaterial(old: THREE.Material): THREE.Material {
@@ -125,6 +154,8 @@ export class FriendlyTanks {
     this.anchor.set(playerPos.x + this.dirX * 40, 0, playerPos.z + this.dirZ * 40);
     this.advance = 0;
     this.charging = false;
+    this.director.reset();
+    this.rally = [playerPos.x, playerPos.z];
 
     for (let i = 0; i < FRIENDLY_COUNT; i++) {
       const [slotX, slotBack] = SLOTS[i % SLOTS.length];
@@ -164,6 +195,7 @@ export class FriendlyTanks {
       rig.aimPoint.set(px + this.dirX * 300, groundAt(px + this.dirX * 300, pz + this.dirZ * 300) + 1.2, pz + this.dirZ * 300);
       rig.syncWorld();
       this.scene.add(rig.root);
+      this.planner.reset(i);
       this.units.push({
         id: i,
         name: `友军 ${String(i + 1).padStart(2, '0')}`,
@@ -175,6 +207,12 @@ export class FriendlyTanks {
         hits: 0,
         targetId: -1,
         dist: 0,
+        hpFrac: 1,
+        alive: true,
+        group: 0,
+        role: i === 0 ? 'leader' : 'wingR',
+        tactic: 'advance',
+        planned: [px, pz],
       });
     }
   }
@@ -210,10 +248,34 @@ export class FriendlyTanks {
     }
     for (const id of Array.from(this.tracks.keys())) if (!seenIds.has(id)) this.tracks.delete(id);
 
+    // ---- 黑板：本侧友军快照上报；敌方接触目标供威胁评估选敌 ----
+    const contacts: Contact[] = enemies.map((e) => {
+      const tr = this.tracks.get(e.id);
+      return { id: e.id, x: e.pos[0], z: e.pos[2], vx: tr ? tr.vx : 0, vz: tr ? tr.vz : 0, hpFrac: 1, alive: true };
+    });
+    const ownUnits: UnitLike[] = this.units.map((u) => ({
+      id: u.id,
+      x: u.rig.pos.x,
+      z: u.rig.pos.z,
+      yaw: u.rig.yaw,
+      speed: u.rig.speed,
+      hpFrac: u.hpFrac,
+      alive: u.alive,
+      group: u.group,
+      role: u.role,
+      tactic: u.tactic,
+    }));
+    this.director.update(dt, ownUnits, contacts, [this.anchor.x, this.anchor.z]);
+    for (const o of ownUnits) {
+      const uu = this.units.find((x) => x.id === o.id);
+      if (uu) { uu.group = o.group; uu.role = o.role; uu.tactic = o.tactic; }
+    }
+    reportContacts('friendly', ownUnits.map((o) => ({ id: o.id, x: o.x, z: o.z, vx: 0, vz: 0, hpFrac: o.hpFrac, alive: o.alive })));
+
     // ---- 冲锋方向：朝敌坦群质心（转向平滑），无敌坦时沿玩家车头 ----
     let near = Infinity;
+    let cx = 0, cz = 0;
     if (enemies.length > 0) {
-      let cx = 0, cz = 0;
       for (const e of enemies) {
         cx += e.pos[0];
         cz += e.pos[2];
@@ -250,8 +312,85 @@ export class FriendlyTanks {
     for (const u of this.units) {
       const rig = u.rig;
       rig.bounds = playerTank.bounds;
-      const tx = this.anchor.x + fz * u.slotX - fx * u.slotBack;
-      const tz = this.anchor.z - fx * u.slotX - fz * u.slotBack;
+
+      // 残骸：停驶，不再索敌 / 开火
+      if (!u.alive) {
+        rig.update(dt, { throttle: 0, steer: 0, manualTurret: 0, manualElev: 0 });
+        rig.syncWorld();
+        rig.updateLod(lodCam, lodEnabled, lodZoom);
+        continue;
+      }
+
+      // 楔形 / 横队槽位基准点（相对编队锚点）
+      const slotTx = this.anchor.x + fz * u.slotX - fx * u.slotBack;
+      const slotTz = this.anchor.z - fx * u.slotX - fz * u.slotBack;
+
+      const ulike: UnitLike = {
+        id: u.id,
+        x: rig.pos.x,
+        z: rig.pos.z,
+        yaw: rig.yaw,
+        speed: rig.speed,
+        hpFrac: u.hpFrac,
+        alive: u.alive,
+        group: u.group,
+        role: u.role,
+        tactic: u.tactic,
+      };
+      const target = this.director.pickTarget(ulike, contacts, ownUnits);
+
+      // ---- 高层战术路点：楔形冲锋 / 钳形包抄 / 包围环 / 交替掩护 / 撤退重整 ----
+      let wp: Vec2;
+      const toC = Math.atan2(cx - rig.pos.x, cz - rig.pos.z);
+      switch (u.tactic) {
+        case 'pincer': {
+          const wing = u.role === 'wingL' ? -1 : 1;
+          const ang = toC + wing * 0.5;
+          const r = 200 + Math.random() * 50;
+          wp = [cx + Math.sin(ang) * r, cz + Math.cos(ang) * r];
+          break;
+        }
+        case 'encircle': {
+          const idx = ownUnits.findIndex((o) => o.id === u.id);
+          wp = this.director.encircleWaypoint(Math.max(0, idx), ownUnits.length, [cx, cz], 0.4);
+          break;
+        }
+        case 'overwatch': {
+          if (u.role === 'suppressor') {
+            wp = [rig.pos.x, rig.pos.z]; // 压制组原地火力支援
+          } else {
+            wp = [cx + Math.sin(toC) * 180, cz + Math.cos(toC) * 180]; // 跃进组推进
+          }
+          break;
+        }
+        case 'retreat': {
+          wp = this.director.retreatWaypoint(ulike, target, this.rally, groundAt);
+          break;
+        }
+        case 'regroup': {
+          wp = [slotTx, slotTz];
+          break;
+        }
+        default: {
+          wp = [slotTx, slotTz];
+        }
+      }
+
+      const allies = this.units.filter((o) => o.alive && o.id !== u.id).map((o) => ({ x: o.rig.pos.x, z: o.rig.pos.z, speed: o.rig.speed }));
+      const plan = this.planner.plan(dt, {
+        id: u.id,
+        x: rig.pos.x,
+        z: rig.pos.z,
+        yaw: rig.yaw,
+        target: wp,
+        allies,
+        blocked: (ax, az, bx, bz) => pointInAny(bx, groundAt(bx, bz) + 1.2, bz) !== null,
+        detourSide: u.role === 'wingL' ? -1 : 1,
+      });
+      const tx = plan.waypoint[0];
+      const tz = plan.waypoint[1];
+      u.planned = plan.waypoint;
+
       const dx = tx - rig.pos.x;
       const dz = tz - rig.pos.z;
       const distSlot = Math.hypot(dx, dz);
@@ -262,24 +401,19 @@ export class FriendlyTanks {
       if (this.charging && distSlot < 26) throttle = Math.max(throttle, 0.86);
       const input: DriveInput = { throttle, steer, manualTurret: 0, manualElev: 0 };
 
-      // ---- 索敌：最近存活敌坦（≤ 820 m） ----
-      let best: (typeof enemies)[number] | null = null;
-      let bd = Infinity;
-      for (const e of enemies) {
-        const d = Math.hypot(e.pos[0] - rig.pos.x, e.pos[2] - rig.pos.z);
-        if (d < bd) {
-          bd = d;
-          best = e;
-        }
-      }
+      // ---- 索敌：指挥部分威胁评估选出的存活敌坦（≤ 820 m） ----
+      let best: Contact | null = target;
+      let bd = target ? Math.hypot(target.x - rig.pos.x, target.z - rig.pos.z) : Infinity;
       let lx = 0, lz = 0, ly = 0, hasTarget = false;
       if (best && bd < 820) {
         hasTarget = true;
         const tr = this.tracks.get(best.id);
         const tof = bd / 260;
-        lx = best.pos[0] + (tr ? tr.vx * tof * ENEMY_LEAD : 0);
-        lz = best.pos[2] + (tr ? tr.vz * tof * ENEMY_LEAD : 0);
-        ly = groundAt(lx, lz) + 1.15;
+        lx = best.x + (tr ? tr.vx * tof * ENEMY_LEAD : 0);
+        lz = best.z + (tr ? tr.vz * tof * ENEMY_LEAD : 0);
+        // v14 修正：不能把炮管直接指向目标平面 —— 260 m/s 炮弹飞 300–450 m 需 1.4–1.9 s，重力下坠 10–18 m，
+        // 原先直瞄导致 108 发全部落在目标前方 10–25 m（友军 0 命中）。按真空抛物线下坠量抬高瞄准点并留 10% 阻力余量。
+        ly = groundAt(lx, lz) + 1.35 + 0.5 * 9.81 * tof * tof * 1.1;
         rig.mouseAimEnabled = false;
         rig.aimPoint.set(lx, ly, lz);
         u.targetId = best.id;
@@ -306,18 +440,59 @@ export class FriendlyTanks {
         const want = this.tmp.set(lx - m.origin.x, ly - m.origin.y, lz - m.origin.z).normalize();
         const ang = Math.acos(clamp(m.dir.dot(want), -1, 1));
         if (ang < 0.032) {
-          this.fire(u, m, bd, cameraPos);
+          this.fire(u, m, bd, cameraPos, [lx, ly, lz]);
           u.cooldown = 5.6 + Math.random() * 2.8;
         }
       }
     }
   }
 
-  private fire(u: FriendlyUnit, m: { origin: THREE.Vector3; dir: THREE.Vector3 }, dist: number, cameraPos?: THREE.Vector3): void {
+  private fire(u: FriendlyUnit, m: { origin: THREE.Vector3; dir: THREE.Vector3 }, dist: number, cameraPos?: THREE.Vector3, target?: [number, number, number]): void {
     const origin: [number, number, number] = [m.origin.x, m.origin.y, m.origin.z];
     const dir: [number, number, number] = [m.dir.x, m.dir.y, m.dir.z];
     const sol = solveFire({ origin, dir, muzzle_velocity: 260 });
     if (!sol.ok) return;
+    // v14 实战命中修复：solveFire 只算地形落点，不知道装甲目标 —— 直瞄坦克中心的炮弹会穿过坦克（不碰撞）继续飞到后方低地，
+    // 旧代码拿「后方地形落点」去 damageAt 永远判空（实测 100+ 发 0 命中）。这里沿弹道采样线段求与敌坦 AABB（6 m 包络）的首个交点，
+    // 把炮弹截断在命中处爆炸，并带 HitContext 走与玩家主炮完全相同的穿深/模块破坏结算。
+    let finalSol = sol;
+    let ctxDir: [number, number, number] = sol.dir;
+    if (this.enemyTanks && this.enemyTanks.debug) {
+      const enemies = this.enemyTanks.debug().list.filter((e) => e.state !== 'dead');
+      let bestSeg = -1, bestU = 0, bestD = 6.0;
+      for (let i = 1; i < sol.samples.length; i++) {
+        const a = sol.samples[i - 1], b = sol.samples[i];
+        const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+        const ab2 = abx * abx + aby * aby + abz * abz;
+        if (ab2 < 1e-8) continue;
+        for (const e of enemies) {
+          const ey = groundAt(e.pos[0], e.pos[2]) + 1.5;
+          let u = ((e.pos[0] - a[0]) * abx + (ey - a[1]) * aby + (e.pos[2] - a[2]) * abz) / ab2;
+          u = Math.max(0, Math.min(1, u));
+          const qx = a[0] + abx * u, qy = a[1] + aby * u, qz = a[2] + abz * u;
+          const d = Math.hypot(e.pos[0] - qx, ey - qy, e.pos[2] - qz);
+          if (d < bestD) { bestD = d; bestSeg = i; bestU = u; }
+        }
+      }
+      if (bestSeg > 0) {
+        const a = sol.samples[bestSeg - 1], b = sol.samples[bestSeg];
+        const hitP: [number, number, number] = [a[0] + (b[0] - a[0]) * bestU, a[1] + (b[1] - a[1]) * bestU, a[2] + (b[2] - a[2]) * bestU];
+        const cut = sol.samples.slice(0, bestSeg);
+        cut.push(hitP);
+        const n = sol.samples.length - 1;
+        const tFrac = ((bestSeg - 1) + bestU) / Math.max(1, n);
+        finalSol = { ...sol, samples: cut, impact: hitP, time_of_flight: Math.max(0.08, sol.time_of_flight * tFrac) };
+        // 入射方向取实际弹着段切线（含重力下坠）
+        const dl = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) || 1;
+        ctxDir = [(b[0] - a[0]) / dl, (b[1] - a[1]) / dl, (b[2] - a[2]) / dl];
+      }
+    }
+    const logEntry: { id: number; dist: number; target: [number, number, number]; muzzle: [number, number, number]; solImpact: [number, number, number]; impact: [number, number, number] | null; tof: number } = {
+      id: u.id, dist: Math.round(dist), target: target ?? [0, 0, 0], muzzle: [Math.round(origin[0]), Math.round(origin[1]), Math.round(origin[2])],
+      solImpact: [Math.round(finalSol.impact[0]), Math.round(finalSol.impact[1]), Math.round(finalSol.impact[2])], impact: null, tof: Number(finalSol.time_of_flight.toFixed(2)),
+    };
+    this.shotLog.push(logEntry);
+    if (this.shotLog.length > 24) this.shotLog.shift();
     u.rig.triggerRecoil();
     u.shots++;
     this.effects.spawnMgTracer(m.origin.clone().addScaledVector(m.dir, 0.35), m.dir, {
@@ -328,18 +503,54 @@ export class FriendlyTanks {
       flash: true,
     });
     sound.play('enemyCannon', { gain: 0.5, rate: 1.04 + Math.random() * 0.08, distance: cameraPos ? m.origin.distanceTo(cameraPos) : dist });
-    this.effects.spawnShot(sol, {
+    this.effects.spawnShot(finalSol, {
       kind: 'player',
       autoExplode: true,
       noShake: true,
       onImpact: (impact) => {
-        const r = this.enemyTanks?.damageAt(impact, 11, 44);
+        logEntry.impact = [Math.round(impact.x), Math.round(impact.y), Math.round(impact.z)];
+        // 带 HitContext：走与玩家主炮同一套 intersectTank / analyzeHit / applyHitReport（穿深、模块、跳弹、乘员伤害全部生效）
+        const r = this.enemyTanks?.damageAt(impact, 18, 50, { origin, dir: ctxDir, speed: 260 });
         if (r && r.hit) {
           u.hits++;
           this.callbacks.onHit?.({ killed: r.killed, dmg: r.dmg }, impact);
         }
       },
     });
+  }
+
+  /** 敌方炮弹 / 溅射落到友军装甲群：最近存活单车承接伤害（轻量血量模型） */
+  damageAt(pos: { x: number; y: number; z: number }, radius: number, dmg: number): { hit: boolean; killed: boolean; dmg: number } {
+    let best: FriendlyUnit | null = null;
+    let bd = Infinity;
+    for (const u of this.units) {
+      if (!u.alive) continue;
+      const d = Math.hypot(u.rig.pos.x - pos.x, u.rig.pos.z - pos.z);
+      if (d < bd) { bd = d; best = u; }
+    }
+    if (!best || bd >= radius) return { hit: false, killed: false, dmg: 0 };
+    const real = Math.max(4, dmg * (0.5 + 0.5 * (1 - bd / radius)));
+    best.hpFrac = Math.max(0, best.hpFrac - real / 100);
+    this.effects.sparkBurst(new THREE.Vector3(pos.x, Math.max(1.2, pos.y), pos.z), 0xffb060, 10);
+    let killed = false;
+    if (best.hpFrac <= 0) {
+      best.hpFrac = 0;
+      best.alive = false;
+      killed = true;
+    }
+    return { hit: true, killed, dmg: Math.round(real) };
+  }
+
+  /** 履带痕迹数据源：供主程序绘制两侧履带轨迹（id = friendly-<index>） */
+  getTrackUnits(): Array<{ id: string; root: THREE.Object3D; speed: number; yawRate: number; alive: boolean; kind: 'enemy' | 'friendly' }> {
+    return this.units.map((u, i) => ({
+      id: `friendly-${i}`,
+      root: u.rig.root,
+      speed: u.rig.speed,
+      yawRate: u.rig.yawRate,
+      alive: u.alive,
+      kind: 'friendly',
+    }));
   }
 
   /** v13：友军集群 LOD 状态统计 */
@@ -361,9 +572,11 @@ export class FriendlyTanks {
     advance: number;
     anchor: [number, number];
     dir: [number, number];
+    tactic: TacticKind;
     shots: number;
     hits: number;
-    list: Array<{ id: number; name: string; x: number; z: number; yaw: number; speed: number; targetId: number; dist: number; cooldown: number; shots: number; hits: number }>;
+    list: Array<{ id: number; name: string; x: number; z: number; yaw: number; speed: number; hpFrac: number; alive: boolean; tactic: TacticKind; group: number; role: RoleKind; targetId: number; dist: number; cooldown: number; shots: number; hits: number }>;
+    shotLog: Array<{ id: number; dist: number; target: [number, number, number]; muzzle: [number, number, number]; solImpact: [number, number, number]; impact: [number, number, number] | null; tof: number }>;
   } {
     let shots = 0, hits = 0;
     const list = this.units.map((u) => {
@@ -376,6 +589,11 @@ export class FriendlyTanks {
         z: Number(u.rig.pos.z.toFixed(1)),
         yaw: Number(u.rig.yaw.toFixed(3)),
         speed: Number(u.rig.speed.toFixed(2)),
+        hpFrac: Number(u.hpFrac.toFixed(2)),
+        alive: u.alive,
+        tactic: u.tactic,
+        group: u.group,
+        role: u.role,
         targetId: u.targetId,
         dist: Number(u.dist.toFixed(0)),
         cooldown: Number(u.cooldown.toFixed(1)),
@@ -385,14 +603,16 @@ export class FriendlyTanks {
     });
     return {
       count: this.units.length,
-      alive: this.units.length,
+      alive: this.units.filter((u) => u.alive).length,
       charging: this.charging,
       advance: Number(this.advance.toFixed(1)),
       anchor: [Number(this.anchor.x.toFixed(1)), Number(this.anchor.z.toFixed(1))],
       dir: [Number(this.dirX.toFixed(3)), Number(this.dirZ.toFixed(3))],
+      tactic: this.director.tactic,
       shots,
       hits,
       list,
+      shotLog: this.shotLog.slice(-12),
     };
   }
 }

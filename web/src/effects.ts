@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { FireSolution } from './api';
+import { groundAt } from './terrain';
 
 type V3 = THREE.Vector3;
 const V3 = THREE.Vector3;
@@ -57,6 +58,42 @@ function makePuffTexture(base: [number, number, number], size = 128): THREE.Canv
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
   }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makeScorchTexture(size = 128): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+  // 不规则炭烟斑（确定性伪随机，避免运行时分配）
+  let seed = 777;
+  const rnd = () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 18; i++) {
+    const r = size * (0.10 + 0.16 * rnd());
+    const x = size * (0.28 + 0.44 * rnd());
+    const y = size * (0.28 + 0.44 * rnd());
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(28,24,20,${0.30 + 0.28 * rnd()})`);
+    g.addColorStop(1, 'rgba(28,24,20,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // 炭黑核心 → 焦褐晕边 → 透明
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(18,15,12,0.85)');
+  g.addColorStop(0.42, 'rgba(40,30,22,0.55)');
+  g.addColorStop(0.72, 'rgba(86,58,34,0.22)');
+  g.addColorStop(1, 'rgba(86,58,34,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -222,6 +259,16 @@ interface DebrisPiece {
   life: number;
 }
 
+/** 池化地面焦痕贴花（爆炸烧蚀印记：hold 后线性淡出，超出上限回收最旧的一枚） */
+interface ScorchDecal {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  age: number;
+  hold: number;
+  life: number;
+  a0: number;
+}
+
 export interface ShotOptions {
   /** player = 橙金弹道；enemy = 赤红弹道 */
   kind?: 'player' | 'enemy';
@@ -254,6 +301,8 @@ interface ActiveShot {
   fadeAfter: number;
   autoExplode: boolean;
   onImpact?: (impact: V3) => void;
+  /** 曳光余烬发射间隔累积器（固定节拍，避免每帧分配） */
+  emberAcc: number;
 }
 
 interface MgTracer {
@@ -274,6 +323,8 @@ interface ShellSets {
 
 // 固定 3 盏点光源（原 10 盏会让所有 PBR 材质片元多跑 10 次点光源循环；3 盏足够覆盖炮口/爆炸/APS 重叠）
 const LIGHT_POOL_SIZE = 3;
+/** 同时驻留的地面焦痕贴花上限（池化；超出回收最旧） */
+const MAX_DECAL_ACTIVE = 24;
 const UP_Y = new V3(0, 1, 0);
 const Z_AXIS = new V3(0, 0, 1);
 const _dirTmp = new V3();
@@ -381,6 +432,12 @@ export class Effects {
   private debrisPool: THREE.Mesh[] = [];
   private debrisGeo = new THREE.BoxGeometry(0.028, 0.014, 0.036);
   private debrisMat = new THREE.MeshStandardMaterial({ name: 'FX_DebrisMetal', color: 0x8a7f70, metalness: 0.85, roughness: 0.42, envMapIntensity: 1.1 });
+  /** 焦痕贴花纹理（炭黑芯 + 焦褐晕边 + 不规则烟斑） */
+  private scorchTex!: THREE.CanvasTexture;
+  private decalGeo = new THREE.PlaneGeometry(1, 1);
+  /** 焦痕贴花对象池：场景中同时存在的贴花上限，超出后回收最旧一枚 */
+  private decalPool: THREE.Mesh[] = [];
+  private decals: ScorchDecal[] = [];
   private lastBlast: { E: number; t: number; R: number; mach: number; dP: number; strong: boolean; kind: string } | null = null;
   private shockRingsLegacy: FxRing[] = [];
   /** 炮弹 / 子弹 3D 模型池 */
@@ -430,6 +487,7 @@ export class Effects {
     ]);
     this.smokeTex = makePuffTexture([176, 176, 176]);
     this.dustTex = makePuffTexture([150, 126, 96]);
+    this.scorchTex = makeScorchTexture();
     this.ringTex = makeRingTexture();
     this.unitConeGeo = new THREE.ConeGeometry(0.55, 3.2, 18, 1, true);
     this.unitConeGeo.translate(0, 1.6, 0);
@@ -629,6 +687,47 @@ export class Effects {
     else b.mat.dispose();
   }
 
+  /** 生成一枚池化地面焦痕贴花（贴地形高度、随机朝向；超出 MAX_DECAL_ACTIVE 回收最旧） */
+  private acquireScorch(pos: V3, scale: number): void {
+    let entry = this.decalPool.pop();
+    if (!entry) {
+      const mat = new THREE.MeshBasicMaterial({
+        map: this.scorchTex,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -4,
+        polygonOffsetUnits: -4,
+        fog: true,
+      });
+      entry = new THREE.Mesh(this.decalGeo, mat);
+      entry.frustumCulled = false;
+    }
+    const mat = entry.material as THREE.MeshBasicMaterial;
+    const a0 = Math.min(0.9, 0.5 + 0.25 * scale);
+    mat.opacity = a0;
+    entry.position.set(pos.x, groundAt(pos.x, pos.z) + 0.03, pos.z);
+    entry.rotation.set(-Math.PI / 2, 0, Math.random() * Math.PI * 2);
+    entry.scale.setScalar((1.6 + Math.random() * 0.8) * scale);
+    entry.visible = true;
+    this.scene.add(entry);
+    this.decals.push({ mesh: entry, mat, age: 0, hold: 5 + Math.random() * 3, life: 9 + Math.random() * 4, a0 });
+    // 上限控制：超出同时驻留数量时回收最旧一枚（不向场景无限增删网格）
+    while (this.decals.length > MAX_DECAL_ACTIVE) {
+      const old = this.decals.shift()!;
+      this.scene.remove(old.mesh);
+      if (this.decalPool.length < MAX_DECAL_ACTIVE) this.decalPool.push(old.mesh);
+      else old.mat.dispose();
+    }
+  }
+
+  private releaseScorch(d: ScorchDecal): void {
+    this.scene.remove(d.mesh);
+    if (this.decalPool.length < MAX_DECAL_ACTIVE) this.decalPool.push(d.mesh);
+    else d.mat.dispose();
+  }
+
   /** 3D 碎屑爆发（炮口碎屑 / 拦截弹发射管口金属屑与燃气残渣）：真实重力抛物线 + 自旋 */
   debrisBurst(pos: V3, dir: V3, count = 10, speed = 16, spread = 0.55, colors?: [number, number][]): void {
     const d = dir.clone().normalize();
@@ -815,16 +914,15 @@ export class Effects {
       color: 0xffb060,
       blending: THREE.AdditiveBlending,
     });
-    // 拉长的焰锥（沿炮管方向，复用池化锥体）
-    this.acquireCone(pos, d);
+    const shockP = pos.clone().addScaledVector(d, 0.28);
+    // 火焰舌：内层高温射流核心（细、亮、短寿）+ 外层浓稠焰羽（宽、半透明、略膨胀）
+    this.acquireCone(shockP, d, { life: 0.10, sx: 0.42, sy: 0.22, color: 0xfff0d0, opacity: 0.85, grow: 1.6 });
+    this.acquireCone(pos, d, { life: 0.14, sx: 0.8, sy: 0.45, color: 0xffc888, opacity: 0.45, grow: 1.3 });
 
     // —— 2) 空气动力学激波（v11）：Sedov–Taylor 强激波 → 弱激波/声学衰减，逐帧由 blastSample() 解算前缘半径与超压 ——
     //    主爆源 E = 1.35 MJ（140 mm 主炮 48% 燃气势能）：强激波相仅 1.4 ms（R_t ≈ 1.22 m, Δp_t ≈ 110 kPa），
     //    随后以声速外扩、超压按 (R_t/R)^1.15 衰减；视觉不透明度 ∝ 超压比，弱到不可见时自动回收。
-    const shockP = pos.clone().addScaledVector(d, 0.28);
     this.spawnBlastFront(shockP, d, BLAST_ENERGY.muzzle, 0xfff4dc, 0.96, 'muzzle');
-    // 前向超声速燃气射流核心（马赫盘后的高温射流）：短寿命锥体，尺寸随激波解推进
-    this.acquireCone(shockP, d, { life: 0.11, sx: 0.72, sy: 0.30, color: 0xffe2b8, opacity: 0.5, grow: 1.5 });
     // 热气涡环残影（炮口烟/热燃气形成的涡环惯性外扩：R_v(t) = R0 + k·√t，半透明暖白）
     this.spawnBlastFront(shockP.clone().addScaledVector(d, 0.25), d, BLAST_ENERGY.muzzle, 0xffd9a8, 0.24, 'muzzle-vortex', { vortex: true, life: 0.46 });
 
@@ -843,9 +941,9 @@ export class Effects {
     const lingerN = this.dn(5);
     for (let i = 0; i < lingerN; i++) {
       const off = d.clone().multiplyScalar(1.0 + Math.random() * 2.6);
-      const vel = d.clone().multiplyScalar(1.4 + Math.random() * 2.4).add(new V3((Math.random() - 0.5) * 1.3, 0.25 + Math.random() * 0.55, (Math.random() - 0.5) * 1.3));
-      this.addSprite(this.smokeTex, pos.clone().add(off), 1.5, 6.6 + Math.random() * 3.2, 0.4, 0.0, 2.3 + Math.random() * 1.5, vel, {
-        color: 0x9d9b96, grav: -0.35, drag: 1.25, spin: 0.35,
+      const vel = d.clone().multiplyScalar(1.2 + Math.random() * 2.0).add(new V3((Math.random() - 0.5) * 1.2, 0.22 + Math.random() * 0.5, (Math.random() - 0.5) * 1.2));
+      this.addSprite(this.smokeTex, pos.clone().add(off), 1.7, 7.4 + Math.random() * 3.4, 0.44, 0.0, 2.8 + Math.random() * 1.8, vel, {
+        color: i % 2 === 0 ? 0x9d9b96 : 0x8a8883, grav: -0.3, drag: 1.15, spin: 0.35,
       });
     }
 
@@ -964,6 +1062,7 @@ export class Effects {
       fadeAfter: 0,
       autoExplode: opts.autoExplode ?? kind === 'player',
       onImpact: opts.onImpact,
+      emberAcc: 0,
     });
     if (!opts.noShake) this.shake = Math.max(this.shake, kind === 'enemy' ? 0.12 : 0.28);
     return id;
@@ -1070,7 +1169,7 @@ export class Effects {
     this.shake = Math.max(this.shake, 0.16);
   }
 
-  /** 金属命中火花（炮弹命中坦克装甲 / 机枪命中） */
+  /** 金属/命中火花：跳弹曳光 streak + 装甲碎屑（池化 3D）+ 落点小尘烟柱 */
   sparkBurst(pos: V3, color = 0xffc070, count = 10): void {
     const n = this.dn(count);
     for (let i = 0; i < n; i++) {
@@ -1082,75 +1181,116 @@ export class Effects {
         grav: 6,
       });
     }
+    // 装甲碎屑：池化 3D 碎块（重力 + 自旋），数量随密度缩放
+    this.debrisBurst(pos, UP_Y, Math.max(1, Math.round(n / 3)), 7, 0.6);
+    // 落点尘烟小柱（ buoyant 缓升，快速摊薄）
+    const dustN = this.dn(4);
+    for (let i = 0; i < dustN; i++) {
+      this.addSprite(this.dustTex, pos.clone().add(new V3((Math.random() - 0.5) * 0.5, 0.2, (Math.random() - 0.5) * 0.5)), 1.1, 3.6, 0.35, 0.0, 0.7 + Math.random() * 0.5,
+        new V3((Math.random() - 0.5) * 1.2, 1.4 + Math.random() * 1.6, (Math.random() - 0.5) * 1.2), {
+          color: 0xb59a78, drag: 1.4, spin: 0.3,
+        });
+    }
   }
 
-  /** 炮弹落点爆炸：闪光 + 火球 + 烟尘 + 冲击波环 + 泥土 + 地面光照 */
+  /**
+   * 炮弹落点爆炸（多阶段写实火球）：
+   * 白热核心闪光 → 亮芯橙焰 → 外焰橙红 → 滞留黑烟 → 近地沙尘柱 → 飞溅土块/金属碎屑 → 跳弹火花 →
+   * 冲击波环 + 地面焦痕贴花 + 热脉冲点光。尺寸/时长随爆炸半径 scale 缩放，全部接入池化与 fxDensity。
+   */
   explosion(pos: V3, scale = 1.0): void {
     const base = new V3(pos.x, Math.max(pos.y, 0.05), pos.z);
-    // 闪光
-    this.addSprite(this.flashTex, base.clone().add(new V3(0, 1.2, 0)), 5 * scale, 22 * scale, 1.0, 0.0, 0.22, new V3(0, 2, 0), {
-      color: 0xfff2d0,
+    const r = Math.min(1.6, Math.max(0.6, scale)); // 半径系数：同时控制尺寸与各阶段时长
+    // 1) 白热核心闪光（瞬间高温，短寿命加法辉光）
+    this.addSprite(this.flashTex, base.clone().add(new V3(0, 1.1 * r, 0)), 3.6 * r, 7.0 * r, 1.0, 0.0, 0.16 * Math.min(1.4, r), new V3(0, 1.6, 0), {
+      color: 0xfff6e2,
       blending: THREE.AdditiveBlending,
+      rot: 0,
     });
-    // 火球
-    const fireN = this.dn(5);
-    for (let i = 0; i < fireN; i++) {
-      const off = new V3((Math.random() - 0.5) * 3.2, 0.8 + Math.random() * 2.4, (Math.random() - 0.5) * 3.2).multiplyScalar(scale);
-      const vel = new V3((Math.random() - 0.5) * 3.5, 2.4 + Math.random() * 3.2, (Math.random() - 0.5) * 3.5);
-      this.addSprite(this.fireTex, base.clone().add(off), 3.2 * scale, 10.5 * scale, 0.95, 0.0, 0.42 + Math.random() * 0.22, vel, {
-        color: 0xff9a4a,
+    // 2a) 火球亮芯（橙金，较快燃尽）
+    const coreN = this.dn(2);
+    for (let i = 0; i < coreN; i++) {
+      const off = new V3((Math.random() - 0.5) * 1.6, 0.7 + Math.random() * 1.4, (Math.random() - 0.5) * 1.6).multiplyScalar(r);
+      const vel = new V3((Math.random() - 0.5) * 2.4, 2.6 + Math.random() * 2.6, (Math.random() - 0.5) * 2.4);
+      this.addSprite(this.fireTex, base.clone().add(off), 2.4 * r, 6.0 * r, 0.95, 0.0, 0.28 + Math.random() * 0.12, vel, {
+        color: 0xffb264,
+        blending: THREE.AdditiveBlending,
+        drag: 1.5,
+      });
+    }
+    // 2b) 火球外焰（橙红，膨胀 slower、持续更久）
+    const outerN = this.dn(4);
+    for (let i = 0; i < outerN; i++) {
+      const off = new V3((Math.random() - 0.5) * 3.2, 0.8 + Math.random() * 2.4, (Math.random() - 0.5) * 3.2).multiplyScalar(r);
+      const vel = new V3((Math.random() - 0.5) * 3.0, 2.2 + Math.random() * 2.8, (Math.random() - 0.5) * 3.0);
+      this.addSprite(this.fireTex, base.clone().add(off), 3.2 * r, 10.5 * r, 0.9, 0.0, 0.42 + Math.random() * 0.22, vel, {
+        color: 0xff7a2e,
         blending: THREE.AdditiveBlending,
         drag: 1.6,
       });
     }
-    // 黑烟
+    // 3) 滞留黑烟（缓升、扩散、长寿命；受光边缘偏暖）
     const smokeN = this.dn(9);
     for (let i = 0; i < smokeN; i++) {
-      const off = new V3((Math.random() - 0.5) * 5.0, 0.8 + Math.random() * 2.2, (Math.random() - 0.5) * 5.0).multiplyScalar(scale);
-      const vel = new V3((Math.random() - 0.5) * 2.6, 2.2 + Math.random() * 2.8, (Math.random() - 0.5) * 2.6);
-      this.addSprite(this.smokeTex, base.clone().add(off), 3.6 * scale, 13 * scale, 0.62, 0.0, 2.2 + Math.random() * 1.6, vel, {
-        color: 0x4b4a47,
-        grav: -0.35,
-        drag: 1.1,
+      const off = new V3((Math.random() - 0.5) * 5.0, 0.8 + Math.random() * 2.2, (Math.random() - 0.5) * 5.0).multiplyScalar(r);
+      const vel = new V3((Math.random() - 0.5) * 2.4, 2.0 + Math.random() * 2.6, (Math.random() - 0.5) * 2.4);
+      this.addSprite(this.smokeTex, base.clone().add(off), 3.6 * r, 13 * r, 0.62, 0.0, 2.4 + Math.random() * 1.8, vel, {
+        color: i % 3 === 0 ? 0x56534e : 0x3f3d3a,
+        grav: -0.32,
+        drag: 1.05,
         spin: 0.35,
       });
     }
-    // 尘土
+    // 4) 近地沙尘柱（贴地扬起、向外铺散）
     const dustN = this.dn(7);
     for (let i = 0; i < dustN; i++) {
       const a = Math.random() * Math.PI * 2;
-      const r = 1.2 + Math.random() * 1.8;
-      const off = new V3(Math.cos(a) * r, 0.3, Math.sin(a) * r).multiplyScalar(scale);
+      const r0 = 1.2 + Math.random() * 1.8;
+      const off = new V3(Math.cos(a) * r0, 0.3, Math.sin(a) * r0).multiplyScalar(r);
       const vel = new V3(Math.cos(a) * (2.4 + Math.random() * 2.6), 0.8 + Math.random() * 1.4, Math.sin(a) * (2.4 + Math.random() * 2.6));
-      this.addSprite(this.dustTex, base.clone().add(off), 2.6 * scale, 10 * scale, 0.55, 0.0, 1.8 + Math.random() * 1.0, vel, {
+      this.addSprite(this.dustTex, base.clone().add(off), 2.6 * r, 10 * r, 0.55, 0.0, 1.8 + Math.random() * 1.0, vel, {
         color: 0xb59a78,
         drag: 1.5,
         spin: 0.3,
       });
     }
-    // 冲击波环（共享单位环几何 + 池化 Mesh）
-    this.acquireRingMesh(base, 0.65, 2.0 * scale, 24 * scale);
-
-    // 地面泥土颗粒（用已预热的精灵粒子实现，避免运行时首次编译 PointsMaterial 造成卡顿）
+    // 5) 地面泥土颗粒（重力抛物线精灵，避免运行时首次编译 PointsMaterial 卡顿）
     const clods = this.dn(26);
     for (let i = 0; i < clods; i++) {
       const p0 = new V3(
-        base.x + (Math.random() - 0.5) * 1.4 * scale,
+        base.x + (Math.random() - 0.5) * 1.4 * r,
         base.y + 0.25,
-        base.z + (Math.random() - 0.5) * 1.4 * scale
+        base.z + (Math.random() - 0.5) * 1.4 * r
       );
       const a = Math.random() * Math.PI * 2;
-      const sp = (2.5 + Math.random() * 8.5) * scale;
-      const vel = new V3(Math.cos(a) * sp, (3.5 + Math.random() * 9.5) * scale, Math.sin(a) * sp);
-      this.addSprite(this.dustTex, p0, 0.42 * scale, 0.12 * scale, 0.95, 0.0, 0.75 + Math.random() * 0.55, vel, {
+      const sp = (2.5 + Math.random() * 8.5) * r;
+      const vel = new V3(Math.cos(a) * sp, (3.5 + Math.random() * 9.5) * r, Math.sin(a) * sp);
+      this.addSprite(this.dustTex, p0, 0.42 * r, 0.12 * r, 0.95, 0.0, 0.75 + Math.random() * 0.55, vel, {
         color: 0x6b5a45,
         grav: 14,
         drag: 0.35,
         spin: 1.8,
       });
     }
-
-    this.acquireLight(base.clone().add(new V3(0, 3, 0)), 0xff8a3c, 1400 * scale, 80 * scale, 0.45);
+    // 6) 3D 金属/泥土碎屑（池化碎屑，重力 + 自旋）
+    this.debrisBurst(base.clone().add(new V3(0, 0.4, 0)), UP_Y, this.dn(6), 9, 0.7);
+    // 7) 跳弹火花（高速曳光 streak，受重力回落、阻尼减速）
+    const sparkN = this.dn(10);
+    for (let i = 0; i < sparkN; i++) {
+      const dir = new V3(Math.random() - 0.5, Math.random() * 0.9, Math.random() - 0.5).normalize();
+      this.addSprite(this.glowTex, base, 0.45, 0.1, 1.0, 0.0, 0.22 + Math.random() * 0.22, dir.multiplyScalar(10 + Math.random() * 14), {
+        color: i % 3 === 0 ? 0xffd08a : 0xffa050,
+        blending: THREE.AdditiveBlending,
+        drag: 2.2,
+        grav: 5,
+      });
+    }
+    // 8) 冲击波环（共享单位环几何 + 池化 Mesh）
+    this.acquireRingMesh(base, 0.65, 2.0 * r, 24 * r);
+    // 9) 地面焦痕贴花（池化，上限 MAX_DECAL_ACTIVE）
+    this.acquireScorch(base, r);
+    // 10) 热脉冲照明（常驻光池，强度随半径缩放）
+    this.acquireLight(base.clone().add(new V3(0, 3, 0)), 0xff8a3c, 1400 * r, 80 * r, 0.45);
     this.shake = Math.max(this.shake, 0.55 * scale);
   }
 
@@ -1217,6 +1357,8 @@ export class Effects {
     this.lastBlast = null;
     for (const c of this.cones) this.releaseCone(c);
     this.cones.length = 0;
+    for (const d of this.decals) this.releaseScorch(d);
+    this.decals.length = 0;
     for (const s of this.shots) {
       this.releaseSprite(s.head);
       this.releaseShell(s.shell, s.kind);
@@ -1238,7 +1380,7 @@ export class Effects {
 
   /** 调试/验收：当前活跃特效计数与最近一发炮弹模型信息 */
   debugState(): {
-    shots: number; shells: number; shockRings: number; blasts: number; debris: number; cones: number; particles: number; mgTracers: number; bullets: number;
+    shots: number; shells: number; shockRings: number; blasts: number; debris: number; cones: number; particles: number; mgTracers: number; bullets: number; decals: number;
     lastShell: { kind: 'player' | 'enemy'; pos: [number, number, number]; dir: [number, number, number]; childCount: number } | null;
     lastBlast: { E: number; t: number; R: number; mach: number; dP: number; strong: boolean; kind: string } | null;
     stats: { lightsCreated: number; shotsSpawned: number; bursts: number; shocksSpawned: number; brakeJets: number; shellsSpawned: number; bulletsSpawned: number; debrisSpawned: number; apsLaunches: number; blastFrontsSpawned: number };
@@ -1273,6 +1415,7 @@ export class Effects {
       particles: this.particles.length,
       mgTracers: this.mgTracers.length,
       bullets: this.mgTracers.length,
+      decals: this.decals.length,
       lastShell,
       lastBlast: this.lastBlast ? { ...this.lastBlast } : null,
       stats: this.stats,
@@ -1387,6 +1530,19 @@ export class Effects {
       const s = 0.7 + c.grow * (1 - Math.pow(1 - t, 2));
       c.mesh.scale.set(c.sx * s, c.sy * s * 1.4, c.sx * s);
     }
+    // 焦痕贴花：hold 保持后线性淡出，到期回池
+    for (let i = this.decals.length - 1; i >= 0; i--) {
+      const d = this.decals[i];
+      d.age += dt;
+      const span = Math.max(0.1, d.life - d.hold);
+      const ft = (d.age - d.hold) / span;
+      if (ft >= 1) {
+        this.releaseScorch(d);
+        this.decals.splice(i, 1);
+        continue;
+      }
+      d.mat.opacity = d.a0 * (1 - Math.max(0, ft));
+    }
     // 常驻点光源池
     for (const slot of this.lightPool) {
       if (slot.life <= 0) {
@@ -1421,6 +1577,17 @@ export class Effects {
           s.shell.position.copy(pos);
           _dirTmp.copy(s.samples[i1]).sub(s.samples[i0]);
           if (_dirTmp.lengthSq() > 1e-10) s.shell.quaternion.setFromUnitVectors(Z_AXIS, _dirTmp.normalize());
+        }
+        // 曳光余烬：固定节拍在弹尾拖出衰减的高温辉光尾迹（命中/未命中都保留体积感）
+        s.emberAcc += dt;
+        if (s.emberAcc >= 0.05) {
+          s.emberAcc = 0;
+          this.addSprite(this.glowTex, pos.clone(), 0.5, 0.12, 0.55, 0.0, 0.32, _dirTmp2.copy(_dirTmp).multiplyScalar(-2), {
+            color: s.kind === 'enemy' ? 0xff8a50 : 0xffc07a,
+            blending: THREE.AdditiveBlending,
+            drag: 1.6,
+            grav: 0,
+          });
         }
         // 飞行过程中维持弹体灯光强度（life 留有余量，避免被池衰减系统熄灭）
         s.light.age = Math.min(s.light.age, s.light.life * 0.25);

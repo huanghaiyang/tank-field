@@ -2,18 +2,16 @@ import * as THREE from 'three';
 import { groundAt, surfaceAt, type SurfaceKind } from './terrain';
 
 /**
- * 履带轨迹（v11：多场景 / 多地表自适应）
+ * 履带轨迹（v14：玩家 + 全部敌军 / 友军坦克多车轨迹）
  * ---------------------------------------------------------------------------
- *  - 每条履带各维护一条环形采样带（MAX_POINTS=420，采样间距 0.32 m，单侧可保留 ~134 m 轨迹）；
- *  - 采样点由「履带接地中心世界坐标 + 车体航向」决定：左右边缘各偏 ±HALF_W·wScale，四角高度取 terrain.groundAt + Y_OFFSET，
+ *  - 每辆车维护独立的两条环形采样带（MAX_POINTS=420，采样间距 0.32 m，单侧可保留 ~134 m 轨迹）；
+ *  - 采样点由「履带接地中心世界坐标 + 车体航向」决定：左右各偏 ±TRACK_X，四角高度取 terrain.groundAt + Y_OFFSET，
  *    轨迹随沙丘起伏贴合地形（左右边缘分别取地面高度 → 压痕带随横向坡面倾斜）；
  *  - v11 地表自适应：每个采样点查询 terrain.surfaceAt(x,z) 得到地表类型（sand/gravel/hardpack/rock/concrete），
- *    按 SURFACE_PROFILES 决定压痕半宽、颜色、不透明度、Y 抬升与留痕时长：
- *      sand 深棕压痕最宽最深、留痕 30 s；gravel 砾石偏灰；hardpack 浅而窄；rock 仅淡色擦痕；concrete 黑灰胶印留痕 40 s；
- *  - 场景档案（setProfile）：'sand' 沙漠压痕贴图（深棕人字纹 + 压实高光）/ 'concrete' 试炼场胶印贴图（黑灰胎纹）——
- *    新场景只需在 adjustProfile / 贴图工厂里追加一份档案，主程序在切换关卡时调用 mark.setProfile(kind)；
- *  - 顶点色 RGBA：越老越淡（HOLD_T 后 FADE_T 线性淡出至透明，时长随地表档案变化），环形覆盖旧点；
- *  - 车体瞬移（切关卡/复位）距离 > 6 m 或调用 reset() 时清空，避免拉出跨地图的长条。
+ *    按 SURFACE_PROFILES 决定压痕半宽、颜色、不透明度、Y 抬升与留痕时长；
+ *  - v14 多单位：TrackMarks.updateUnit(id, root, speed, yawRate, kind) 为任意坦克根节点生成轨迹，
+ *    玩家用 update(dt, root, speed, yawRate)（同时推进全局时间）；敌军 / 友军按 getTrackUnits() 逐车喂入；
+ *    单位瞬移（切关卡 / 复位 / 重生）距离 > 6 m 自动断链重起，死亡或静止后旧轨迹随时间自然淡出。
  */
 
 const MAX_POINTS = 420;
@@ -21,8 +19,10 @@ const SAMPLE_DIST = 0.32;
 const TILE_LEN = 0.5;
 const MAX_AGE_CAP = 70;
 const JUMP_DIST = 6;
+const TRACK_X = 0.9;
 
 export type TrackProfile = 'sand' | 'concrete';
+export type TrackUnitKind = 'player' | 'enemy' | 'friendly';
 
 export interface SurfaceProfile {
   halfW: number;
@@ -156,6 +156,15 @@ interface SideStrip {
   indexAttr: THREE.BufferAttribute;
 }
 
+interface UnitTracks {
+  id: string;
+  kind: TrackUnitKind;
+  strips: SideStrip[];
+  emitted: number;
+  surfaces: Record<string, number>;
+  lastEmitAt: number;
+}
+
 const _c = new THREE.Vector3();
 const _f = new THREE.Vector3();
 
@@ -163,13 +172,11 @@ export class TrackMarks {
   private scene: THREE.Scene;
   private tex: Record<TrackProfile, THREE.CanvasTexture>;
   private mat: THREE.MeshBasicMaterial;
-  private strips: SideStrip[] = [];
+  private units = new Map<string, UnitTracks>();
   private time = 0;
-  private emiss: [number, number] | null = null;
   private profile: TrackProfile = 'sand';
-  /** 统计（验收用） */
+  /** 统计（验收用；emitted 为全部车辆合计） */
   stats = { emitted: 0, resets: 0 };
-  private surfaceCounts: Record<string, number> = {};
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -187,8 +194,16 @@ export class TrackMarks {
       fog: true,
       toneMapped: true,
     });
+    // 玩家车辆条带在构造时即创建（保持 v13 调试/探针的网格命名 FX_TrackMarks_L/R 与初始状态）
+    this.ensureUnit('player', 'player');
+  }
+
+  private ensureUnit(id: string, kind: TrackUnitKind): UnitTracks {
+    let u = this.units.get(id);
+    if (u) return u;
+    const strips: SideStrip[] = [];
     // 左右履带中心（车体局部 x）：与 tank.ts 的 TRACK_X=0.9 保持一致
-    for (const [key, lx] of [['L', -0.9], ['R', 0.9]] as Array<['L' | 'R', number]>) {
+    for (const [key, lx] of [['L', -TRACK_X], ['R', TRACK_X]] as Array<['L' | 'R', number]>) {
       const pos = new Float32Array(MAX_POINTS * 2 * 3);
       const col = new Float32Array(MAX_POINTS * 2 * 4);
       const uv = new Float32Array(MAX_POINTS * 2 * 2);
@@ -213,15 +228,16 @@ export class TrackMarks {
       geom.setDrawRange(0, 0);
       geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
       const mesh = new THREE.Mesh(geom, this.mat);
-      mesh.name = `FX_TrackMarks_${key}`;
+      mesh.name = id === 'player' ? `FX_TrackMarks_${key}` : `FX_TrackMarks_${id}_${key}`;
       mesh.frustumCulled = false;
       mesh.renderOrder = 2;
       mesh.matrixAutoUpdate = false;
-      scene.add(mesh);
-      this.strips.push({
-        key, lx, pos, col, uv, birth, a0, hold, fade, count: 0, head: 0, last: null, dist: 0, geom, mesh, indexAttr,
-      });
+      this.scene.add(mesh);
+      strips.push({ key, lx, pos, col, uv, birth, a0, hold, fade, count: 0, head: 0, last: null, dist: 0, geom, mesh, indexAttr });
     }
+    u = { id, kind, strips, emitted: 0, surfaces: {}, lastEmitAt: this.time };
+    this.units.set(id, u);
+    return u;
   }
 
   /**
@@ -239,62 +255,79 @@ export class TrackMarks {
     return this.profile;
   }
 
-  /** 清空全部轨迹（切关卡 / 重开战斗） */
+  /** 清空全部车辆轨迹（切关卡 / 重开战斗） */
   reset(): void {
-    for (const s of this.strips) {
-      s.count = 0;
-      s.head = 0;
-      s.last = null;
-      s.dist = 0;
-      s.geom.setDrawRange(0, 0);
-      s.indexAttr.needsUpdate = true;
+    for (const u of this.units.values()) {
+      for (const s of u.strips) {
+        s.count = 0;
+        s.head = 0;
+        s.last = null;
+        s.dist = 0;
+        s.geom.setDrawRange(0, 0);
+        s.indexAttr.needsUpdate = true;
+      }
+      u.emitted = 0;
+      u.surfaces = {};
     }
-    this.emiss = null;
-    this.surfaceCounts = {};
     this.stats.resets++;
   }
 
-  /** 每帧调用：root = 坦克根节点（已同步世界矩阵），speed m/s，yawRate rad/s */
+  /** 玩家坦克每帧调用（同时推进全局轨迹时钟并刷新全部车辆淡出）：root = 坦克根节点，speed m/s，yawRate rad/s */
   update(dt: number, root: THREE.Object3D, speed: number, yawRate: number): void {
     this.time += dt;
+    this.updateUnitInternal('player', 'player', root, speed, yawRate);
+    this.fadeAll();
+  }
+
+  /**
+   * v14：任意车辆（敌军 / 友军 / 玩家）履带轨迹。
+   * 每帧在 update(dt, playerRoot, ...) 之后对每辆存活敌我坦克调用；不推进全局时间（由 update 统一推进）。
+   */
+  updateUnit(id: string, root: THREE.Object3D, speed: number, yawRate: number, kind: TrackUnitKind = 'enemy'): void {
+    this.updateUnitInternal(id, kind, root, speed, yawRate);
+  }
+
+  private updateUnitInternal(id: string, kind: TrackUnitKind, root: THREE.Object3D, speed: number, yawRate: number): void {
+    const u = this.ensureUnit(id, kind);
+    root.updateWorldMatrix(true, false);
     const moving = Math.abs(speed) > 0.22 || Math.abs(yawRate) > 0.1;
     root.getWorldDirection(_f);
     _f.y = 0;
     if (_f.lengthSq() < 1e-6) _f.set(0, 0, 1);
     _f.normalize();
-    const rx = _f.z, rz = -_f.x; // 航向右法线（车体右侧）
-    for (const s of this.strips) {
+    const rx = -_f.z, rz = _f.x; // 航向右法线（车体右侧；与 v13 符号保持一致：-0.9→左，+0.9→右）
+    for (const s of u.strips) {
       // 履带接地中心
       _c.set(s.lx, 0.02, 0);
       root.localToWorld(_c);
       if (moving) {
         if (!s.last) {
-          this.emit(s, _c.x, _c.z, rx, rz);
+          this.emit(u, s, _c.x, _c.z, rx, rz);
         } else {
           const dx = _c.x - s.last.x;
           const dz = _c.z - s.last.z;
           const d = Math.hypot(dx, dz);
           if (d > JUMP_DIST) {
-            // 瞬移（切关卡 / 复位传送）：断开旧链，从当前位置重新起链
+            // 瞬移（切关卡 / 复位传送 / 重生）：断开旧链，从当前位置重新起链
             s.count = 0;
             s.head = 0;
             s.dist = 0;
             s.geom.setDrawRange(0, 0);
-            this.emit(s, _c.x, _c.z, rx, rz);
+            this.emit(u, s, _c.x, _c.z, rx, rz);
           } else if (d >= SAMPLE_DIST) {
             // 低帧率时沿本帧位移线段等距补点，侧向法线取本段切线方向
             const invD = 1 / d;
             const tx = dx * invD;
             const tz = dz * invD;
-            const nrx = tz;
-            const nrz = -tx;
+            const nrx = -tz;
+            const nrz = tx;
             const sx = s.last.x;
             const sz = s.last.z;
             let along = SAMPLE_DIST;
             let guard = 0;
             while (along <= d + 1e-6 && guard < 64) {
               const f = along * invD;
-              this.emit(s, sx + dx * f, sz + dz * f, nrx, nrz);
+              this.emit(u, s, sx + dx * f, sz + dz * f, nrx, nrz);
               along += SAMPLE_DIST;
               guard++;
             }
@@ -304,25 +337,30 @@ export class TrackMarks {
         s.last = null;
       }
     }
-    // 顶点色 alpha：按各点自身档案（hold/fade）随 age 淡出
+  }
+
+  /** 顶点色 alpha：按各点自身档案（hold/fade）随 age 淡出（含已停止/已被击毁单位的旧轨迹） */
+  private fadeAll(): void {
     const now = this.time;
-    for (const s of this.strips) {
-      if (s.count === 0) continue;
-      const { col, birth, a0, hold, fade, count, head } = s;
-      for (let k = 0; k < count; k++) {
-        const idx = (head - count + k + MAX_POINTS) % MAX_POINTS;
-        const age = now - birth[idx];
-        let f = age < hold[idx] ? 1 : 1 - (age - hold[idx]) / Math.max(0.5, fade[idx]);
-        if (f < 0) f = 0;
-        const b = idx * 8;
-        col[b + 3] = a0[idx] * f;
-        col[b + 7] = a0[idx] * f;
+    for (const u of this.units.values()) {
+      for (const s of u.strips) {
+        if (s.count === 0) continue;
+        const { col, birth, a0, hold, fade, count, head } = s;
+        for (let k = 0; k < count; k++) {
+          const idx = (head - count + k + MAX_POINTS) % MAX_POINTS;
+          const age = now - birth[idx];
+          let f = age < hold[idx] ? 1 : 1 - (age - hold[idx]) / Math.max(0.5, fade[idx]);
+          if (f < 0) f = 0;
+          const b = idx * 8;
+          col[b + 3] = a0[idx] * f;
+          col[b + 7] = a0[idx] * f;
+        }
+        (s.geom.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
       }
-      (s.geom.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
     }
   }
 
-  private emit(s: SideStrip, cx: number, cz: number, rx: number, rz: number): void {
+  private emit(u: UnitTracks, s: SideStrip, cx: number, cz: number, rx: number, rz: number): void {
     const i = s.head;
     s.head = (s.head + 1) % MAX_POINTS;
     if (s.count < MAX_POINTS) s.count++;
@@ -353,7 +391,9 @@ export class TrackMarks {
     s.a0[i] = prof.alpha;
     s.hold[i] = prof.hold;
     s.fade[i] = prof.fade;
-    this.surfaceCounts[surf] = (this.surfaceCounts[surf] ?? 0) + 1;
+    u.surfaces[surf] = (u.surfaces[surf] ?? 0) + 1;
+    u.emitted++;
+    u.lastEmitAt = this.time;
     // 重建索引：按时间顺序连接相邻采样点
     const idx = s.indexAttr.array as Uint32Array;
     let n = 0;
@@ -372,29 +412,42 @@ export class TrackMarks {
     }
     s.geom.setDrawRange(0, n);
     this.stats.emitted++;
-    if (!this.emiss) this.emiss = [Number(cx.toFixed(2)), Number(cz.toFixed(2))];
     void MAX_AGE_CAP;
   }
 
-  /** 验收/调试状态 */
+  /** 验收/调试状态（顶层 sides/emitted 保持玩家车 v13 语义，units 给出全部车辆明细） */
   debugState(): {
     emitted: number; resets: number; time: number; profile: string;
     surfaces: Record<string, number>;
     sides: Array<{ key: string; points: number; indices: number; last: [number, number, number] | null; lastAge: number }>;
+    unitCount: number;
+    units: Array<{ id: string; kind: string; emitted: number; points: number; indices: number; surfaces: Record<string, number> }>;
   } {
+    const sideInfo = (u: UnitTracks) => u.strips.map((s) => ({
+      key: s.key,
+      points: s.count,
+      indices: s.geom.drawRange.count,
+      last: s.last ? [Number(s.last.x.toFixed(2)), Number(s.last.y.toFixed(2)), Number(s.last.z.toFixed(2))] as [number, number, number] : null,
+      lastAge: s.count > 0 ? Number((this.time - s.birth[(s.head - 1 + MAX_POINTS) % MAX_POINTS]).toFixed(3)) : -1,
+    }));
+    const player = this.units.get('player');
+    const units = Array.from(this.units.values()).map((u) => ({
+      id: u.id,
+      kind: u.kind,
+      emitted: u.emitted,
+      points: u.strips.reduce((a, s) => a + s.count, 0),
+      indices: u.strips.reduce((a, s) => a + s.geom.drawRange.count, 0),
+      surfaces: { ...u.surfaces },
+    }));
     return {
       emitted: this.stats.emitted,
       resets: this.stats.resets,
       time: Number(this.time.toFixed(2)),
       profile: this.profile,
-      surfaces: { ...this.surfaceCounts },
-      sides: this.strips.map((s) => ({
-        key: s.key,
-        points: s.count,
-        indices: s.geom.drawRange.count,
-        last: s.last ? [Number(s.last.x.toFixed(2)), Number(s.last.y.toFixed(2)), Number(s.last.z.toFixed(2))] : null,
-        lastAge: s.count > 0 ? Number((this.time - s.birth[(s.head - 1 + MAX_POINTS) % MAX_POINTS]).toFixed(3)) : -1,
-      })),
+      surfaces: player ? { ...player.surfaces } : {},
+      sides: player ? sideInfo(player) : [],
+      unitCount: units.length,
+      units,
     };
   }
 }

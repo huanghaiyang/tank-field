@@ -64,8 +64,9 @@ export interface SoldierCallbacks {
 
 const WAVE_COUNT = 9;
 const RCWS_RANGE = 520;
-/** v13：步兵 LOD 切换距离（m）—— 比该距离远用 8.5k 三角形 LOD1，近处用 68k 三角形 LOD0（12% 迟滞防抖） */
-export const SOLDIER_LOD1_DIST = 150;
+/** v13：步兵 LOD 切换距离（m）—— 比该距离远用 8.5k 三角形 LOD1，近处用 68k 三角形 LOD0（12% 迟滞防抖）
+ *  280 m 处 1.8 m 步兵屏占高约 12 px，8,500 三角形低模剪影/姿态仍可分辨，阈值由 150 m 拉远到 280 m。 */
+export const SOLDIER_LOD1_DIST = 280;
 const SOLDIER_LOD_HYST = 0.12;
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -175,7 +176,8 @@ export class EnemySoldiers {
     this.rifle = makeRifle();
   }
 
-  /** v13 LOD：载入 Blender 减面生成的 LOD1 低模（8,500 三角形、无动画），把顶点变换到 LOD0 网格的局部绑定空间后缓存几何 */
+  /** v13 LOD：载入 Blender 减面生成的 LOD1 低模（8,500 三角形、无动画），把顶点变换到 LOD0 网格的局部绑定空间后缓存几何
+   *  面数核查：实测 lod1 GLB = 8,500 三角形（L0 = 68k），280 m 距离下足够，无需再提高阈值。 */
   setLodModel(gltfLow: GLTF): void {
     let lowMesh: THREE.SkinnedMesh | null = null;
     gltfLow.scene.traverse((o) => {
@@ -296,7 +298,7 @@ export class EnemySoldiers {
     });
     root.add(model);
 
-    // v13 LOD：LOD1 低模网格（8.5k 三角形）挂在 LOD0 网格下，绑定同一个 Skeleton；远距离时只显示低模
+    // v13 LOD：LOD1 低模网格（8.5k 三角形）挂在 LOD0 网格下，绑定同一个 Skeleton；远距离（>280 m）时只显示低模
     const lodLow: THREE.SkinnedMesh[] = [];
     if (this.lowGeo && primary && primaryMat) {
       const p = primary as THREE.SkinnedMesh;
@@ -542,7 +544,7 @@ export class EnemySoldiers {
       const dx = tankPos.x - s.pos.x;
       const dz = tankPos.z - s.pos.z;
       const dist = Math.hypot(dx, dz);
-      // v13 LOD：远距离切换 LOD1 低模（8.5k 三角形，阈值 150 m ±12% 迟滞）；低模绑定同一 Skeleton，骨骼动画照常驱动
+      // v13 LOD：远距离切换 LOD1 低模（8.5k 三角形，阈值 280 m ±12% 迟滞）；低模绑定同一 Skeleton，骨骼动画照常驱动
       if (s.lodLow.length > 0) {
         const cur = s.lodLevel;
         const beyond = cur === 0 ? dist > SOLDIER_LOD1_DIST * (1 + SOLDIER_LOD_HYST) : dist > SOLDIER_LOD1_DIST * (1 - SOLDIER_LOD_HYST);

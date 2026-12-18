@@ -1,12 +1,14 @@
 // ---------------------------------------------------------------------------
 // v13：ARK-9 坦克 LOD（细节层级）模板构建器
 //   在正式装配 TankRig 之前，从原始 GLB 场景（L0，约 36 万三角形）一次性派生两档简化几何：
-//   · LOD1「中模」（≈100–320 m / 车体约 4.5–6 万三角形）：
+//   · LOD1「中模」（≈110 m 以内车体 / 约 6–9 万三角形）：
 //       保留主装甲外壳 + 炮塔主体 + 侧裙板 + 炮管/制退器 + 雷达罩 + RCWS，
-//       剔除：148 节履带链节 → 2 条低模履带盒；14 组独立悬挂/负重轮/主动轮/诱导轮/托带轮 → 2 块侧裙盒；
-//       内部件（ARK9_INT_*）与小型细节（舱盖/灯组/栅格/天线等）全部剔除。
-//   · LOD2「远模」（> 320 m / 约 130 三角形）：车体盒 + 侧裙盒 ×2 + 履带盒 ×2 + 炮塔盒 + 炮管八棱柱
-//       —— 尺寸全部由 L0 实测包围盒驱动，保证剪影比例一致；UV 按米制重排，PBR 贴图密度与 L0 接近。
+//       并按 L0 实测轮位程序化补上简化负重轮圆柱、主动轮/诱导轮、托带轮与履带带面，
+//       中距剪影完整；剔除 148 节履带链节、内部件与小型细节（舱盖/灯组/栅格/天线等）。
+//   · LOD2「远模」（> 500 m / 约 2,000–5,000 三角形可辨识坦克）：
+//       首上/首下车体棱柱、侧裙分板、双履带带面、负重轮/主动轮/诱导轮圆柱、楔形炮塔、
+//       RCWS/舱盖小体块、12 边炮管 + 炮口制退器；尺寸全部由 L0 实测包围盒驱动，剪影比例一致；
+//       复用原 PBR 材质，UV 按米制重排，贴图密度与 L0 接近。
 //   几何全部输出在各自控制节点（ARK9_ROOT / RIG_Turret_Yaw / RIG_Gun_Pitch）的局部坐标系，
 //   因此 LOD1/LOD2 挂到这些节点下即可随炮塔旋转 / 火炮俯仰同步运动。
 //   全部实例共享同一批 BufferGeometry 与材质，TankRig(preMerged) 克隆子树时零额外几何内存。
@@ -143,6 +145,30 @@ function mergeParts(list: THREE.BufferGeometry[]): THREE.BufferGeometry | null {
   return merged;
 }
 
+/**
+ * 同挂载节点（hull / turret / gun）下按材质名合并几何：同一材质的多个部件并入一个 BufferGeometry，
+ * 尽量少出网格以压低多车同屏 draw call；不删三角形、不改材质分组、不动炮塔/火炮挂点。
+ * 合并前统一转非索引，避免索引/非索引几何混用导致 mergeGeometries 失败。
+ */
+function coalesceParts(parts: TankLodPart[], minTris = 0): TankLodPart[] {
+  const byMat = new Map<string, THREE.BufferGeometry[]>();
+  for (const p of parts) {
+    const arr = byMat.get(p.matName);
+    if (arr) arr.push(p.geometry);
+    else byMat.set(p.matName, [p.geometry]);
+  }
+  const out: TankLodPart[] = [];
+  for (const [matName, list] of byMat) {
+    const norm = list.map((g) => (g.index ? g.toNonIndexed() : g));
+    const merged = mergeParts(norm);
+    if (!merged) continue;
+    // 按合并后的材质总量判定：不足 minTris 的微型材质整体丢弃（远距不可见），避免单部件误杀
+    if (trisOf(merged) < minTris) continue;
+    out.push({ matName, geometry: merged });
+  }
+  return out;
+}
+
 /** 按米制重排 BoxGeometry 的 UV（每 tileMeters 米重复一次贴图），避免远模贴图被拉伸成一大块 */
 function retileBoxUV(g: THREE.BoxGeometry, size: THREE.Vector3, tileMeters: number): void {
   const pos = g.getAttribute('position');
@@ -168,28 +194,96 @@ function retileBoxUV(g: THREE.BoxGeometry, size: THREE.Vector3, tileMeters: numb
   }
 }
 
-function boxPart(bb: THREE.Box3, matName: string, tileMeters = 2.2): TankLodPart {
-  const size = bb.getSize(new THREE.Vector3());
-  const c = bb.getCenter(new THREE.Vector3());
-  const g = new THREE.BoxGeometry(size.x, size.y, size.z);
-  retileBoxUV(g, size, tileMeters);
-  g.translate(c.x, c.y, c.z);
-  g.computeBoundingBox();
-  g.computeBoundingSphere();
-  return { matName, geometry: g };
+/** 按米制重排圆柱 UV：侧面 u 绕周长、v 沿柱长；端盖按径向平面展开 */
+function retileCylUV(g: THREE.CylinderGeometry, circumference: number, length: number, tileMeters: number): void {
+  const uv = g.getAttribute('uv');
+  if (!uv) return;
+  const k = 1 / tileMeters;
+  for (let i = 0; i < uv.count; i++) {
+    const v = uv.getY(i);
+    uv.setXY(i, uv.getX(i) * circumference * k, v * length * k);
+  }
 }
 
-function cylPart(bb: THREE.Box3, matName: string, radialSeg = 8): TankLodPart {
-  const size = bb.getSize(new THREE.Vector3());
-  const c = bb.getCenter(new THREE.Vector3());
-  const len = size.z;
-  const r = Math.max(0.06, Math.min(size.x, size.y) * 0.5);
-  const g = new THREE.CylinderGeometry(r, r, len, radialSeg, 1, false);
-  g.rotateX(Math.PI / 2);
-  g.translate(c.x, c.y, c.z);
+function boxGeo(center: THREE.Vector3, size: THREE.Vector3, tileMeters: number): THREE.BufferGeometry {
+  const g = new THREE.BoxGeometry(size.x, size.y, size.z);
+  retileBoxUV(g, size, tileMeters);
+  g.translate(center.x, center.y, center.z);
   g.computeBoundingBox();
   g.computeBoundingSphere();
-  return { matName, geometry: g };
+  return g;
+}
+
+/** 轴向 X（车侧横向）的圆柱：负重轮 / 主动轮 / 诱导轮 / 托带轮 */
+function cylXGeo(center: THREE.Vector3, radius: number, width: number, radialSeg: number, tileMeters: number): THREE.BufferGeometry {
+  const g = new THREE.CylinderGeometry(radius, radius, width, radialSeg, 1, false);
+  g.rotateZ(Math.PI / 2);
+  retileCylUV(g, radius * 2 * Math.PI, width, tileMeters);
+  g.translate(center.x, center.y, center.z);
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+  return g;
+}
+
+/** 轴向 Y（竖直）的圆柱：RCWS 基座等 */
+function cylYGeo(center: THREE.Vector3, radius: number, height: number, radialSeg: number, tileMeters: number): THREE.BufferGeometry {
+  const g = new THREE.CylinderGeometry(radius, radius, height, radialSeg, 1, false);
+  retileCylUV(g, radius * 2 * Math.PI, height, tileMeters);
+  g.translate(center.x, center.y, center.z);
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+  return g;
+}
+
+/** 轴向 Z（炮身指向）的圆柱：炮管 / 抽气装置 / 炮口制退器 */
+function cylZGeo(center: THREE.Vector3, radius: number, length: number, radialSeg: number, tileMeters: number): THREE.BufferGeometry {
+  const g = new THREE.CylinderGeometry(radius, radius, length, radialSeg, 1, false);
+  g.rotateX(Math.PI / 2);
+  retileCylUV(g, radius * 2 * Math.PI, length, tileMeters);
+  g.translate(center.x, center.y, center.z);
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+  return g;
+}
+
+/** 沿 X 方向挤出的 YZ 剖面棱柱（首上斜装甲 / 楔形炮塔主体）；UV 按 yz 平面米制展开 */
+function prismYZGeo(profile: ReadonlyArray<readonly [number, number]>, xMin: number, xMax: number, tileMeters: number): THREE.BufferGeometry {
+  const n = profile.length;
+  const pos = new Float32Array(n * 2 * 3);
+  for (let s = 0; s < 2; s++) {
+    const x = s === 0 ? xMin : xMax;
+    for (let i = 0; i < n; i++) {
+      pos[(s * n + i) * 3] = x;
+      pos[(s * n + i) * 3 + 1] = profile[i][0];
+      pos[(s * n + i) * 3 + 2] = profile[i][1];
+    }
+  }
+  const idx: number[] = [];
+  for (let i = 1; i < n - 1; i++) {
+    idx.push(0, i, i + 1); // 左盖
+    idx.push(n, n + i + 1, n + i); // 右盖
+  }
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    idx.push(i, j, n + j); // 侧面三角形 1
+    idx.push(i, n + j, n + i); // 侧面三角形 2
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  const uv = new Float32Array(n * 2 * 2);
+  const k = 1 / tileMeters;
+  for (let s = 0; s < 2; s++) {
+    for (let i = 0; i < n; i++) {
+      uv[(s * n + i) * 2] = profile[i][1] * k;
+      uv[(s * n + i) * 2 + 1] = profile[i][0] * k;
+    }
+  }
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.computeVertexNormals();
+  g.computeBoundingSphere();
+  g.computeBoundingBox();
+  return g;
 }
 
 interface RawMesh {
@@ -228,6 +322,18 @@ function gatherMeshes(root: THREE.Object3D, exclude: THREE.Object3D | null, inv:
   return out;
 }
 
+/** 轮系规格：由 L0 实测包围盒换算（车体局部系） */
+interface WheelSpec {
+  center: THREE.Vector3;
+  radius: number;
+  width: number;
+  kind: 'road' | 'sprocket' | 'idler' | 'roller';
+  side: 'L' | 'R';
+}
+
+/** 轮系节点名匹配：ARK9_WHEEL_L_01 / ARK9_SPROCKET_R_01 / ARK9_IDLER_L / ARK9_ROLLER_R_01 */
+const WHEEL_RE = /^ARK9_(WHEEL|SPROCKET|IDLER|ROLLER)_([LR])(_\d+)?$/;
+
 /**
  * 从原始 GLB 场景（applyArk9Materials 之后、进入 TankRig 之前）构建 LOD 模板。
  * 注意：调用会执行 root.updateMatrixWorld(true)（只读，不改动节点层级）。
@@ -260,6 +366,11 @@ export function buildTankLodTemplate(rawScene: THREE.Object3D): TankLodTemplate 
     const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
     if (mat && mat.name && !materials.has(mat.name)) materials.set(mat.name, mat);
   };
+  // 收集全部 L0 网格的材质（LOD1/2 程序化件按名称回查，保证 pick 不脱靶）
+  rawScene.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (mesh.isMesh) noteMat(mesh);
+  });
 
   // ---- 2) LOD1：按保留名单抽取 → 部件局部系合并 ----
   const buildL1 = (all: RawMesh[], keep: Set<string>): { parts: TankLodPart[]; kept: number; dropped: number; box: THREE.Box3; matVotes: Map<string, number> } => {
@@ -295,7 +406,33 @@ export function buildTankLodTemplate(rawScene: THREE.Object3D): TankLodTemplate 
   const turret1 = buildL1(turretAll, KEEP_TURRET);
   const gun1 = buildL1(gunAll, KEEP_GUN);
 
-  // ---- 3) 履带盒 / 侧裙盒：由 L0 实测包围盒生成（车体局部系）----
+  // ---- 3) 轮系 / 履带带面 / 侧裙：由 L0 实测包围盒生成（车体局部系）----
+  // 轮系：同一 glTF 节点的多 primitive 子网格先按节点名合并包围盒，每侧每轮只出一个圆柱
+  const wheelBoxes = new Map<string, THREE.Box3>();
+  for (const r of hullAll) {
+    const m = WHEEL_RE.exec(r.baseName);
+    if (!m) continue;
+    let bb = wheelBoxes.get(r.baseName);
+    if (!bb) {
+      bb = new THREE.Box3();
+      wheelBoxes.set(r.baseName, bb);
+    }
+    expandBoxByMesh(bb, r.mesh.geometry, r.rel);
+  }
+  const wheels: WheelSpec[] = [...wheelBoxes.entries()].map(([name, bb]) => {
+    const m = WHEEL_RE.exec(name);
+    const center = bb.getCenter(new THREE.Vector3());
+    const size = bb.getSize(new THREE.Vector3());
+    const kind = m && m[1] === 'WHEEL' ? 'road' : m && m[1] === 'SPROCKET' ? 'sprocket' : m && m[1] === 'IDLER' ? 'idler' : 'roller';
+    return {
+      center,
+      radius: Math.max(0.08, (size.y + size.z) * 0.25),
+      width: Math.max(0.12, size.x),
+      kind,
+      side: (m ? m[2] : 'L') as 'L' | 'R',
+    };
+  });
+
   // 履带链节为 rawScene 根级节点（名前缀 ARK9_TRACK_{L,R}_NN）
   const beltBox = { L: new THREE.Box3(), R: new THREE.Box3() };
   const skirtMeshes: RawMesh[] = [];
@@ -341,6 +478,9 @@ export function buildTankLodTemplate(rawScene: THREE.Object3D): TankLodTemplate 
   }
   const rubberMat = materials.has('M_ARK9_Rubber_Track') ? 'M_ARK9_Rubber_Track' : majority(hull1.matVotes, 'M_ARK9_Metal_Structure');
   const skirtMat = majority(skirtVotes, majority(hull1.matVotes, 'M_ARK9_Armor_TitaniumGrey'));
+  const armorMat = majority(hull1.matVotes, 'M_ARK9_Armor_TitaniumGrey');
+  const turretMat = majority(turret1.matVotes, 'M_ARK9_Armor_CeramicWhite');
+  const gunMat = majority(gun1.matVotes, 'M_ARK9_Metal_Gunmetal');
 
   const skirtL = new THREE.Box3();
   const skirtR = new THREE.Box3();
@@ -358,36 +498,166 @@ export function buildTankLodTemplate(rawScene: THREE.Object3D): TankLodTemplate 
     skirtR.max.set(mid.max.x + 0.3, 1.13, mid.max.z);
   }
 
+  /** 履带带面：上支/下支两块薄板（橡胶材质），轮系圆柱从带面内外露出 */
+  function trackBandParts(side: 'L' | 'R'): TankLodPart[] {
+    const bb = side === 'L' ? beltBox.L : beltBox.R;
+    const parts: TankLodPart[] = [];
+    if (bb.isEmpty()) return parts;
+    const c = bb.getCenter(new THREE.Vector3());
+    const size = bb.getSize(new THREE.Vector3());
+    const slabH = size.y * 0.38;
+    const topC = new THREE.Vector3(c.x, bb.max.y - slabH * 0.5, c.z);
+    const botC = new THREE.Vector3(c.x, bb.min.y + slabH * 0.5, c.z);
+    parts.push({ matName: rubberMat, geometry: boxGeo(topC, new THREE.Vector3(size.x, slabH, size.z), 1.6) });
+    parts.push({ matName: rubberMat, geometry: boxGeo(botC, new THREE.Vector3(size.x, slabH, size.z), 1.6) });
+    return parts;
+  }
+
+  /** 轮系圆柱（radialSeg 按档位细化）：负重轮/主动轮/诱导轮/托带轮 */
+  function wheelParts(roadSeg: number, driveSeg: number, rollerSeg: number): TankLodPart[] {
+    const parts: TankLodPart[] = [];
+    for (const w of wheels) {
+      const seg = w.kind === 'road' ? roadSeg : w.kind === 'roller' ? rollerSeg : driveSeg;
+      const mat = w.kind === 'roller' ? armorMat : rubberMat;
+      parts.push({ matName: mat, geometry: cylXGeo(w.center, w.radius, w.width, seg, 1.4) });
+    }
+    return parts;
+  }
+
   const l1: TankLodPartSet = {
-    hull: [
-      ...hull1.parts,
-      boxPart(beltBox.L, rubberMat, 1.6),
-      boxPart(beltBox.R, rubberMat, 1.6),
-      boxPart(skirtL, skirtMat, 2.2),
-      boxPart(skirtR, skirtMat, 2.2),
-    ],
-    turret: turret1.parts,
-    gun: gun1.parts,
+    hull: coalesceParts([...hull1.parts, ...trackBandParts('L'), ...trackBandParts('R'), ...wheelParts(12, 14, 8)], 150),
+    turret: coalesceParts(turret1.parts, 150),
+    gun: coalesceParts(gun1.parts, 150),
   };
 
-  // ---- 4) LOD2：包围盒驱动的盒体/棱柱（远模）----
+  // ---- 4) LOD2：包围盒驱动的可辨识远模（车体 / 炮塔 / 火炮局部系）----
   const hullBox = hull1.box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-1.3, 0.2, -3.5), new THREE.Vector3(1.3, 1.65, 3.6)) : hull1.box;
   const turretBox = turret1.box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-1.1, 1.5, -2.3), new THREE.Vector3(1.1, 2.1, 1.9)) : turret1.box;
   const gunBox = gun1.box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-0.17, 1.7, 1.5), new THREE.Vector3(0.17, 2.05, 7.8)) : gun1.box;
-  // 炮塔盒：剔除 RCWS / 雷达罩造成的上凸尖角（取主体 bbox 的 80 分位近似：用 Core/Bustle/SideArmor 的均值高度）
-  const turretBody = turretBox.clone();
-  turretBody.max.y = Math.min(turretBox.max.y, turretBox.min.y + (turretBox.max.y - turretBox.min.y) * 0.82);
+
+  const l2Hull: TankLodPart[] = [];
+  {
+    const hc = hullBox.getCenter(new THREE.Vector3());
+    const hs = hullBox.getSize(new THREE.Vector3());
+    // 下车体盒
+    const lowerC = new THREE.Vector3(hc.x, hullBox.min.y + hs.y * 0.30, hc.z);
+    l2Hull.push({ matName: armorMat, geometry: boxGeo(lowerC, new THREE.Vector3(hs.x, hs.y * 0.6, hs.z * 0.86), 2.4) });
+    // 首上斜装甲（YZ 剖面棱柱）
+    const yTop = hullBox.min.y + hs.y * 0.62;
+    const yBot = hullBox.min.y + hs.y * 0.14;
+    const zRear = hullBox.min.z + hs.z * 0.10;
+    const zFrontTop = hullBox.max.z - hs.z * 0.12;
+    const zFront = hullBox.max.z;
+    l2Hull.push({
+      matName: armorMat,
+      geometry: prismYZGeo(
+        [
+          [yTop, zRear],
+          [yTop - 0.1, zFrontTop],
+          [yBot + 0.06, zFront],
+          [yBot, zRear],
+        ],
+        -hs.x * 0.46,
+        hs.x * 0.46,
+        2.4,
+      ),
+    });
+    // 首下/前鼻盒
+    const noseC = new THREE.Vector3(hc.x, hullBox.min.y + hs.y * 0.18, hullBox.max.z - hs.z * 0.08);
+    l2Hull.push({ matName: armorMat, geometry: boxGeo(noseC, new THREE.Vector3(hs.x * 0.85, hs.y * 0.3, hs.z * 0.18), 2.4) });
+    // 侧裙分板（每侧 3 块）
+    const skirtBoxes = [skirtL, skirtR];
+    for (const sb of skirtBoxes) {
+      if (sb.isEmpty()) continue;
+      const sc = sb.getCenter(new THREE.Vector3());
+      const ss = sb.getSize(new THREE.Vector3());
+      const panelZ = ss.z / 3;
+      for (let i = 0; i < 3; i++) {
+        const pc = new THREE.Vector3(sc.x, sc.y, sb.min.z + panelZ * (i + 0.5));
+        l2Hull.push({ matName: skirtMat, geometry: boxGeo(pc, new THREE.Vector3(ss.x, ss.y, panelZ * 0.92), 2.2) });
+      }
+    }
+    // 侧甲外挂板（每侧 2 块）
+    const armorX = skirtR.isEmpty() ? 1.6 : skirtR.max.x + 0.18;
+    for (const sx of [-1, 1]) {
+      const ac = new THREE.Vector3(sx * armorX, hullBox.min.y + hs.y * 0.45, hc.z);
+      l2Hull.push({ matName: armorMat, geometry: boxGeo(ac, new THREE.Vector3(0.36, hs.y * 0.55, hs.z * 0.55), 2.2) });
+    }
+    // 双履带带面 + 轮系圆柱
+    l2Hull.push(...trackBandParts('L'), ...trackBandParts('R'), ...wheelParts(18, 18, 12));
+  }
+
+  const l2Turret: TankLodPart[] = [];
+  {
+    const tc = turretBox.getCenter(new THREE.Vector3());
+    const ts = turretBox.getSize(new THREE.Vector3());
+    const y0 = turretBox.min.y;
+    const zRear = turretBox.min.z;
+    const zFront = turretBox.max.z;
+    // 楔形炮塔主体（前斜脸颊 + 尾舱）
+    l2Turret.push({
+      matName: turretMat,
+      geometry: prismYZGeo(
+        [
+          [y0 + ts.y * 0.55, zRear],
+          [y0 + ts.y * 0.45, zFront - ts.z * 0.18],
+          [y0 + ts.y * 0.08, zFront],
+          [y0, zRear],
+        ],
+        -ts.x * 0.46,
+        ts.x * 0.46,
+        2.4,
+      ),
+    });
+    // 两侧脸颊块
+    for (const sx of [-1, 1]) {
+      const cc = new THREE.Vector3(sx * ts.x * 0.36, tc.y + ts.y * 0.1, zFront - ts.z * 0.22);
+      l2Turret.push({ matName: turretMat, geometry: boxGeo(cc, new THREE.Vector3(ts.x * 0.2, ts.y * 0.42, ts.z * 0.34), 2.2) });
+    }
+    // 尾舱块
+    const bustleC = new THREE.Vector3(tc.x, tc.y + ts.y * 0.05, zRear + ts.z * 0.15);
+    l2Turret.push({ matName: turretMat, geometry: boxGeo(bustleC, new THREE.Vector3(ts.x * 0.86, ts.y * 0.5, ts.z * 0.3), 2.2) });
+    // 顶装甲盒
+    const roofC = new THREE.Vector3(tc.x, y0 + ts.y * 0.48, tc.z);
+    l2Turret.push({ matName: turretMat, geometry: boxGeo(roofC, new THREE.Vector3(ts.x * 0.7, ts.y * 0.12, ts.z * 0.7), 2.2) });
+    // RCWS 基座 + 本体 + 机枪管
+    const rcwsBase = new THREE.Vector3(tc.x + ts.x * 0.12, y0 + ts.y * 0.56, tc.z - ts.z * 0.1);
+    l2Turret.push({ matName: armorMat, geometry: cylYGeo(rcwsBase, 0.14, 0.16, 10, 1.6) });
+    const rcwsBody = new THREE.Vector3(rcwsBase.x, rcwsBase.y + 0.1, rcwsBase.z + 0.04);
+    l2Turret.push({ matName: turretMat, geometry: boxGeo(rcwsBody, new THREE.Vector3(0.4, 0.16, 0.34), 1.8) });
+    const rcwsGun = new THREE.Vector3(rcwsBody.x, rcwsBody.y + 0.02, rcwsBody.z + 0.42);
+    l2Turret.push({ matName: gunMat, geometry: cylZGeo(rcwsGun, 0.05, 0.7, 8, 1.4) });
+    // 舱盖小体块
+    const hatchC = new THREE.Vector3(tc.x - ts.x * 0.2, y0 + ts.y * 0.55, tc.z + ts.z * 0.08);
+    l2Turret.push({ matName: turretMat, geometry: boxGeo(hatchC, new THREE.Vector3(0.34, 0.08, 0.28), 1.8) });
+  }
+
+  const l2Gun: TankLodPart[] = [];
+  {
+    const gc = gunBox.getCenter(new THREE.Vector3());
+    const gs = gunBox.getSize(new THREE.Vector3());
+    const zMin = gunBox.min.z;
+    const zMax = gunBox.max.z;
+    // 炮盾块
+    const mantletC = new THREE.Vector3(gc.x, gc.y, zMin + gs.z * 0.12);
+    l2Gun.push({ matName: gunMat, geometry: boxGeo(mantletC, new THREE.Vector3(0.34, 0.34, gs.z * 0.22), 1.8) });
+    // 12 边炮管
+    const barrelR = Math.max(0.06, Math.min(gs.x, gs.y) * 0.35);
+    const barrelC = new THREE.Vector3(gc.x, gc.y, (zMin + zMax) * 0.5 + gs.z * 0.05);
+    l2Gun.push({ matName: gunMat, geometry: cylZGeo(barrelC, barrelR, gs.z * 0.78, 12, 1.6) });
+    // 抽气装置
+    const evacC = new THREE.Vector3(gc.x, gc.y, zMin + gs.z * 0.35);
+    l2Gun.push({ matName: gunMat, geometry: cylZGeo(evacC, barrelR * 1.35, gs.z * 0.1, 10, 1.6) });
+    // 炮口制退器
+    const brakeC = new THREE.Vector3(gc.x, gc.y, zMax - gs.z * 0.05);
+    l2Gun.push({ matName: gunMat, geometry: cylZGeo(brakeC, barrelR * 1.5, gs.z * 0.1, 10, 1.6) });
+    l2Gun.push({ matName: gunMat, geometry: boxGeo(brakeC, new THREE.Vector3(barrelR * 2.6, barrelR * 1.1, gs.z * 0.1), 1.6) });
+  }
 
   const l2: TankLodPartSet = {
-    hull: [
-      boxPart(hullBox, majority(hull1.matVotes, 'M_ARK9_Armor_TitaniumGrey'), 2.4),
-      boxPart(skirtL, skirtMat, 2.4),
-      boxPart(skirtR, skirtMat, 2.4),
-      boxPart(beltBox.L, rubberMat, 1.8),
-      boxPart(beltBox.R, rubberMat, 1.8),
-    ],
-    turret: [boxPart(turretBody, majority(turret1.matVotes, 'M_ARK9_Armor_CeramicWhite'), 2.4)],
-    gun: [cylPart(gunBox, majority(gun1.matVotes, 'M_ARK9_Metal_Gunmetal'), 8)],
+    hull: coalesceParts(l2Hull),
+    turret: coalesceParts(l2Turret),
+    gun: coalesceParts(l2Gun),
   };
 
   // ---- 5) 统计 ----

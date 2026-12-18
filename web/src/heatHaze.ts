@@ -43,22 +43,31 @@ export const HeatHazeShader = {
       float mask = smoothstep(1.0, 0.08, d);
       // 主要影响源点上方（屏幕 y 向上为正）
       mask *= smoothstep(-0.35, 0.2, delta.y);
+      // 屏幕四边衰减：避免扰动覆盖 HUD / UI 区域
+      vec2 edge = smoothstep(0.0, 0.08, vUv) * smoothstep(1.0, 0.92, vUv);
+      mask *= edge.x * edge.y;
       mask *= uStrength;
       if (mask > 0.002) {
-        vec2 flowUv = vec2(vUv.x * 26.0 * uAspect, vUv.y * 18.0 + uTime * 2.9);
+        // 三 Octave 值噪声 + 上升平流，气流更自然；横向摆动含低频分量
+        vec2 flowUv = vec2(vUv.x * 26.0 * uAspect, vUv.y * 18.0 - uTime * 2.9);
         float n1 = noise(flowUv);
         float n2 = noise(flowUv * 1.65 + vec2(4.2, -uTime * 3.3));
         float n3 = noise(flowUv * 2.7 + vec2(-uTime * 1.1, 8.7));
-        vec2 wobble = vec2(sin(uTime * 11.0 + vUv.y * 44.0) * 0.18, 0.0);
-        vec2 offset = (vec2(n1 - 0.5 + wobble.x, (n2 - 0.5) * 0.55 + (n3 - 0.5) * 0.25)) * 0.016 * mask;
+        vec2 wobble = vec2(
+          sin(uTime * 11.0 + vUv.y * 44.0) * 0.18,
+          sin(uTime * 7.3 + vUv.x * 30.0) * 0.10
+        );
+        vec2 offset = (vec2(n1 - 0.5, (n2 - 0.5) * 0.55 + (n3 - 0.5) * 0.25) + wobble) * 0.015 * mask;
+        // 热空气略向上抬升采样位置
+        offset.y += 0.004 * mask * n2;
         vec3 col = texture2D(tDiffuse, vUv + offset).rgb;
-        // 轻微色散：红/蓝通道沿扰动方向错开
-        vec2 disp = offset * 1.9;
+        // 轻微色散：红/蓝通道沿扰动方向错开（强度下调，减少画面撕裂感）
+        vec2 disp = offset * 1.5;
         float r = texture2D(tDiffuse, vUv + disp).r;
         float b = texture2D(tDiffuse, vUv - disp).b;
-        col = mix(col, vec3(r, col.g, b), 0.45 * mask);
+        col = mix(col, vec3(r, col.g, b), 0.3 * mask);
         // 热源底部微暖色透亮
-        col += vec3(1.0, 0.42, 0.14) * 0.055 * mask * (0.45 + 0.55 * n1);
+        col += vec3(1.0, 0.42, 0.14) * 0.045 * mask * (0.45 + 0.55 * n1);
         gl_FragColor = vec4(col, 1.0);
       } else {
         gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0);

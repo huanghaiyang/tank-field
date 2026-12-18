@@ -1,4 +1,12 @@
-/** 程序化 WebAudio 音效系统：全部声音在本地合成（无外部音频文件），首次用户手势解锁。 */
+/**
+ * 音效系统：运行时通过 fetch + decodeAudioData 从本地 public/audio 加载真实开源录音素材。
+ *
+ * - 保留原有公开 API：play / unlock / setMuted / toggleMute / setEnvironment /
+ *   updateEngine / updateEnv / debugState；字段名与返回结构保持不变。
+ * - 引擎 / 履带 / 风沙为循环样本，音量、pitch、滤波随车速 / 加力 / 环境调节。
+ * - 重复播放的一次性音效叠加随机 rate 抖动，避免机械感。
+ * - 浏览器不支持、资源加载失败或解码失败时静默降级，不向主循环抛错。
+ */
 
 export type SoundName =
   | 'cannon'
@@ -27,163 +35,238 @@ interface PlayOpts {
   distance?: number;
 }
 
-function mulberry(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+/** 循环类内部音效（不属于 SoundName） */
+type LoopName = 'engine' | 'track' | 'wind';
+
+interface AssetEntry {
+  file: string;
+  kind: 'oneshot' | 'loop';
+  sourcePage: string;
+  url: string;
+  author: string;
+  license: string;
+  note: string;
 }
 
-function makeBuffer(ctx: AudioContext, seconds: number, fn: (t: number, sr: number, rnd: () => number) => number): AudioBuffer {
-  const sr = ctx.sampleRate;
-  const n = Math.max(1, Math.floor(seconds * sr));
-  const buf = ctx.createBuffer(1, n, sr);
-  const data = buf.getChannelData(0);
-  const rnd = mulberry(0x51f15e + n);
-  for (let i = 0; i < n; i++) {
-    const t = i / sr;
-    data[i] = Math.max(-1, Math.min(1, fn(t, sr, rnd)));
+interface AssetInfo {
+  file: string;
+  bytes: number;
+  sourcePage: string;
+  sourceUrl: string;
+  author: string;
+  license: string;
+  kind: 'oneshot' | 'loop';
+  loaded: boolean;
+  duration: number;
+  peak: number;
+  note: string;
+}
+
+/** 本地素材清单：文件名相对 public/audio；来源页 / 直链 / 作者 / 许可证与 CREDITS.md 一致。 */
+const ASSETS: Record<SoundName | LoopName, AssetEntry> = {
+  cannon: {
+    file: 'cannon.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/boom-pack-1',
+    url: 'https://opengameart.org/sites/default/files/boom_pack.zip',
+    author: 'dklon',
+    license: 'CC-BY 3.0',
+    note: 'Tank main cannon muzzle blast; extracted from Boom Pack 1 zip.',
+  },
+  explosion: {
+    file: 'explosion.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/big-low-frequency-explosion-boom',
+    url: 'https://opengameart.org/sites/default/files/hjm-big_explosion_3.wav',
+    author: 'Hansjörg Malthaner (Varkalandar)',
+    license: 'CC-BY 4.0 / CC-BY 3.0',
+    note: 'Big low-frequency explosion boom.',
+  },
+  mg: {
+    file: 'mg.mp3',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/light-machine-gun',
+    url: 'https://opengameart.org/sites/default/files/lmg_fire01.mp3',
+    author: 'KuraiWolf',
+    license: 'CC-BY 4.0',
+    note: 'Light machine gun fire.',
+  },
+  aps: {
+    file: 'aps.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/quick-zap',
+    url: 'https://opengameart.org/sites/default/files/quick_zap.wav',
+    author: 'dklon',
+    license: 'CC-BY 3.0',
+    note: 'APS intercept zap / fragmentation flash.',
+  },
+  enemyCannon: {
+    file: 'enemyCannon.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/muffled-distant-explosion',
+    url: 'https://opengameart.org/sites/default/files/NenadSimic%20-%20Muffled%20Distant%20Explosion.wav',
+    author: 'Nenad Simic',
+    license: 'CC0 1.0',
+    note: 'Distant muffled enemy cannon blast.',
+  },
+  rifle: {
+    file: 'rifle.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/futuristic-sniper-rifle',
+    url: 'https://opengameart.org/sites/default/files/Futuristic%20Sniper%20Rifle%20Single%20Shot.wav',
+    author: 'Michael Klier',
+    license: 'CC-BY-SA 3.0',
+    note: 'Rifle single shot.',
+  },
+  metalHit: {
+    file: 'metalHit.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/metal-impact-sounds',
+    url: 'https://opengameart.org/sites/default/files/clink2.wav',
+    author: 'Brian MacIntosh (BMacZero)',
+    license: 'CC0 1.0',
+    note: 'Metal clink / armor impact.',
+  },
+  reload: {
+    file: 'reload.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/equipment-clicks-ii',
+    url: 'https://opengameart.org/sites/default/files/equipmentclicks.wav',
+    author: 'LFA (LFA Crux)',
+    license: 'CC0 1.0',
+    note: 'Reload / equipment clicks.',
+  },
+  deploy: {
+    file: 'deploy.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/air-whoosh',
+    url: 'https://opengameart.org/sites/default/files/whoosh2_0.wav',
+    author: 'pyranostudios',
+    license: 'CC0 1.0',
+    note: 'Deployment air whoosh.',
+  },
+  droneLaunch: {
+    file: 'droneLaunch.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/various-sound-effects-0',
+    url: 'https://opengameart.org/sites/default/files/pop.wav',
+    author: 'Julie Damsgaard (Spring Spring / Spring Enterprises)',
+    license: 'CC0 1.0',
+    note: 'Drone catapult gas pop.',
+  },
+  droneFly: {
+    file: 'droneFly.mp3',
+    kind: 'loop',
+    sourcePage: 'https://opengameart.org/content/helicopter-sounds',
+    url: 'https://opengameart.org/sites/default/files/helicopter_0.mp3',
+    author: 'aquinn',
+    license: 'CC0 1.0',
+    note: 'Drone / rotorcraft cruise loop.',
+  },
+  apsLaunch: {
+    file: 'apsLaunch.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/various-sound-effects-0',
+    url: 'https://opengameart.org/sites/default/files/snd_throw1.wav',
+    author: 'Julie Damsgaard (Spring Spring / Spring Enterprises)',
+    license: 'CC0 1.0',
+    note: 'APS launcher projectile throw whoosh.',
+  },
+  echo: {
+    file: 'echo.mp3',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/sonar-ping',
+    url: 'https://opengameart.org/sites/default/files/sonar_ping_0.mp3',
+    author: 'Spiceman',
+    license: 'CC0 1.0',
+    note: 'Drone echo sonar ping.',
+  },
+  blinker: {
+    file: 'blinker.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/metal-click',
+    url: 'https://opengameart.org/sites/default/files/Metal%20Click.wav',
+    author: 'Mobeyee Sounds',
+    license: 'CC-BY 4.0',
+    note: 'Turn-signal relay click.',
+  },
+  droneDown: {
+    file: 'droneDown.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/metal-impact-sounds',
+    url: 'https://opengameart.org/sites/default/files/thud2.wav',
+    author: 'Brian MacIntosh (BMacZero)',
+    license: 'CC0 1.0',
+    note: 'Drone downed impact thud.',
+  },
+  ui: {
+    file: 'ui.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/menu-selection-click',
+    url: 'https://opengameart.org/sites/default/files/Menu%20Selection%20Click.wav',
+    author: 'Nenad Simic',
+    license: 'CC-BY 3.0',
+    note: 'UI menu selection click.',
+  },
+  alarm: {
+    file: 'alarm.wav',
+    kind: 'oneshot',
+    sourcePage: 'https://opengameart.org/content/alarm-0',
+    url: 'https://opengameart.org/sites/default/files/Alarm.wav',
+    author: 'Macro',
+    license: 'CC-BY 3.0',
+    note: 'Alarm siren.',
+  },
+  engine: {
+    file: 'engine.wav',
+    kind: 'loop',
+    sourcePage: 'https://opengameart.org/content/engine-loop-heavy-vehicletank',
+    url: 'https://opengameart.org/sites/default/files/engine_heavy_loop_0.wav',
+    author: 'Nayckron',
+    license: 'CC-BY 3.0 (also GPL 3.0)',
+    note: 'Heavy vehicle / tank engine loop.',
+  },
+  track: {
+    file: 'track.wav',
+    kind: 'loop',
+    sourcePage: 'https://opengameart.org/content/steam-boiler-sound-loop',
+    url: 'https://opengameart.org/sites/default/files/generator_loop.wav',
+    author: 'bart',
+    license: 'CC0 1.0',
+    note: 'Industrial generator loop used for tank tread clatter.',
+  },
+  wind: {
+    file: 'wind.ogg',
+    kind: 'loop',
+    sourcePage: 'https://opengameart.org/content/wind-loop',
+    url: 'https://opengameart.org/sites/default/files/wind-01_0.ogg',
+    author: 'Jonathan Shaw (InspectorJ)',
+    license: 'CC-BY 3.0',
+    note: 'Desert wind / gust ambient loop.',
+  },
+};
+
+type AssetName = SoundName | LoopName;
+
+function bufferPeak(buf: AudioBuffer): number {
+  let peak = 0;
+  for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+    const data = buf.getChannelData(ch);
+    for (let i = 0; i < data.length; i++) {
+      const a = Math.abs(data[i]);
+      if (a > peak) peak = a;
+    }
   }
-  return buf;
-}
-
-function buildBuffers(ctx: AudioContext): Record<SoundName, AudioBuffer> {
-  const cannon = makeBuffer(ctx, 1.15, (t, _sr, rnd) => {
-    const crack = (rnd() * 2 - 1) * Math.exp(-t * 42) * 0.95;
-    const boom = Math.sin(2 * Math.PI * (58 * Math.exp(-t * 2.2) + 26) * t) * Math.exp(-t * 3.4) * 0.85;
-    // 低频隆隆（一阶低通噪声）
-    const rumbleNoise = (rnd() * 2 - 1) * Math.exp(-t * 3.1);
-    return (crack + boom + rumbleNoise * 0.55) * 0.95;
-  });
-
-  const explosion = makeBuffer(ctx, 2.0, (t, _sr, rnd) => {
-    const n = rnd() * 2 - 1;
-    const sub = Math.sin(2 * Math.PI * (46 * Math.exp(-t * 1.4) + 22) * t) * Math.exp(-t * 1.9) * 0.8;
-    const body = n * Math.exp(-t * 2.3) * 0.7;
-    const crack = (rnd() * 2 - 1) * Math.exp(-t * 22) * 0.9;
-    const debris = t > 0.18 ? (rnd() * 2 - 1) * 0.12 * Math.exp(-(t - 0.18) * 2.6) * (rnd() > 0.82 ? 1 : 0.15) : 0;
-    return (sub + body + crack + debris) * 0.9;
-  });
-
-  const mg = makeBuffer(ctx, 0.13, (t, _sr, rnd) => {
-    const click = (rnd() * 2 - 1) * Math.exp(-t * 70) * 0.9;
-    const thump = Math.sin(2 * Math.PI * 150 * t) * Math.exp(-t * 38) * 0.75;
-    return (click + thump) * 0.85;
-  });
-
-  const aps = makeBuffer(ctx, 0.55, (t, _sr, rnd) => {
-    // 电磁脉冲 + 拦截弹破片爆闪
-    const zap = Math.sin(2 * Math.PI * (1900 * Math.exp(-t * 7) + 240) * t) * Math.exp(-t * 10) * 0.55;
-    const pop1 = (rnd() * 2 - 1) * Math.exp(-t * 55) * 0.95;
-    const pop2 = t > 0.055 ? (rnd() * 2 - 1) * Math.exp(-(t - 0.055) * 46) * 0.75 : 0;
-    const whoosh = (rnd() * 2 - 1) * Math.exp(-t * 6) * 0.35;
-    return (zap + pop1 + pop2 + whoosh) * 0.9;
-  });
-
-  const enemyCannon = makeBuffer(ctx, 1.0, (t, _sr, rnd) => {
-    const crack = (rnd() * 2 - 1) * Math.exp(-t * 36) * 0.7;
-    const boom = Math.sin(2 * Math.PI * (50 * Math.exp(-t * 2) + 22) * t) * Math.exp(-t * 3.0) * 0.8;
-    const body = (rnd() * 2 - 1) * Math.exp(-t * 2.6) * 0.45;
-    return (crack + boom + body) * 0.85;
-  });
-
-  const rifle = makeBuffer(ctx, 0.18, (t, _sr, rnd) => {
-    const click = (rnd() * 2 - 1) * Math.exp(-t * 90) * 0.85;
-    const thump = Math.sin(2 * Math.PI * 210 * t) * Math.exp(-t * 48) * 0.6;
-    return (click + thump) * 0.8;
-  });
-
-  const metalHit = makeBuffer(ctx, 0.32, (t, _sr, rnd) => {
-    const ping =
-      Math.sin(2 * Math.PI * 840 * t) * 0.5 +
-      Math.sin(2 * Math.PI * 1370 * t) * 0.35 +
-      Math.sin(2 * Math.PI * 2260 * t) * 0.22;
-    const click = (rnd() * 2 - 1) * Math.exp(-t * 95) * 0.8;
-    return (ping * Math.exp(-t * 16) + click) * 0.7;
-  });
-
-  const reload = makeBuffer(ctx, 0.7, (t, _sr, rnd) => {
-    const c1 = t < 0.12 ? (rnd() * 2 - 1) * Math.exp(-t * 60) * 0.8 : 0;
-    const c2 = t > 0.34 ? (rnd() * 2 - 1) * Math.exp(-(t - 0.34) * 50) * 0.85 : 0;
-    const servo = Math.sin(2 * Math.PI * (140 + 120 * t) * t) * 0.18 * (t > 0.08 && t < 0.42 ? 1 : 0);
-    return (c1 + c2 + servo) * 0.75;
-  });
-
-  const deploy = makeBuffer(ctx, 0.5, (t) => {
-    const f = 190 + 260 * t;
-    const env = Math.min(1, t / 0.04) * Math.exp(-t * 3.2);
-    return Math.sin(2 * Math.PI * f * t) * env * 0.32 + Math.sin(2 * Math.PI * f * 2.01 * t) * env * 0.12;
-  });
-
-  // 无人机气动弹射：气爆闷响 + 高压气嘶鸣 + 电机升调启动
-  const droneLaunch = makeBuffer(ctx, 0.95, (t, _sr, rnd) => {
-    const pop = Math.sin(2 * Math.PI * (118 * Math.exp(-t * 6) + 52) * t) * Math.exp(-t * 13) * 0.85;
-    const hiss = (rnd() * 2 - 1) * Math.exp(-t * 4.2) * (t < 0.5 ? 0.55 : 0.12);
-    const f = 300 + 1450 * Math.min(1, t / 0.62);
-    const spin = Math.sin(2 * Math.PI * f * t + 0.6 * Math.sin(2 * Math.PI * 30 * t)) * Math.min(1, t / 0.05) * Math.exp(-Math.max(0, t - 0.45) * 3.2) * 0.3;
-    return (pop + hiss + spin) * 0.85;
-  });
-
-  // 无人机巡航：双转子电机啸叫 + 桨叶拍击
-  const droneFly = makeBuffer(ctx, 2.2, (t, _sr, rnd) => {
-    const rotor =
-      Math.sin(2 * Math.PI * (168 + 10 * Math.sin(2 * Math.PI * 0.6 * t)) * t) * 0.26 +
-      Math.sin(2 * Math.PI * (336 + 22 * Math.sin(2 * Math.PI * 0.6 * t + 0.4)) * t) * 0.12;
-    const buzz = (rnd() * 2 - 1) * 0.22 * (0.55 + 0.45 * Math.sin(2 * Math.PI * 13 * t));
-    const env = Math.min(1, t / 0.25) * Math.min(1, (2.2 - t) / 0.4);
-    return (rotor + buzz) * env * 0.8;
-  });
-
-  // v11 APS 电磁弹射发射：电磁线圈“咔嗒”+ 高压气嘶鸣 + 弹丸出管的呼啸
-  const apsLaunch = makeBuffer(ctx, 0.42, (t, _sr, rnd) => {
-    const clack = t < 0.03 ? Math.sin(2 * Math.PI * 1400 * t) * Math.exp(-t * 180) * 0.7 : 0;
-    const pop = Math.sin(2 * Math.PI * (160 * Math.exp(-t * 9) + 70) * t) * Math.exp(-t * 26) * 0.85;
-    const hiss = (rnd() * 2 - 1) * Math.exp(-t * 11) * 0.5;
-    // 出管呼啸：频率快速下扫的带 噪声
-    const wf = 1300 * Math.exp(-t * 6) + 300;
-    const whoosh = Math.sin(2 * Math.PI * wf * t + (rnd() - 0.5) * 0.6) * Math.exp(-t * 9) * 0.28;
-    return (clack + pop + hiss + whoosh) * 0.9;
-  });
-
-  // 无人机 Echo 声呐脉冲：可听化提示音（下扫正弦 + 长混响尾）
-  const echo = makeBuffer(ctx, 1.1, (t) => {
-    const f = 1180 * Math.exp(-t * 1.9) + 320;
-    const ping = Math.sin(2 * Math.PI * f * t) * Math.exp(-t * 3.2) * 0.6;
-    const ping2 = t > 0.22 ? Math.sin(2 * Math.PI * (f * 0.985) * (t - 0.22)) * Math.exp(-(t - 0.22) * 5.5) * 0.24 : 0;
-    return (ping + ping2) * 0.85;
-  });
-
-  // 转向灯继电器：短促“嗒”声
-  const blinker = makeBuffer(ctx, 0.05, (t, _sr, rnd) =>
-    (Math.sin(2 * Math.PI * 920 * t) * 0.5 + (rnd() * 2 - 1) * Math.exp(-t * 260) * 0.5) * Math.exp(-t * 150) * 0.8
-  );
-
-  // 无人机被击落：断裂 + 下坠啸叫 + 撞击闷响
-  const droneDown = makeBuffer(ctx, 0.85, (t, _sr, rnd) => {
-    const hit = (rnd() * 2 - 1) * Math.exp(-t * 42) * 0.9;
-    const zip = Math.sin(2 * Math.PI * (900 * Math.exp(-t * 3.2) + 90) * t) * Math.exp(-t * 5) * 0.35;
-    const thud = t > 0.28 ? Math.sin(2 * Math.PI * 68 * (t - 0.28)) * Math.exp(-(t - 0.28) * 16) * 0.75 : 0;
-    return (hit + zip + thud) * 0.85;
-  });
-
-  const ui = makeBuffer(ctx, 0.06, (t, _sr, rnd) => (rnd() * 2 - 1) * Math.exp(-t * 120) * 0.5);
-
-  const alarm = makeBuffer(ctx, 0.6, (t) => {
-    const f = t < 0.28 ? 720 : 540;
-    const env = Math.min(1, t / 0.02) * Math.exp(-(t % 0.3) * 2.2);
-    return Math.sign(Math.sin(2 * Math.PI * f * t)) * env * 0.16;
-  });
-
-  return { cannon, explosion, mg, aps, enemyCannon, rifle, metalHit, reload, deploy, droneLaunch, droneFly, apsLaunch, echo, blinker, droneDown, ui, alarm };
+  return peak;
 }
 
 class SoundSystem {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
-  private buffers: Record<SoundName, AudioBuffer> | null = null;
+  private buffers: Partial<Record<AssetName, AudioBuffer>> = {};
+  private stats: Record<string, { bytes: number; duration: number; peak: number; loaded: boolean }> = {};
+  private assetsStarted = false;
+
   private engineSrc: AudioBufferSourceNode | null = null;
   private engineGain: GainNode | null = null;
   private engineFilter: BiquadFilterNode | null = null;
@@ -193,6 +276,7 @@ class SoundSystem {
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private environment: 'trial' | 'desert' = 'trial';
+
   muted = false;
   unlocked = false;
   plays = 0;
@@ -201,15 +285,16 @@ class SoundSystem {
   private ensure(): boolean {
     if (this.ctx) return true;
     try {
-      const AC: typeof AudioContext | undefined = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AC: typeof AudioContext | undefined =
+        window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AC) return false;
       const ctx = new AC();
       this.ctx = ctx;
       this.master = ctx.createGain();
       this.master.gain.value = this.muted ? 0 : 0.85;
       this.master.connect(ctx.destination);
-      this.buffers = buildBuffers(ctx);
-      this.startLoops();
+      this.buffers = {};
+      this.startAssetLoad();
       return true;
     } catch {
       this.ctx = null;
@@ -220,8 +305,8 @@ class SoundSystem {
   /** 首次指针/键盘手势时调用（浏览器自动播放策略） */
   unlock(): void {
     if (!this.ensure()) return;
-    const ctx = this.ctx!;
-    if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+    const ctx = this.ctx;
+    if (ctx && ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
     this.unlocked = true;
   }
 
@@ -237,71 +322,95 @@ class SoundSystem {
     return this.muted;
   }
 
+  private startAssetLoad(): void {
+    if (this.assetsStarted) return;
+    this.assetsStarted = true;
+    void this.loadAssets();
+  }
+
+  private async loadAssets(): Promise<void> {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const entries = Object.entries(ASSETS) as [AssetName, AssetEntry][];
+    await Promise.all(
+      entries.map(async ([name, entry]) => {
+        try {
+          // 相对文档 baseURI 解析，兼容 /toy 等子路径挂载
+          const url = new URL('audio/' + entry.file, document.baseURI).href;
+          const resp = await fetch(url, { credentials: 'omit' });
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          const arr = await resp.arrayBuffer();
+          // decodeAudioData 会转移/分离 ArrayBuffer，先在解码前记录字节数供 assetInfo() 验收
+          const bytes = arr.byteLength;
+          const buf = await ctx.decodeAudioData(arr);
+          this.buffers[name] = buf;
+          this.stats[name] = { bytes, duration: buf.duration, peak: bufferPeak(buf), loaded: true };
+        } catch {
+          this.stats[name] = { bytes: 0, duration: 0, peak: 0, loaded: false };
+        }
+      }),
+    );
+    this.startLoops();
+  }
+
   private startLoops(): void {
     const ctx = this.ctx;
     if (!ctx || !this.master) return;
+
     // 发动机低频循环
-    const eng = makeBuffer(ctx, 2.4, (t) => {
-      const f = 34 + 6 * Math.sin(2 * Math.PI * 0.42 * t);
-      const hum = Math.sin(2 * Math.PI * f * t) * 0.5 + Math.sin(2 * Math.PI * f * 2.02 * t) * 0.2 + Math.sin(2 * Math.PI * f * 3.1 * t) * 0.08;
-      const turb = Math.sin(2 * Math.PI * 410 * t + Math.sin(2 * Math.PI * 0.7 * t) * 2) * 0.05;
-      return (hum + turb) * 0.6;
-    });
-    const src = ctx.createBufferSource();
-    src.buffer = eng;
-    src.loop = true;
-    const flt = ctx.createBiquadFilter();
-    flt.type = 'lowpass';
-    flt.frequency.value = 260;
-    const g = ctx.createGain();
-    g.gain.value = 0.05;
-    src.connect(flt).connect(g).connect(this.master);
-    src.start();
-    this.engineSrc = src;
-    this.engineGain = g;
-    this.engineFilter = flt;
+    const eng = this.buffers.engine;
+    if (eng) {
+      const src = ctx.createBufferSource();
+      src.buffer = eng;
+      src.loop = true;
+      const flt = ctx.createBiquadFilter();
+      flt.type = 'lowpass';
+      flt.frequency.value = 260;
+      const g = ctx.createGain();
+      g.gain.value = 0.05;
+      src.connect(flt).connect(g).connect(this.master);
+      src.start();
+      this.engineSrc = src;
+      this.engineGain = g;
+      this.engineFilter = flt;
+    }
 
     // 履带金属质感循环
-    const trk = makeBuffer(ctx, 1.2, (t, _sr, rnd) => {
-      const beat = Math.sin(2 * Math.PI * (16 / 1.2) * t) > 0.55 ? 1 : 0.12;
-      const n = rnd() * 2 - 1;
-      return n * beat * 0.45 + Math.sin(2 * Math.PI * 88 * t) * beat * 0.12;
-    });
-    const tsrc = ctx.createBufferSource();
-    tsrc.buffer = trk;
-    tsrc.loop = true;
-    const tflt = ctx.createBiquadFilter();
-    tflt.type = 'bandpass';
-    tflt.frequency.value = 520;
-    tflt.Q.value = 0.8;
-    const tg = ctx.createGain();
-    tg.gain.value = 0;
-    tsrc.connect(tflt).connect(tg).connect(this.master);
-    tsrc.start();
-    this.trackSrc = tsrc;
-    this.trackGain = tg;
+    const trk = this.buffers.track;
+    if (trk) {
+      const src = ctx.createBufferSource();
+      src.buffer = trk;
+      src.loop = true;
+      const flt = ctx.createBiquadFilter();
+      flt.type = 'bandpass';
+      flt.frequency.value = 520;
+      flt.Q.value = 0.8;
+      const g = ctx.createGain();
+      g.gain.value = 0;
+      src.connect(flt).connect(g).connect(this.master);
+      src.start();
+      this.trackSrc = src;
+      this.trackGain = g;
+    }
 
     // 沙漠风沙循环：低频阵风包络 + 带通噪声（仅在沙漠关卡启用）
-    const wind = makeBuffer(ctx, 4.0, (t, _sr, rnd) => {
-      const n = rnd() * 2 - 1;
-      const gust = 0.55 + 0.3 * Math.sin(2 * Math.PI * t / 4.0) + 0.15 * Math.sin(2 * Math.PI * t / 1.33 + 1.1);
-      const body = Math.sin(2 * Math.PI * (72 + 18 * Math.sin(2 * Math.PI * t / 2.0)) * t) * 0.35;
-      return (n * 0.62 + body) * gust;
-    });
-    const wsrc = ctx.createBufferSource();
-    wsrc.buffer = wind;
-    wsrc.loop = true;
-    const wflt = ctx.createBiquadFilter();
-    wflt.type = 'bandpass';
-    wflt.frequency.value = 340;
-    wflt.Q.value = 0.55;
-    const wg = ctx.createGain();
-    wg.gain.value = this.environment === 'desert' ? 0.085 : 0;
-    wsrc.connect(wflt).connect(wg).connect(this.master);
-    wsrc.start();
-    this.windSrc = wsrc;
-    this.windGain = wg;
-    this.windFilter = wflt;
+    const wnd = this.buffers.wind;
+    if (wnd) {
+      const src = ctx.createBufferSource();
+      src.buffer = wnd;
+      src.loop = true;
+      const flt = ctx.createBiquadFilter();
+      flt.type = 'bandpass';
+      flt.frequency.value = 340;
+      flt.Q.value = 0.55;
+      const g = ctx.createGain();
+      g.gain.value = this.environment === 'desert' ? 0.085 : 0;
+      src.connect(flt).connect(g).connect(this.master);
+      src.start();
+      this.windSrc = src;
+      this.windGain = g;
+      this.windFilter = flt;
+    }
   }
 
   /** 切换环境风声（trial 静音 / desert 风沙声） */
@@ -323,7 +432,7 @@ class SoundSystem {
     void dt;
   }
 
-  /** 每帧更新发动机/履带音量（speed m/s，throttle -1..1，v12：boost = Shift 引擎加力 → 涡轮升频/升压至 50 km/h） */
+  /** 每帧更新发动机/履带音量（speed m/s，steering，throttle -1..1，boost = Shift 引擎加力） */
   updateEngine(speed: number, steering: number, throttle: number, boost = false): void {
     if (!this.ctx || !this.engineGain || !this.master) return;
     const now = this.ctx.currentTime;
@@ -341,17 +450,21 @@ class SoundSystem {
   }
 
   play(name: SoundName, opts: PlayOpts = {}): void {
-    if (!this.ensure() || !this.ctx || !this.buffers || !this.master) return;
+    if (!this.ensure() || !this.ctx || !this.master) return;
     const ctx = this.ctx;
     if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+    const buf = this.buffers[name];
+    if (!buf) return;
     const dist = opts.distance ?? 0;
     let g = (opts.gain ?? 1) / (1 + dist / 55);
     if (g < 0.008) return;
     g = Math.min(1.5, g);
     try {
       const src = ctx.createBufferSource();
-      src.buffer = this.buffers[name];
-      src.playbackRate.value = Math.max(0.3, Math.min(2.5, opts.rate ?? 1));
+      src.buffer = buf;
+      // 随机 rate 抖动（±3%），配合外部 rate 避免连续播放过于机械
+      const jitter = 1 + (Math.random() * 0.06 - 0.03);
+      src.playbackRate.value = Math.max(0.3, Math.min(2.5, (opts.rate ?? 1) * jitter));
       const gain = ctx.createGain();
       gain.gain.value = g;
       if (typeof ctx.createStereoPanner === 'function' && opts.pan) {
@@ -381,6 +494,28 @@ class SoundSystem {
       wind: this.windGain ? Number(this.windGain.gain.value.toFixed(3)) : 0,
       environment: this.environment,
     };
+  }
+
+  /** 验收用：返回每个素材的文件、字节数、来源 URL、作者、许可证、时长与峰值。 */
+  assetInfo(): Record<string, AssetInfo> {
+    const out: Record<string, AssetInfo> = {};
+    for (const [name, entry] of Object.entries(ASSETS)) {
+      const s = this.stats[name];
+      out[name] = {
+        file: entry.file,
+        bytes: s?.bytes ?? 0,
+        sourcePage: entry.sourcePage,
+        sourceUrl: entry.url,
+        author: entry.author,
+        license: entry.license,
+        kind: entry.kind,
+        loaded: !!s?.loaded,
+        duration: s?.duration ?? 0,
+        peak: s?.peak ?? 0,
+        note: entry.note,
+      };
+    }
+    return out;
   }
 }
 

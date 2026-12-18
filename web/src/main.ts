@@ -61,8 +61,8 @@ const MOUSE_YAW_LIMIT = (135 * Math.PI) / 180;
 const MOUSE_ELEV_UP = (22 * Math.PI) / 180;
 const MOUSE_ELEV_DOWN = (8 * Math.PI) / 180;
 const AIM_MAX_RANGE = 3100;
-// 默认视角：位于车体后方（左侧 2.6 m、高 3.6 m、后 11.5 m）—— 进入场景即从车后向前看
-const CAM_BEHIND_OFFSET = new THREE.Vector3(2.6, 3.6, -11.5);
+// 默认视角（v14）：位于车体正后方（水平偏移严格为 0，保证坦克主体始终落在屏幕水平正中间）
+const CAM_BEHIND_OFFSET = new THREE.Vector3(0, 3.8, -11.5);
 const CAM_TARGET_Y = 1.35;
 // v13：鼠标手势 —— 右键按住 = 炮长镜（相机切到炮塔上方瞄准位，沿炮管直线前方放大视野，滚轮 2–12× 调倍率）；
 // 左键 / 中键按住拖动 = 绕车旋转视角；未开镜时滚轮 = 轨道拉近/推远
@@ -574,6 +574,48 @@ const desertLevel = new DesertLevel();
 scene.add(desertLevel.group);
 
 // ---------------------------------------------------------------------------
+// v14：坦克世界式占点目标 —— 「棱镜信标」占领圈（敌我坦克进入圈内争夺控制权）
+// ---------------------------------------------------------------------------
+const CAP_Z = 150;
+const CAP_R = 26;
+const CAP_RATE = 3.4; // 单人占领 100% 所需约 29.4 s
+type CapState = 'neutral' | 'capturing' | 'contested' | 'enemy' | 'secured';
+let capProgress = 0;
+let capState: CapState = 'neutral';
+let capAllyIn = 0;
+let capEnemyIn = 0;
+let matchState: 'playing' | 'victory' | 'defeat' = 'playing';
+let playerDisabledCount = 0;
+const capGroup = new THREE.Group();
+capGroup.name = 'CAP_PrismBeacon';
+const capRingMat = new THREE.MeshBasicMaterial({ color: 0x5fe0ff, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
+const capRing = new THREE.Mesh(new THREE.RingGeometry(CAP_R - 0.9, CAP_R, 96), capRingMat);
+capRing.rotation.x = -Math.PI / 2;
+capRing.renderOrder = 3;
+const capPulseMat = new THREE.MeshBasicMaterial({ color: 0x5fe0ff, transparent: true, opacity: 0.38, side: THREE.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5 });
+const capPulse = new THREE.Mesh(new THREE.RingGeometry(CAP_R * 0.72 - 0.35, CAP_R * 0.72, 72), capPulseMat);
+capPulse.rotation.x = -Math.PI / 2;
+capPulse.renderOrder = 3;
+const capBeamMat = new THREE.MeshBasicMaterial({ color: 0x5fe0ff, transparent: true, opacity: 0.2, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+const capBeam = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 52, 16, 1, true), capBeamMat);
+capBeam.renderOrder = 4;
+const capDome = new THREE.Mesh(
+  new THREE.SphereGeometry(0.9, 16, 12),
+  new THREE.MeshBasicMaterial({ color: 0x9ff2ff, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+capGroup.add(capRing, capPulse, capBeam, capDome);
+scene.add(capGroup);
+function placeObjectiveVisual(): void {
+  const gy = groundAt(0, CAP_Z);
+  capGroup.position.set(0, gy, CAP_Z);
+  capRing.position.y = 0.14;
+  capPulse.position.y = 0.16;
+  capBeam.position.y = 26;
+  capDome.position.y = 1.2;
+  capGroup.visible = true;
+}
+
+// ---------------------------------------------------------------------------
 // 运行时状态（tank / effects 在模型加载后赋值）
 // ---------------------------------------------------------------------------
 let tank: TankRig | null = null;
@@ -909,6 +951,23 @@ const mmTanks: MinimapFrame['tanks'] = [];
 const mmDrones: MinimapFrame['drones'] = [];
 const mmInterceptors: MinimapFrame['interceptors'] = [];
 const mmThreats: MinimapFrame['threats'] = [];
+const _f = new THREE.Vector3();
+function updateAllTrackMarks(dt: number): void {
+  if (!trackMarks || !tank) return;
+  // v14：玩家 + 全部敌军 / 友军坦克的履带痕迹（每辆车独立环形采样带，死亡车辆旧痕自然淡出）
+  trackMarks.update(dt, tank.root, tank.speed, tank.yawRate);
+  if (enemyTanks) {
+    for (const u of enemyTanks.getTrackUnits()) {
+      if (u.alive) trackMarks.updateUnit(u.id, u.root, u.speed, u.yawRate, u.kind);
+    }
+  }
+  if (friendlyTanks) {
+    for (const u of friendlyTanks.getTrackUnits()) {
+      if (u.alive) trackMarks.updateUnit(u.id, u.root, u.speed, u.yawRate, u.kind);
+    }
+  }
+}
+
 function updateMinimap(dtMm: number): void {
   if (!minimap || !tank) return;
   mmAcc += dtMm;
@@ -949,7 +1008,7 @@ function updateMinimap(dtMm: number): void {
   // v12：友军装甲群（青绿方块，恒显示）
   const mmFriendlies: MinimapFrame['friendlies'] = [];
   if (friendlyTanks) {
-    for (const f of friendlyTanks.debug().list) mmFriendlies.push({ id: f.id, x: f.x, z: f.z, alive: true });
+    for (const f of friendlyTanks.debug().list) mmFriendlies.push({ id: f.id, x: f.x, z: f.z, alive: f.alive });
   }
   const frame: MinimapFrame = {
     time: gameTime,
@@ -995,8 +1054,15 @@ let pointerMoved = false;
 let viewDragging = false;
 let freeCamera = false; // 调试/截图用：冻结跟随相机，由 setView 直接控制
 let simFrozen = false; // 调试/截图用：冻结模拟步进，仅渲染当前画面
+let preGameGate = false; // v14：开局选关遮罩显示中（模拟冻结、输入屏蔽，直到玩家点选关卡）
 let aimDirty = true; // 鼠标/视角变化时置真，立即重解瞄准
 let aimAccum = 0; // 瞄准解算节流（静止时 30 Hz）
+// v14 炮长镜鼠标随动瞄准：累计指针位移（px），在帧内按当前视场角换算成炮塔方位 / 火炮仰角增量
+let scopeAimDx = 0;
+let scopeAimDy = 0;
+let scopeAimLastX = NaN;
+let scopeAimLastY = NaN;
+const SCOPE_MOUSE_GAIN = 1.0; // 1 px 位移 = 1 px 对应的视场角（×4 时约 0.013°/px，×12 时约 0.0044°/px）
 let fireSeq = 0;
 
 let ammo = 24;
@@ -1284,7 +1350,24 @@ function setScopeHeld(on: boolean): void {
       scopeOrbitTarget.copy(controls.target);
       scopeOrbitQuat.copy(camera.quaternion);
     }
-    showToast(`炮长镜 ×${scopeZoom.toFixed(0)} · 沿炮管直线前方视野放大（滚轮 2–12× 调倍率 · 松开右键退出）`, 1700);
+    // v14：镜内鼠标随动瞄准 —— 以当前炮管实际指向为起点，避免入镜瞬间炮口跳动
+    if (tank) {
+      tank.mouseAimEnabled = true;
+      tank.mouseAimYaw = tank.turretYawAngle;
+      tank.mouseAimElev = tank.elev;
+      aimOverride = false;
+    }
+    scopeAimDx = 0;
+    scopeAimDy = 0;
+    scopeAimLastX = NaN;
+    scopeAimLastY = NaN;
+    showToast(`炮长镜 ×${scopeZoom.toFixed(0)} · 移动鼠标随动瞄准（滚轮 2–12× 调倍率 · 松开右键退出）`, 1800);
+  } else {
+    // 退出镜：以当前鼠标位置重新解算瞄准，回到指哪打哪
+    aimDirty = true;
+    aimAccum = 1;
+    scopeAimDx = 0;
+    scopeAimDy = 0;
   }
   // 炮长镜期间禁用 OrbitControls（避免它按轨道模型改写相机位姿 / 拦截滚轮）
   try { controls.enabled = !on; } catch { /* ignore */ }
@@ -1400,6 +1483,11 @@ function updateHud(): void {
   $('val-ammo').textContent = reloading ? '装填中…' : `${ammo} / 24`;
 
   // 战场态势条
+  const capEl = $('val-cap');
+  if (capEl) {
+    capEl.textContent = `${Math.round(capProgress)}% · ${CAP_LABEL[capState]}`;
+    setClass(capEl, capState === 'secured' || capState === 'capturing' ? 'ok' : capState === 'enemy' ? 'bad' : capState === 'contested' ? 'warn' : 'none');
+  }
   const armorEl = $('val-armor');
   armorEl.textContent = `${Math.max(0, Math.round(playerArmor))}%`;
   setClass(armorEl, playerArmor > 60 ? 'ok' : playerArmor > 30 ? 'warn' : 'bad');
@@ -1523,8 +1611,14 @@ function damagePlayer(dmg: number, from: THREE.Vector3, impactPos?: Vec3): void 
   armorLastHitAt = gameTime;
   if (playerArmor <= 0) {
     disabledTimer = 2.6;
-    showToast('装甲崩溃 · 车辆瘫痪 — 应急修复中…', 2400);
-    sound.play('alarm', { gain: 0.8 });
+    playerDisabledCount++;
+    if (playerDisabledCount >= 3) {
+      showToast('装甲第三次崩溃 · 防线失守', 2600);
+      finishMatch(false, `玩家坦克三度瘫痪 · 棱镜信标防线失守（击毁敌坦 ${enemyTanks?.debug().kills ?? 0}）`);
+    } else {
+      showToast(`装甲崩溃 · 车辆瘫痪 — 应急修复中…（${playerDisabledCount}/3）`, 2400);
+      sound.play('alarm', { gain: 0.8 });
+    }
   } else if (dmg >= 5) {
     showToast(`敌弹命中 · 装甲 −${dmg.toFixed(0)}%`, 1000);
   }
@@ -1836,6 +1930,19 @@ function clampCameraAboveTerrain(): void {
   if (camera.position.y < gy + 1.15) camera.position.y = gy + 1.15;
 }
 
+/** v14：坦克主体水平居中约束 —— 轨道目标 X/Z 严格锁定车体中心，任何阻尼/平移残差同步补偿到相机，确保车体投影恒在屏幕水平中点 */
+function enforceTankHorizontalCenter(): void {
+  if (!tank) return;
+  const ex = tank.root.position.x - controls.target.x;
+  const ez = tank.root.position.z - controls.target.z;
+  if (ex * ex + ez * ez > 1e-12) {
+    controls.target.x += ex;
+    controls.target.z += ez;
+    camera.position.x += ex;
+    camera.position.z += ez;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 关卡选择：赤漠棱镜（默认）/ 试炼场
 // ---------------------------------------------------------------------------
@@ -1876,6 +1983,7 @@ function updateLevelUI(): void {
   });
 }
 function toggleLevelPanel(force?: boolean): void {
+  if (preGameGate) return; // 开局选关遮罩未关闭时不允许再叠一层关卡面板
   const panel = $('level-panel');
   const shouldOpen = force ?? panel.classList.contains('hidden');
   panel.classList.toggle('hidden', !shouldOpen);
@@ -1885,6 +1993,39 @@ function toggleLevelPanel(force?: boolean): void {
   } else {
     (document.activeElement as HTMLElement | null)?.blur?.();
   }
+}
+
+// ---- v14：进入游戏前的选关遮罩 ----
+const startScreenEl = $('start-screen');
+function updateStartScreen(): void {
+  const cur = $('start-current');
+  if (cur) cur.textContent = `上次选择：${LEVEL_META[currentLevel].name}`;
+  document.querySelectorAll<HTMLButtonElement>('.start-card').forEach((card) => {
+    const id = card.dataset.startLevel as LevelId;
+    card.disabled = id === 'desert' && !desertAvailable;
+    card.classList.toggle('picked', id === currentLevel);
+  });
+}
+/** 玩家在开局选关界面点选关卡：切换/重置战场并进入游戏 */
+function enterGameFromStart(id: LevelId): void {
+  if (id === 'desert' && !desertAvailable) return;
+  currentLevel = id;
+  try { window.localStorage.setItem(LEVEL_STORAGE_KEY, id); } catch { /* ignore */ }
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set('level', id);
+    window.history.replaceState(null, '', u.toString());
+  } catch { /* ignore */ }
+  applyLevelEnvironment(id);
+  if (tank) resetBattleForLevel();
+  updateLevelUI();
+  startScreenEl.classList.add('hidden');
+  preGameGate = false;
+  aimDirty = true;
+  aimAccum = 1;
+  showToast(`已进入 ${LEVEL_META[id].name} · ${LEVEL_META[id].en}`, 1900);
+  sound.play('ui', { gain: 0.7 });
+  updateHud();
 }
 function applyLevelEnvironment(id: LevelId): void {
   const desert = id === 'desert' && desertAvailable;
@@ -1908,7 +2049,94 @@ function applyLevelEnvironment(id: LevelId): void {
       ? { xMin: -(DESERT_FLAT.xMax - 18), xMax: DESERT_FLAT.xMax - 18, zMin: DESERT_FLAT.zMin + 18, zMax: DESERT_FLAT.zMax - 18 }
       : null;
   }
+  placeObjectiveVisual();
   updateLevelUI();
+}
+
+// ---- v14：棱镜信标占点 / 战局结算 ----
+const CAP_LABEL: Record<CapState, string> = { neutral: '待占领', capturing: '占领中', contested: '争夺中', enemy: '敌军占领', secured: '已占领' };
+function resetObjective(): void {
+  capProgress = 0;
+  capState = 'neutral';
+  capAllyIn = 0;
+  capEnemyIn = 0;
+  matchState = 'playing';
+  playerDisabledCount = 0;
+  $('match-overlay').classList.add('hidden');
+  $('match-overlay').classList.remove('defeat');
+  updateCapVisual(0);
+}
+function finishMatch(win: boolean, sub: string): void {
+  if (matchState !== 'playing') return;
+  matchState = win ? 'victory' : 'defeat';
+  const ov = $('match-overlay');
+  ov.classList.remove('hidden');
+  ov.classList.toggle('defeat', !win);
+  $('match-kicker').textContent = win ? 'TACTICAL OBJECTIVE COMPLETE' : 'ARMOR BATTALION LOST';
+  $('match-title').textContent = win ? '战术胜利' : '战局失利';
+  $('match-sub').textContent = sub;
+  sound.play(win ? 'ui' : 'alarm', { gain: 0.9 });
+  updateHud();
+}
+function updateCapVisual(t: number): void {
+  let col = 0x5fe0ff;
+  if (capState === 'capturing' || capState === 'secured') col = 0x58f2a8;
+  else if (capState === 'contested') col = 0xffb347;
+  else if (capState === 'enemy') col = 0xff5648;
+  capRingMat.color.setHex(col);
+  capPulseMat.color.setHex(col);
+  capBeamMat.color.setHex(col);
+  const pulseK = 0.72 + 0.28 * Math.sin(t * 2.4);
+  capPulse.scale.setScalar(pulseK);
+  capPulseMat.opacity = 0.22 + 0.26 * pulseK;
+  // 相机贴近/进入信标圈时淡出光柱与光核，避免近距离遮挡坦克视野（保留地面占领环）
+  const camD = Math.hypot(camera.position.x, camera.position.z - CAP_Z);
+  const beamFade = Math.max(0, Math.min(1, (camD - 16) / 26));
+  capBeamMat.opacity = (0.12 + 0.12 * Math.sin(t * 1.7) + (matchState === 'playing' ? 0.04 : 0.12)) * beamFade;
+  capBeam.visible = beamFade > 0.02;
+  capDome.visible = beamFade > 0.02;
+  capDome.scale.setScalar(0.82 + 0.22 * Math.sin(t * 3.1));
+  capDome.rotation.y = t * 0.9;
+  capGroup.visible = !preGameGate && matchState !== 'defeat';
+}
+function updateObjective(dt: number): void {
+  if (!tank) return;
+  const tx = tank.root.position.x, tz = tank.root.position.z;
+  let ally = Math.hypot(tx, tz - CAP_Z) < CAP_R ? 1 : 0;
+  let enemy = 0;
+  if (friendlyTanks) {
+    for (const f of friendlyTanks.debug().list) {
+      if (f.alive && Math.hypot(f.x, f.z - CAP_Z) < CAP_R) ally++;
+    }
+  }
+  if (enemyTanks) {
+    for (const e of enemyTanks.debug().list) {
+      if (e.state !== 'dead' && Math.hypot(e.pos[0], e.pos[2] - CAP_Z) < CAP_R) enemy++;
+    }
+  }
+  capAllyIn = ally;
+  capEnemyIn = enemy;
+  if (matchState !== 'playing' || dt <= 0) return;
+  if (ally > 0 && enemy === 0) {
+    capState = 'capturing';
+    capProgress = Math.min(100, capProgress + CAP_RATE * dt * (1 + 0.2 * Math.min(3, ally - 1)));
+  } else if (enemy > 0 && ally === 0) {
+    capState = 'enemy';
+    capProgress = Math.max(0, capProgress - CAP_RATE * 0.8 * dt * (1 + 0.15 * Math.min(3, enemy - 1)));
+  } else if (ally > 0 && enemy > 0) {
+    capState = 'contested';
+  } else {
+    capState = 'neutral';
+  }
+  if (capProgress >= 100) {
+    capState = 'secured';
+    finishMatch(true, `棱镜信标已占领 · 友军装甲群控制战场（击毁敌坦 ${enemyTanks?.debug().kills ?? 0}）`);
+    return;
+  }
+  if (enemyTanks) {
+    const alive = enemyTanks.debug().alive;
+    if (alive === 0) finishMatch(true, `敌军装甲集群全歼 · 棱镜信标战线肃清（击毁敌坦 ${enemyTanks.debug().kills}）`);
+  }
 }
 function resetBattleForLevel(): void {
   if (!tank) return;
@@ -1952,6 +2180,8 @@ function resetBattleForLevel(): void {
   lastHitReport = null;
   lastShotCtx = null;
   setScopeHeld(false);
+  placeObjectiveVisual();
+  resetObjective();
   soldiers?.spawnWave(tank.pos, tank.yaw);
   // v11：新部署的敌坦 / 步兵沿用当前「光照」档的阴影设置
   if (quality.lighting >= 2) {
@@ -2005,6 +2235,21 @@ document.querySelectorAll<HTMLButtonElement>('.level-card').forEach((card) => {
     toggleLevelPanel(false);
   });
 });
+document.querySelectorAll<HTMLButtonElement>('.start-card').forEach((card) => {
+  card.addEventListener('click', () => {
+    const id = card.dataset.startLevel as LevelId;
+    card.blur();
+    if (preGameGate) enterGameFromStart(id);
+  });
+});
+$('match-restart')?.addEventListener('click', () => {
+  resetBattleForLevel();
+  showToast('重新部署完成 · 棱镜信标待占领', 1400);
+});
+$('match-levels')?.addEventListener('click', () => {
+  $('match-overlay').classList.add('hidden');
+  toggleLevelPanel(true);
+});
 
 // ---------------------------------------------------------------------------
 // 输入
@@ -2025,6 +2270,12 @@ window.addEventListener('keydown', (e) => {
   if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'SELECT' || tgt.tagName === 'TEXTAREA')) {
     if (e.code === 'Escape') tgt.blur();
     return;
+  }
+  if (e.code === 'Escape' && preGameGate) return;
+  if (preGameGate) return; // v14：开局选关未完成前屏蔽全部战斗热键
+  if (matchState !== 'playing') {
+    if (e.code === 'Enter') resetBattleForLevel();
+    return; // 战局结算遮罩显示期间冻结战斗输入
   }
   if (DRIVE_CODES.has(e.code)) e.preventDefault();
   if (e.repeat) return;
@@ -2084,6 +2335,15 @@ canvas.addEventListener('pointermove', (e) => {
     // 双指捏合/旋转期间不改准星；只跟随主手指
     if (activeTouches.size > 1 || e.pointerId !== primaryTouchId) return;
   }
+  if (e.pointerType !== 'touch' && scopeHeld) {
+    // v14：炮长镜内不再冻结瞄准 —— 累计鼠标位移，帧内换算为炮塔/火炮随动角
+    if (Number.isFinite(scopeAimLastX)) {
+      scopeAimDx += e.clientX - scopeAimLastX;
+      scopeAimDy += e.clientY - scopeAimLastY;
+    }
+    scopeAimLastX = e.clientX;
+    scopeAimLastY = e.clientY;
+  }
   pointerInside = true;
   pointerClient.x = e.clientX;
   pointerClient.y = e.clientY;
@@ -2125,7 +2385,9 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
   if (e.button === 2) {
-    // v13：右键按住 = 炮长镜（相机切到炮塔顶瞄准位，沿炮管直线前方放大视野；滚轮 2–12× 调倍率；不改变炮管角度）
+    // v14：右键按住 = 炮长镜（相机切到炮塔顶瞄准位，沿炮管前方放大视野；镜内移动鼠标随动瞄准；滚轮 2–12× 调倍率）
+    scopeAimLastX = e.clientX;
+    scopeAimLastY = e.clientY;
     setScopeHeld(true);
     return;
   }
@@ -2282,7 +2544,7 @@ function updateReticleDom(): void {
       if (lastAimInfo.clamped) tail += ' · 限位';
       // v12：可命中判定（落点与目标提前量位置误差在容差内）→ 尾缀 + 准心变红
       if (canHitKind) tail = ` · 可命中 ${canHitWho}`;
-      if (scopeHeld) tail += ` · 炮长镜 ×${scopeZoom.toFixed(0)}`;
+      if (scopeHeld) tail += ` · 炮长镜 ×${scopeZoom.toFixed(0)} · 鼠标随动`;
       text = `炮塔 ${yawDeg >= 0 ? '+' : ''}${yawDeg.toFixed(0)}° · 仰角 ${elevDeg >= 0 ? '+' : ''}${elevDeg.toFixed(1)}°${tail}`;
     }
     if (text !== retText) {
@@ -2313,12 +2575,12 @@ function applyRideVibration(): number {
   const t = performance.now() / 1000;
   // 炮长镜内相机固定在炮塔上，震动幅度衰减为 30%（保持可用性，仍可感知车速）
   const amp = (0.004 + 0.05 * v * v + 0.008 * v) * (1 - 0.7 * scopeK);
-  const ox = (Math.sin(t * 46.0) * 0.55 + Math.sin(t * 71.3 + 1.1) * 0.3) * amp;
+  // v14：取消水平位移震动（仅保留纵向颠簸 / 前后俯冲 / 轻微横滚），保证行驶中坦克主体投影仍严格落在屏幕水平中线
   const oy = (Math.sin(t * 53.0 + 0.4) * 0.85 + Math.sin(t * 89.7 + 2.0) * 0.4) * amp;
   const oz = Math.sin(t * 47.5 + 2.1) * amp * 0.35;
-  camera.position.x += ox;
   camera.position.y += oy;
-  camera.position.z += oz;
+  // 前后俯冲沿相机光轴（translateZ）而非世界 Z：车体转向后沿世界 Z 平移会让相机偏离「相机—车体」连线，实测带来约 2.7px 横向偏移
+  camera.translateZ(oz);
   camera.rotation.z += Math.sin(t * 41.0 + 0.7) * amp * 0.05;
   // UI 抖动强度：起步即 0.1 级、22 km/h 约 0.4 级、50 km/h 满 1.0 级（CSS 每级 ≈ 1 px 位移 / 0.05° 旋转）
   const q = Math.round(Math.min(1, v * 0.8 + v * v * 0.25) * 100) / 100;
@@ -2344,10 +2606,12 @@ const scopeLookM = new THREE.Matrix4();
 const scopeDir = new THREE.Vector3();
 const scopeHoriz = new THREE.Vector3();
 const scopeTarget = new THREE.Vector3();
-const SCOPE_SIGHT_BACK = 1.15; // 炮长镜位：沿炮塔水平前向后退（m），≈ 炮塔顶面瞄准镜座
-const SCOPE_SIGHT_UP = 0.95; // 炮长镜位：炮塔回转中心上方（m）
+// v14：炮长镜位从「炮塔后上方」前移到炮塔前缘/炮盾上方 —— 原先在炮塔后上方俯视 -8° 时视线正好穿过炮塔前甲与炮管，镜内被车体遮挡；
+// 前移到炮盾上方后视线完全越过车体，准星视野干净，同时仍随炮塔回转中心 / 炮管指向同步运动。
+const SCOPE_SIGHT_FWD = 2.35; // 炮长镜位：沿炮塔水平前向位于炮盾上方（m）
+const SCOPE_SIGHT_UP = 1.0; // 炮长镜位：炮塔回转中心上方（m）
 
-/** 炮长镜位姿：位置 = 炮塔中心 + 水平前向·(−SIGHT_BACK) + 上·SIGHT_UP；朝向 = 炮管当前世界指向（lookAt 炮口前方 1 km 处） */
+/** 炮长镜位姿：位置 = 炮塔中心 + 水平前向·SIGHT_FWD + 上·SIGHT_UP；朝向 = 炮管当前世界指向（lookAt 炮口前方 1 km 处） */
 function computeGunSightPose(t: TankRig): void {
   const muzzle = t.getMuzzle();
   scopeDir.copy(muzzle.dir).normalize();
@@ -2356,7 +2620,7 @@ function computeGunSightPose(t: TankRig): void {
   if (hl > 1e-5) scopeHoriz.multiplyScalar(1 / hl);
   else scopeHoriz.set(Math.sin(t.yaw), 0, Math.cos(t.yaw)); // 极端垂直时退化用车体前向
   t.getTurretWorldPos(scopeSightPos);
-  scopeSightPos.addScaledVector(scopeHoriz, -SCOPE_SIGHT_BACK);
+  scopeSightPos.addScaledVector(scopeHoriz, SCOPE_SIGHT_FWD);
   scopeSightPos.y += SCOPE_SIGHT_UP;
   if (hasRelief()) {
     const gy = groundAt(scopeSightPos.x, scopeSightPos.z);
@@ -2414,7 +2678,7 @@ function applyScopeFov(dt: number): void {
     if (scopeMagEl.textContent !== txt) scopeMagEl.textContent = txt;
   }
   if (scopeReadoutEl) {
-    const txt = `炮长镜 · 炮管前向 · 视场 ${scopeFovNow.toFixed(1)}° · 放大 ×${scopeZoomNow.toFixed(1)} · 滚轮 2–12× 调倍率`;
+    const txt = `炮长镜 · 鼠标随动瞄准 · 视场 ${scopeFovNow.toFixed(1)}° · 放大 ×${scopeZoomNow.toFixed(1)} · 滚轮 2–12× 调倍率`;
     if (txt !== scopeReadoutCache) {
       scopeReadoutCache = txt;
       scopeReadoutEl.textContent = txt;
@@ -2496,7 +2760,7 @@ function frame(): void {
   const rawDt = Math.min(0.4, clock.getDelta());
   const dt = Math.min(0.05, rawDt);
   const steps = Math.max(1, Math.min(8, Math.ceil(rawDt / 0.05)));
-  const dtSim = simFrozen ? 0 : dt * steps;
+  const dtSim = (simFrozen || preGameGate) ? 0 : dt * steps;
   gameTime += dtSim;
 
   if (fireCooldown > 0) fireCooldown = Math.max(0, fireCooldown - dtSim);
@@ -2523,30 +2787,53 @@ function frame(): void {
 // 落点指示器按实际炮口位姿实时显示弹着点；拖动旋转视角时冻结瞄准，不改变炮口指向
     if (!aimOverride) {
       aimAccum += rawDt;
-      // v13：炮长镜期间冻结鼠标瞄准解算 —— 镜内炮管保持进入镜前的指向（「按住右键时炮管角度不变化」），松开右键后按当前光标位置立即重解
-      const scopeFreeze = scopeHeld || scopeActive;
-      if (pointerInside && !viewDragging && !scopeFreeze) {
-        // 鼠标移动/滚轮时立即重解；静止时降到 30 Hz（原每帧 60–240 Hz 全量二分）
-        if (aimDirty || aimAccum >= 1 / 30) {
-          aimDirty = false;
-          aimAccum = 0;
-          const solved = solveMouseAim(tank);
+      if (scopeHeld && !freeCamera) {
+        // v14：炮长镜放大后鼠标仍实时控炮 —— 指针位移按当前视场角（FOV/屏幕高）换算为炮塔方位与火炮仰角增量；
+        // 相机每帧沿炮管世界指向重算，因此准星（屏幕中心分划）与鼠标一起指哪打哪，不再冻结炮管
+        if (scopeAimDx !== 0 || scopeAimDy !== 0) {
+          const sens = ((scopeFovNow * Math.PI) / 180 / Math.max(1, window.innerHeight)) * SCOPE_MOUSE_GAIN;
           tank.mouseAimEnabled = true;
-          tank.mouseAimYaw = solved.yaw;
-          tank.mouseAimElev = solved.elev;
-          lastAimInfo = {
-            ...solved.info,
-            yawDeg: (solved.yaw * 180) / Math.PI,
-            elevDeg: (solved.elev * 180) / Math.PI,
-          };
+          tank.mouseAimYaw = Math.max(-MOUSE_YAW_LIMIT, Math.min(MOUSE_YAW_LIMIT, tank.mouseAimYaw - scopeAimDx * sens));
+          tank.mouseAimElev = Math.max(-MOUSE_ELEV_DOWN, Math.min(MOUSE_ELEV_UP, tank.mouseAimElev - scopeAimDy * sens));
+          scopeAimDx = 0;
+          scopeAimDy = 0;
+          aimDirty = true;
         }
-      } else if (!tank.mouseAimEnabled && !scopeFreeze) {
-        // 尚未移动鼠标：默认瞄准正前方 480 m 地面（v12：地图 ×5 后远距离演示弹道）
-        const fx = Math.sin(tank.yaw + tank.turretYawAngle);
-        const fz = Math.cos(tank.yaw + tank.turretYawAngle);
-        const ax = tank.root.position.x + fx * 480;
-        const az = tank.root.position.z + fz * 480;
-        tank.aimPoint.set(ax, groundAt(ax, az) + 1.1, az);
+        lastAimInfo = {
+          picked: null,
+          hitKind: null,
+          targetX: lastAimInfo.targetX,
+          targetZ: lastAimInfo.targetZ,
+          targetY: lastAimInfo.targetY,
+          yawDeg: (tank.mouseAimYaw * 180) / Math.PI,
+          elevDeg: (tank.mouseAimElev * 180) / Math.PI,
+          wantRange: lastAimInfo.wantRange,
+          clamped: Math.abs(tank.mouseAimYaw) >= MOUSE_YAW_LIMIT - 1e-3,
+        };
+      } else if (!scopeActive) {
+        if (pointerInside && !viewDragging) {
+          // 鼠标移动/滚轮时立即重解；静止时降到 30 Hz（原每帧 60–240 Hz 全量二分）
+          if (aimDirty || aimAccum >= 1 / 30) {
+            aimDirty = false;
+            aimAccum = 0;
+            const solved = solveMouseAim(tank);
+            tank.mouseAimEnabled = true;
+            tank.mouseAimYaw = solved.yaw;
+            tank.mouseAimElev = solved.elev;
+            lastAimInfo = {
+              ...solved.info,
+              yawDeg: (solved.yaw * 180) / Math.PI,
+              elevDeg: (solved.elev * 180) / Math.PI,
+            };
+          }
+        } else if (!tank.mouseAimEnabled) {
+          // 尚未移动鼠标：默认瞄准正前方 480 m 地面（v12：地图 ×5 后远距离演示弹道）
+          const fx = Math.sin(tank.yaw + tank.turretYawAngle);
+          const fz = Math.cos(tank.yaw + tank.turretYawAngle);
+          const ax = tank.root.position.x + fx * 480;
+          const az = tank.root.position.z + fz * 480;
+          tank.aimPoint.set(ax, groundAt(ax, az) + 1.1, az);
+        }
       }
     }
 
@@ -2611,13 +2898,16 @@ function frame(): void {
       tank.syncWorld();
     }
     updateWeapons(dtSim);
-    // v10/v11：履带轨迹（双履带贴地压痕带，按地表分类切换档案）与「蜂群」无人机编队（舱盖开合 → 弹射 → 展翼 → 倾转 → 常驻绕飞 + Echo 扫描）
+    // v10/v11/v14：履带轨迹（玩家 + 全部敌我坦克双履带贴地压痕带，按地表分类切换档案）与「蜂群」无人机编队
     if (!simFrozen) {
-      trackMarks?.update(dtSim, tank.root, tank.speed, tank.yawRate);
+      updateAllTrackMarks(dtSim);
       drones?.update(dtSim);
     }
     // v11：小地图 / 战术态势屏（20 Hz 内部节流；模拟冻结时按真实帧间隔推进，便于截图）
     updateMinimap(simFrozen ? Math.min(0.05, rawDt) : dtSim);
+    // v14：棱镜信标占点判定（敌我进入占领圈实时争夺）+ 圈体脉动
+    updateObjective(preGameGate ? 0 : dtSim);
+    updateCapVisual(performance.now() / 1000);
 
     // 跟随：相机与轨道目标随车体平移（保持用户视角方向/距离）；炮长镜期间改为平移「进入镜前」保存的轨道位姿，
     // 退出时相机精确回到随车平移后的轨道位，不会跳回旧位置
@@ -2675,6 +2965,7 @@ function frame(): void {
 
   if (!freeCamera && !scopeHeld && !scopeActive) {
     controls.update();
+    enforceTankHorizontalCenter();
     clampCameraAboveTerrain();
   }
   // v13：右键炮长镜（相机从轨道位姿 → 炮塔顶部瞄准位，视线沿炮管直线前方；FOV 随倍率 2–12× 平滑）
@@ -2897,11 +3188,15 @@ async function boot(): Promise<void> {
     if (desertLevel.ready) desertLevel.setVisible(keepLevelVisible);
     effects.clearAll();
 
-    setLoad(100, '就绪');
+    setLoad(100, '就绪 · 请选择初始战场');
     await new Promise((r) => setTimeout(r, 120));
     loadingEl.classList.add('hidden');
     clock.start();
     started = true;
+    // v14：进入游戏前先弹出选关界面（?autostart=1 供自动化探针直接进入）
+    preGameGate = urlParams.get('autostart') !== '1';
+    updateStartScreen();
+    startScreenEl.classList.toggle('hidden', !preGameGate);
     updateHud();
 
     // 自动化测试/调试钩子（不参与正常交互）
@@ -3100,6 +3395,37 @@ async function boot(): Promise<void> {
           sightPos: [Number(scopeSightPos.x.toFixed(3)), Number(scopeSightPos.y.toFixed(3)), Number(scopeSightPos.z.toFixed(3))],
           viewOffset: camera.view ? { x: camera.view.offsetX, y: camera.view.offsetY } : null,
           bodyClass: document.body.classList.contains('scope-on'),
+          mouseFollow: true,
+          aimYawDeg: tank ? Number(((tank.mouseAimYaw * 180) / Math.PI).toFixed(2)) : 0,
+          aimElevDeg: tank ? Number(((tank.mouseAimElev * 180) / Math.PI).toFixed(2)) : 0,
+          turretYawDeg: tank ? Number(((tank.turretYawAngle * 180) / Math.PI).toFixed(2)) : 0,
+          elevDeg: tank ? Number(((tank.elev * 180) / Math.PI).toFixed(2)) : 0,
+        };
+      },
+      // v14：炮长镜鼠标随动调试（等价于在镜内移动指针 dx/dy 像素）
+      scopeMove: (dx: number, dy: number) => {
+        if (scopeHeld) {
+          scopeAimDx += dx;
+          scopeAimDy += dy;
+          aimDirty = true;
+        }
+        return { dx: scopeAimDx, dy: scopeAimDy, aimYaw: tank?.mouseAimYaw ?? 0, aimElev: tank?.mouseAimElev ?? 0 };
+      },
+      // v14：坦克主体屏幕水平居中实测（NDC x 为 0 即水平正中）
+      centering: () => {
+        if (!tank) return null;
+        camera.updateMatrixWorld(true);
+        camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+        const c = tank.root.position.clone();
+        c.y += 1.6;
+        c.project(camera);
+        return {
+          ndcX: Number(c.x.toFixed(4)),
+          ndcY: Number(c.y.toFixed(4)),
+          screenX: Number(((c.x * 0.5 + 0.5) * window.innerWidth).toFixed(2)),
+          screenCenterX: window.innerWidth / 2,
+          targetErr: [Number((tank.root.position.x - controls.target.x).toFixed(4)), Number((tank.root.position.z - controls.target.z).toFixed(4))],
+          cameraOffsetX: Number((camera.position.x - controls.target.x).toFixed(3)),
         };
       },
       aps: () => aps?.debugState() ?? null,
@@ -3134,8 +3460,11 @@ async function boot(): Promise<void> {
             if (drones && aaShooters && aaShooters.length > 0) drones.enemyAA(wdt, aaShooters);
           }
           updateWeapons(dtSim);
-          trackMarks?.update(dtSim, tank.root, tank.speed, tank.yawRate);
+          // v14：确定性步进也推进炮弹/爆炸特效时钟 —— 否则友军炮弹（与玩家共用的 solveFire + effects.spawnShot 命中结算）永远停在飞行中不触发落点伤害
+          effects.update(dtSim);
+          updateAllTrackMarks(dtSim);
           drones?.update(dtSim);
+          updateObjective(dtSim);
           // 小地图的传感器记忆（雷达扫掠点亮 / Echo 点亮 / 接触衰减）也属于战斗模拟：随确定性步进一起推进
           gameTime += dtSim;
           updateMinimap(dtSim);
@@ -3181,6 +3510,7 @@ async function boot(): Promise<void> {
         meta: LEVEL_META[currentLevel],
         available: { desert: desertAvailable, trial: true },
         panelOpen: isLevelPanelOpen(),
+        startScreenOpen: preGameGate,
         desert: desertLevel.debugInfo(),
         theme: {
           exposure: Number(renderer.toneMappingExposure.toFixed(3)),
@@ -3195,7 +3525,33 @@ async function boot(): Promise<void> {
       }),
       setLevel: (id: string, opts: { silent?: boolean; reset?: boolean; persist?: boolean } = {}) => switchLevel(id as LevelId, opts),
       openLevel: (on: boolean) => toggleLevelPanel(on),
+      // v14：开局选关调试接口
+      startScreen: () => ({
+        open: preGameGate,
+        selected: currentLevel,
+        cards: Array.from(document.querySelectorAll<HTMLButtonElement>('.start-card')).map((c) => ({ id: c.dataset.startLevel, disabled: c.disabled, picked: c.classList.contains('picked') })),
+      }),
+      enterLevel: (id: string) => { if (preGameGate) enterGameFromStart(id as LevelId); return !preGameGate; },
+      // v14：棱镜信标占点 / 战局结算调试接口
+      objective: () => ({
+        progress: Number(capProgress.toFixed(2)),
+        state: capState,
+        label: CAP_LABEL[capState],
+        match: matchState,
+        zone: { x: 0, z: CAP_Z, r: CAP_R },
+        allyIn: capAllyIn,
+        enemyIn: capEnemyIn,
+        disabledCount: playerDisabledCount,
+        overlayVisible: !$('match-overlay').classList.contains('hidden'),
+      }),
+      restartMatch: () => { resetBattleForLevel(); return matchState; },
+      setCapProgress: (v: number) => { capProgress = Math.max(0, Math.min(100, v)); updateHud(); return capProgress; },
       sound: () => sound.debugState(),
+      soundAssets: () => sound.assetInfo(),
+      playSound: (name: string, opts: { gain?: number; rate?: number; pan?: number; distance?: number } = {}) => {
+        sound.play(name as Parameters<typeof sound.play>[0], opts);
+        return sound.debugState();
+      },
       programs: () => renderer.info.programs?.length ?? 0,
       freeCam: (on: boolean) => {
         freeCamera = !!on;
@@ -3343,6 +3699,7 @@ async function boot(): Promise<void> {
         level: currentLevel,
         desertReady: desertAvailable,
         levelPanelOpen: isLevelPanelOpen(),
+        startScreenOpen: preGameGate,
       }),
       stats,
     };

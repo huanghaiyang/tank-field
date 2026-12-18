@@ -896,7 +896,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       obj.rotation.order = 'YXZ';
       obj.rotation.set(p.rx ?? 0, p.yaw, p.rz ?? 0);
       this.group.add(obj);
-      // v13 LOD：残骸（单件 ~2964 三角形）远处切换为顶点聚类简化克隆
+      // v13 LOD：残骸（单件 ~2964 三角形）>520 m 切换为顶点聚类简化克隆（≥670 三角形）
       this.addCloneLod('wreck', obj, WRECK_LOD_CELL, WRECK_LOD_DIST);
       // —— 遮挡体：偏航 OBB（忽略 ≤0.24 rad 的横滚/俯仰，hy 已补偿） ——
       const ws = WRECK_SHAPE[p.name];
@@ -1027,7 +1027,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         s3.set(s * (0.8 + rng() * 0.7), s * (0.55 + rng() * 0.5), s * (0.8 + rng() * 0.7));
         pebbles.push(m4.compose(v, q, s3).clone());
       }
-      // v13 LOD：岩石近/远双模（<170 m 原始 320 三角形几何；远处用顶点聚类简化几何），按相机距离在 update() 中节流重分配
+      // v13 LOD：岩石近/远双模（<300 m 原始 320 三角形几何；远处用顶点聚类简化几何 ≥270 三角形），按相机距离在 update() 中节流重分配
       lists.forEach((mats, i) => {
         if (!rockGeos[i] || mats.length === 0) return;
         const farGeo = clusterSimplify(rockGeos[i], ROCK_LOD_CELL);
@@ -1035,7 +1035,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         this.addInstLod(`DesertRocks_${i}`, rockGeos[i], farGeo, sandstoneRockMat, mats, ROCK_LOD_DIST, false, true);
       });
       if (rockGeos[0] && pebbles.length) {
-        // 碎石（高 6–40 cm）：全程用简化几何（320 三角形 → 数十），屏幕占比下不可分辨
+        // 碎石（高 6–40 cm）：全程用简化几何（320 三角形 → ≥165），屏幕占比下不可分辨
         const pebGeo = clusterSimplify(rockGeos[0], PEBBLE_LOD_CELL);
         this.lodStats.simplified.pebble = { l0: triCount(rockGeos[0]), l1: triCount(pebGeo) };
         const inst = new THREE.InstancedMesh(pebGeo, sandstoneRockMat, pebbles.length);
@@ -1092,7 +1092,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         lists[count % 3].push(m4.compose(v, q, s3).clone());
         count++;
       }
-      // v13 LOD：枯灌木近/远双模（<95 m 原始 ~1850 三角形；远处用顶点聚类简化几何，单实例省 >80% 三角形）
+      // v13 LOD：枯灌木近/远双模（<170 m 原始 ~1850 三角形；远处用顶点聚类简化几何 ≥470 三角形）
       lists.forEach((mats, i) => {
         if (!bushGeos[i] || !bushMat || mats.length === 0) return;
         const farGeo = clusterSimplify(bushGeos[i], BUSH_LOD_CELL);
@@ -1386,13 +1386,15 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
 }
 
 // ---- v13 场景道具 LOD 参数 ----
-const ROCK_LOD_DIST = 170; // 岩石：< 170 m 用原始几何
-const ROCK_LOD_CELL = 0.4; // 岩石（本地约 2.8×1.5×1.8 m）顶点聚类体素
-const PEBBLE_LOD_CELL = 0.9; // 碎石全程简化（高 6–40 cm 实例缩放后）
-const BUSH_LOD_DIST = 95; // 枯灌木：< 95 m 用原始几何
-const BUSH_LOD_CELL = 0.15; // 枯灌木顶点聚类体素
-const WRECK_LOD_DIST = 300; // 货舱残骸：> 300 m 切 LOD1
-const WRECK_LOD_CELL = 0.5; // 残骸（本地约 14×5×6 m）顶点聚类体素
+// 阈值整体拉远约 1.6–2 倍；聚类体素收紧，避免 LOD1 被压到过低三角形（实测：岩石 ≥270、碎石 ≥165、
+// 枯灌木 ≥470、残骸 ≥670 三角形；残骸源模仅 2,964 三角形，LOD1 不可能高于源模）。
+const ROCK_LOD_DIST = 300; // 岩石：< 300 m 用原始几何（原 170 m）
+const ROCK_LOD_CELL = 0.25; // 岩石（本地约 2.8×1.5×1.8 m）顶点聚类体素（原 0.4）
+const PEBBLE_LOD_CELL = 0.4; // 碎石全程简化（高 6–40 cm 实例缩放后；原 0.9）
+const BUSH_LOD_DIST = 170; // 枯灌木：< 170 m 用原始几何（原 95 m）
+const BUSH_LOD_CELL = 0.03; // 枯灌木顶点聚类体素（原 0.15）
+const WRECK_LOD_DIST = 520; // 货舱残骸：> 520 m 切 LOD1（原 300 m）
+const WRECK_LOD_CELL = 0.18; // 残骸（本地约 14×5×6 m）顶点聚类体素（原 0.5）
 
 function triCount(geo: THREE.BufferGeometry): number {
   const idx = geo.getIndex();
