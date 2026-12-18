@@ -1,0 +1,23 @@
+{
+ "ok": true,
+ "steps": {
+  "summary": {
+   "pickedOk": 3,
+   "hitOk": 3,
+   "total": 6
+  },
+  "wreck": {
+   "before": {
+    "enemies": 6,
+    "friendlies": 10,
+    "deadEnemies": 0
+   },
+   "after": {
+    "enemies": 6,
+    "friendlies": 10,
+    "deadEnemies": 0
+   },
+   "victim": 0
+  }
+ }
+}

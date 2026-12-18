@@ -1,0 +1,16 @@
+{
+ "ok": true,
+ "data": {
+  "volFar": {
+   "farDensity": 0.000221,
+   "skyDist": 9000,
+   "maxDist": 5200
+  }
+ },
+ "shots": [
+  "v15s_01_default.png",
+  "v15s_02_sky.png",
+  "v15s_03_far.png"
+ ],
+ "errors": []
+}

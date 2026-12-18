@@ -1,0 +1,33 @@
+{
+ "ok": true,
+ "data": {
+  "panel": {
+   "body": true,
+   "cursor": "default",
+   "panelOpen": true,
+   "reticle": "0"
+  },
+  "apsMethods": [
+   "constructor",
+   "bindLaunchers",
+   "toggle",
+   "deploySmoke",
+   "reset",
+   "tubesDebug",
+   "aimGimbal",
+   "tubeMuzzle",
+   "launch",
+   "retireInterceptor",
+   "onIntercept",
+   "update",
+   "solveFromTube",
+   "debugState"
+  ]
+ },
+ "shots": [
+  "v15_final_tracks_high.png",
+  "v15_final_sand_high.png",
+  "v15_final_menu_high.png"
+ ],
+ "errors": []
+}

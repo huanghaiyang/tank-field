@@ -1,0 +1,70 @@
+{
+ "ok": true,
+ "before": {
+  "enemies": 6,
+  "friendlies": 10,
+  "deadEnemies": 0
+ },
+ "kill": {
+  "id": 0,
+  "hpBefore": 100,
+  "r": {
+   "hit": true,
+   "killed": true,
+   "dmg": 400,
+   "report": {
+    "tankId": 0,
+    "tankName": "敌坦 α",
+    "zone": "hull_top",
+    "zoneLabel": "车体顶甲",
+    "zoneEn": "HULL ROOF",
+    "armorMm": 45,
+    "obliquityDeg": 0,
+    "effectiveMm": 45,
+    "speed": 180,
+    "penMm": 489,
+    "residualMm": 444,
+    "penetrated": true,
+    "depthM": 1.32,
+    "rangeM": 0,
+    "localNormal": [
+     0,
+     -1,
+     0
+    ],
+    "entryLocal": [
+     0.059477060121366776,
+     0.28,
+     -0.016882605998489453
+    ],
+    "dirLocal": [
+     0,
+     1,
+     0
+    ],
+    "stopLocal": [
+     0.059477060121366776,
+     1.5952317910776455,
+     -0.016882605998489453
+    ],
+    "moduleId": "autoloader",
+    "moduleName": "自动装弹机转盘",
+    "moduleEffect": "供弹链中断 · 装填 ×2.2（12 s）",
+    "moduleKind": "autoloader",
+    "kill": true,
+    "dmg": 400,
+    "hpBefore": 100,
+    "hpAfter": 0
+   }
+  }
+ },
+ "after": {
+  "enemies": 5,
+  "friendlies": 10,
+  "deadEnemies": 1
+ },
+ "shots": [
+  "v15_final2_wreck_high.png"
+ ],
+ "errors": []
+}

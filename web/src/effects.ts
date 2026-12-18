@@ -120,7 +120,7 @@ interface FxRing {
   life: number;
   from: number;
   to: number;
-  mat: THREE.MeshBasicMaterial | THREE.SpriteMaterial;
+  mat: THREE.MeshBasicMaterial | THREE.SpriteMaterial | THREE.PointsMaterial;
 }
 
 interface FxCone {
@@ -409,6 +409,8 @@ function makeBulletGroup(bodyMat: THREE.Material, glowMat: THREE.Material): THRE
 }
 
 export class Effects {
+  /** v15：验收/截图用暂停位（true 时不推进特效时间） */
+  paused = false;
   private scene: THREE.Scene;
   private glowTex: THREE.CanvasTexture;
   private flashTex: THREE.CanvasTexture;
@@ -422,6 +424,9 @@ export class Effects {
   // 对象池：避免每次开火/爆炸/机枪射击时反复 new SpriteMaterial / Mesh / Geometry 造成 GC 卡顿
   private spritePool: Array<{ sprite: THREE.Sprite; mat: THREE.SpriteMaterial; key: string }> = [];
   private ringMeshPool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
+  /** v15：粒子环池（环带贴图改为真实粒子构成，见 acquireRingMesh） */
+  private ringPointsPool: THREE.Points[] = [];
+  private particleRingsSpawned = 0;
   private conePool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
   /** 激波环网格池（v11：供空气动力学激波前缘与热气涡环复用） */
   private shockPool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
@@ -603,28 +608,52 @@ export class Effects {
     else c.mat.dispose();
   }
 
-  private acquireRingMesh(pos: V3, life: number, from: number, to: number): FxRing {
-    let entry = this.ringMeshPool.pop();
-    if (!entry) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xffcf9a,
+  /**
+   * v15：环带贴图 → 真实粒子环。
+   * 旧版是一张带环状 alpha 的贴片（Mesh/Sprite），放大后能明显看出贴图纹理；现改为 96 个粒子沿圆周分布：
+   *  - 粒子位置烘焙在单位圆上（带角度/半径抖动、轻微厚度），整环靠 object.scale 从 from 扩到 to；
+   *  - 粒子用径向辉光贴图 + additive，但每个粒子是独立点精灵（Points），放大时不会暴露环带纹理；
+   *  - axis 指定环所在平面的法线（水平爆炸为 +Y，APS 定向爆轰为来袭弹轴向）。
+   */
+  private acquireRingMesh(pos: V3, life: number, from: number, to: number, axis: V3 = UP_Y, color = 0xffcf9a): FxRing {
+    let pts = this.ringPointsPool.pop();
+    if (!pts) {
+      const N = 96;
+      const geo = new THREE.BufferGeometry();
+      const arr = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        const a = (i / N) * Math.PI * 2 + (Math.random() - 0.5) * 0.1;
+        const r = 1 + (Math.random() - 0.5) * 0.16;
+        arr[i * 3] = Math.cos(a) * r;
+        arr[i * 3 + 1] = (Math.random() - 0.5) * 0.22;
+        arr[i * 3 + 2] = Math.sin(a) * r;
+      }
+      geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+      const mat = new THREE.PointsMaterial({
+        size: 0.5,
+        map: this.glowTex,
         transparent: true,
-        opacity: 0.85,
-        side: THREE.DoubleSide,
+        opacity: 0.92,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
+        sizeAttenuation: true,
         fog: false,
+        toneMapped: false,
       });
-      const mesh = new THREE.Mesh(this.unitRingGeo, mat);
-      mesh.rotation.x = -Math.PI / 2;
-      entry = { mesh, mat };
+      pts = new THREE.Points(geo, mat);
+      pts.name = 'FX_ParticleRing';
+      pts.frustumCulled = false;
     }
-    entry.mesh.position.set(pos.x, pos.y + 0.12, pos.z);
-    entry.mesh.scale.setScalar(from);
-    entry.mat.opacity = 0.85;
-    this.scene.add(entry.mesh);
-    const r: FxRing = { obj: entry.mesh, isSprite: false, age: 0, life, from, to, mat: entry.mat };
+    const mat = pts.material as THREE.PointsMaterial;
+    mat.color.setHex(color);
+    mat.opacity = 0.92;
+    pts.position.set(pos.x, pos.y + 0.12, pos.z);
+    pts.quaternion.setFromUnitVectors(UP_Y, _dirTmp.copy(axis).normalize());
+    pts.scale.setScalar(Math.max(0.05, from));
+    this.scene.add(pts);
+    const r: FxRing = { obj: pts, isSprite: false, age: 0, life, from, to, mat };
     this.rings.push(r);
+    this.particleRingsSpawned++;
     return r;
   }
 
@@ -632,6 +661,12 @@ export class Effects {
     this.scene.remove(r.obj);
     if (r.isSprite) {
       this.releaseSprite(r.obj as THREE.Sprite);
+    } else if ((r.obj as THREE.Points).isPoints) {
+      if (this.ringPointsPool.length < 16) this.ringPointsPool.push(r.obj as THREE.Points);
+      else {
+        (r.obj as THREE.Points).geometry.dispose();
+        (r.mat as THREE.PointsMaterial).dispose();
+      }
     } else {
       if (this.ringMeshPool.length < 32) this.ringMeshPool.push({ mesh: r.obj as THREE.Mesh, mat: r.mat as THREE.MeshBasicMaterial });
       else (r.mat as THREE.MeshBasicMaterial).dispose();
@@ -1132,17 +1167,8 @@ export class Effects {
       color: 0x7fd8ff,
       blending: THREE.AdditiveBlending,
     });
-    // 冲击环 billboard（池化 Sprite）
-    const { sprite: ring, mat: ringMat } = this.acquireSprite(this.ringTex, {
-      color: 0xbfeaff,
-      blending: THREE.AdditiveBlending,
-      opacity: 0.95,
-      rot: 0,
-    });
-    ring.position.copy(base);
-    ring.scale.setScalar(2.0);
-    this.scene.add(ring);
-    this.rings.push({ obj: ring, isSprite: true, age: 0, life: 0.4, from: 2.0, to: 13.5, mat: ringMat });
+    // 冲击环：改为粒子环（v15 去环带贴图）
+    this.acquireRingMesh(base, 0.42, 1.2, 13.5, UP_Y, 0xbfeaff);
     // 破片火花
     const sparkN = this.dn(20);
     for (let i = 0; i < sparkN; i++) {
@@ -1167,6 +1193,53 @@ export class Effects {
     }
     this.acquireLight(base, 0x8fe0ff, 700, 52, 0.24);
     this.shake = Math.max(this.shake, 0.16);
+  }
+
+  /** v15：APS 定向近炸 —— 空心环状（甜甜圈）爆轰：环面垂直于来袭弹轴向，中心完全为空 */
+  apsDonut(pos: V3, axis: V3): void {
+    const base = pos.clone();
+    const n = _dirTmp.copy(axis).normalize().clone();
+    // 外层爆轰环（青白）+ 内层冲击环（橙）——两层粒子环叠加，中心留空
+    this.acquireRingMesh(base, 0.46, 0.5, 9.2, n, 0xd8f4ff);
+    this.acquireRingMesh(base, 0.3, 0.35, 5.2, n, 0xffb066);
+    // 环缘等离子碎点：沿环切线方向抛出（保证中心空腔）
+    const tang = new V3(0, 1, 0).cross(n);
+    if (tang.lengthSq() < 1e-4) tang.set(1, 0, 0);
+    tang.normalize();
+    const bitang = new V3().crossVectors(n, tang).normalize();
+    for (let i = 0; i < 34; i++) {
+      const a = (i / 34) * Math.PI * 2 + Math.random() * 0.12;
+      const r = 1.4 + Math.random() * 1.2;
+      const p = base.clone().addScaledVector(tang, Math.cos(a) * r).addScaledVector(bitang, Math.sin(a) * r).addScaledVector(n, (Math.random() - 0.5) * 0.4);
+      const out = new V3().addScaledVector(tang, Math.cos(a) * (10 + Math.random() * 16)).addScaledVector(bitang, Math.sin(a) * (10 + Math.random() * 16)).addScaledVector(n, (Math.random() - 0.5) * 5);
+      this.addSprite(this.glowTex, p, 0.6, 0.12, 1.0, 0.0, 0.3 + Math.random() * 0.25, out, {
+        color: i % 4 === 0 ? 0xffc27a : 0xbfeeff,
+        blending: THREE.AdditiveBlending,
+        drag: 1.9,
+        grav: 1.2,
+      });
+    }
+    // 中心不要亮核：只留极短的环状冷光（hollow cone 视觉）
+    this.acquireLight(base, 0x9fe6ff, 620, 46, 0.2);
+    this.shake = Math.max(this.shake, 0.18);
+  }
+
+  /** v15：烟雾弹舱烟幕（模型自带 ARK9_SMOKE_L/R 投放，沿 dir 铺开成幕） */
+  smokeScreen(pos: V3, dir: V3): void {
+    const d = _dirTmp.copy(dir).normalize();
+    for (let i = 0; i < 26; i++) {
+      const t = i / 26;
+      const along = 0.6 + t * 7.5;
+      const lat = (Math.random() - 0.5) * 2.4 * (0.4 + t);
+      const p = pos.clone().addScaledVector(d, along).add(new V3(lat, Math.random() * 0.8, (Math.random() - 0.5) * 2.2 * (0.4 + t)));
+      this.addSprite(this.smokeTex, p, 1.4 + Math.random() * 1.2, 7.5 + Math.random() * 3.5, 0.5, 0.0, 4.2 + Math.random() * 2.4,
+        new V3((Math.random() - 0.5) * 0.7, 0.5 + Math.random() * 0.8, (Math.random() - 0.5) * 0.7), {
+          color: i % 3 === 0 ? 0xb9b3a6 : 0x9e9a8e,
+          drag: 0.35,
+          grav: -0.12,
+          spin: (Math.random() - 0.5) * 0.35,
+        });
+    }
   }
 
   /** 金属/命中火花：跳弹曳光 streak + 装甲碎屑（池化 3D）+ 落点小尘烟柱 */
@@ -1340,7 +1413,10 @@ export class Effects {
     this.particles.length = 0;
     for (const r of this.rings) {
       if (r.isSprite) this.releaseSprite(r.obj as THREE.Sprite);
-      else {
+      else if ((r.obj as THREE.Points).isPoints) {
+        this.scene.remove(r.obj);
+        if (this.ringPointsPool.length < 16) this.ringPointsPool.push(r.obj as THREE.Points);
+      } else {
         this.scene.remove(r.obj);
         if (this.ringMeshPool.length < 32) this.ringMeshPool.push({ mesh: r.obj as THREE.Mesh, mat: r.mat as THREE.MeshBasicMaterial });
         else (r.mat as THREE.MeshBasicMaterial).dispose();
@@ -1380,7 +1456,7 @@ export class Effects {
 
   /** 调试/验收：当前活跃特效计数与最近一发炮弹模型信息 */
   debugState(): {
-    shots: number; shells: number; shockRings: number; blasts: number; debris: number; cones: number; particles: number; mgTracers: number; bullets: number; decals: number;
+    shots: number; shells: number; shockRings: number; blasts: number; debris: number; cones: number; particles: number; mgTracers: number; bullets: number; decals: number; particleRings: number;
     lastShell: { kind: 'player' | 'enemy'; pos: [number, number, number]; dir: [number, number, number]; childCount: number } | null;
     lastBlast: { E: number; t: number; R: number; mach: number; dP: number; strong: boolean; kind: string } | null;
     stats: { lightsCreated: number; shotsSpawned: number; bursts: number; shocksSpawned: number; brakeJets: number; shellsSpawned: number; bulletsSpawned: number; debrisSpawned: number; apsLaunches: number; blastFrontsSpawned: number };
@@ -1416,6 +1492,7 @@ export class Effects {
       mgTracers: this.mgTracers.length,
       bullets: this.mgTracers.length,
       decals: this.decals.length,
+      particleRings: this.rings.filter((r) => !r.isSprite && (r.obj as THREE.Points).isPoints).length,
       lastShell,
       lastBlast: this.lastBlast ? { ...this.lastBlast } : null,
       stats: this.stats,
@@ -1434,6 +1511,8 @@ export class Effects {
 
   /** 主循环更新；返回当前相机震动强度（随后由主程序衰减） */
   update(dt: number): number {
+    // v15 验收用：暂停后特效时间冻住（截图/观测用，不影响实战路径）
+    if (this.paused) return 0;
     // 粒子
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];

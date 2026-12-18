@@ -336,6 +336,10 @@ interface EchoPulse {
   cz: number;
   cy: number;
   radius: number;
+  /** v15：贴地扫描带 —— 128 段的环形条带，逐帧按地形高度重建，遇坦克/岩石抬升绕过表面 */
+  geom: THREE.BufferGeometry;
+  posAttr: THREE.BufferAttribute;
+  contacts: Array<{ x: number; z: number; r: number; h: number }>;
 }
 
 export interface EchoInfo {
@@ -522,6 +526,7 @@ export class DroneSquad {
     for (const p of this.pulses) {
       this.scene.remove(p.ring);
       this.scene.remove(p.beam);
+      p.geom.dispose();
       p.ringMat.dispose();
       p.beamMat.dispose();
     }
@@ -581,16 +586,37 @@ export class DroneSquad {
     this.lastEcho = info;
     this.onEcho?.(info);
     sound.play('echo', { gain: 0.55, rate: 0.98 + Math.random() * 0.05 });
-    // 视觉：地面扫描环 + 向下波束
+    // 视觉：贴地扫描带（沿地形起伏 / 绕过物体表面）+ 向下波束
     const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x6fe0ff, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false,
+      color: 0x6fe0ff, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false,
       blending: THREE.AdditiveBlending, fog: false,
     });
-    const ring = new THREE.Mesh(this.ringGeo, ringMat);
-    ring.position.set(cx, cy, cz);
-    ring.scale.setScalar(1.5);
+    const SEG = 128;
+    const geom = new THREE.BufferGeometry();
+    const posArr = new Float32Array((SEG + 1) * 2 * 3);
+    const posAttr = new THREE.BufferAttribute(posArr, 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    geom.setAttribute('position', posAttr);
+    const idx: number[] = [];
+    for (let i = 0; i < SEG; i++) {
+      const a = i * 2, b = a + 1, c = a + 2, d = a + 3;
+      idx.push(a, b, c, b, d, c);
+    }
+    geom.setIndex(idx);
+    geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(cx, cy, cz), ECHO_RADIUS * 2);
+    const ring = new THREE.Mesh(geom, ringMat);
+    ring.position.set(0, 0, 0);
     ring.frustumCulled = false;
     this.scene.add(ring);
+    // 扫描带经过的立体目标（坦克/步兵/岩体）：环线在该方位抬升，绕到目标表面而不是穿过去
+    const contacts: EchoPulse['contacts'] = [];
+    if (cp) {
+      for (const t of cp.tanks) contacts.push({ x: t.x, z: t.z, r: 3.0, h: 2.6 });
+      for (const s of cp.soldiers) contacts.push({ x: s.x, z: s.z, r: 0.7, h: 1.85 });
+      for (const c of cp.colliders) {
+        if (c.kind === 'rock' || c.kind === 'mesa' || c.kind === 'wreck') contacts.push({ x: c.x, z: c.z, r: Math.min(6, c.r), h: Math.min(5, c.r * 0.8) });
+      }
+    }
     const beamMat = new THREE.MeshBasicMaterial({
       color: 0x8fe8ff, transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false,
       blending: THREE.AdditiveBlending, fog: false,
@@ -601,10 +627,11 @@ export class DroneSquad {
     beam.scale.set(1, beamH, 1);
     beam.frustumCulled = false;
     this.scene.add(beam);
-    this.pulses.push({ ring, ringMat, beam, beamMat, age: 0, life: 1.6, cx, cz, cy, radius: ECHO_RADIUS });
+    this.pulses.push({ ring, ringMat, beam, beamMat, age: 0, life: 1.9, cx, cz, cy, radius: ECHO_RADIUS, geom, posAttr, contacts });
   }
 
   private updatePulses(dt: number): void {
+    const SEG = 128;
     for (let i = this.pulses.length - 1; i >= 0; i--) {
       const p = this.pulses[i];
       p.age += dt;
@@ -612,16 +639,42 @@ export class DroneSquad {
       if (u >= 1) {
         this.scene.remove(p.ring);
         this.scene.remove(p.beam);
+        p.geom.dispose();
         p.ringMat.dispose();
         p.beamMat.dispose();
         this.pulses.splice(i, 1);
         continue;
       }
-      const r = 1.5 + p.radius * (1 - Math.pow(1 - u, 2.2));
-      p.ring.scale.set(r, 1, r);
-      p.ringMat.opacity = 0.85 * Math.pow(1 - u, 1.25);
-      // 波束仅在脉冲前 40% 时间内可见
-      p.beamMat.opacity = u < 0.4 ? 0.30 * (1 - u / 0.4) : 0;
+      // v15：环带逐帧按地形高度重建（起伏沙丘上贴着地表走），经过坦克/步兵/岩体时抬升绕到其表面
+      const r = 2 + p.radius * (1 - Math.pow(1 - u, 2.0));
+      const w = 0.6 + r * 0.028;
+      const arr = p.posAttr.array as Float32Array;
+      for (let k = 0; k <= SEG; k++) {
+        const a = (k / SEG) * Math.PI * 2;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        for (let row = 0; row < 2; row++) {
+          const rr = r + (row === 0 ? -w : w);
+          const x = p.cx + ca * rr;
+          const z = p.cz + sa * rr;
+          let y = groundAt(x, z) + 0.09;
+          for (const c of p.contacts) {
+            const d = Math.hypot(x - c.x, z - c.z);
+            if (d < c.r + 0.9) {
+              const top = groundAt(c.x, c.z) + c.h;
+              if (top > y) y = top;
+            }
+          }
+          const o = (k * 2 + row) * 3;
+          arr[o] = x;
+          arr[o + 1] = y;
+          arr[o + 2] = z;
+        }
+      }
+      p.posAttr.needsUpdate = true;
+      p.ringMat.opacity = 0.9 * Math.pow(1 - u, 1.15);
+      // 波束仅在脉冲前 35% 时间内可见
+      p.beamMat.opacity = u < 0.35 ? 0.3 * (1 - u / 0.35) : 0;
     }
   }
 

@@ -4,14 +4,15 @@ import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { BloomPass } from './bloom';
 import { FXAAPass } from 'three/addons/postprocessing/FXAAPass.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 import './style.css';
 import { TankRig, type DriveInput } from './tank';
-import { buildTankLodTemplate, type TankLodTemplate } from './tank_lod';
+import type { TankLodTemplate } from './tank_lod';
 import { Effects, blastSeries } from './effects';
-import { Indicators, predictImpact, trajectoryHeightAt, type BallisticPrediction } from './indicators';
+import { predictImpact, trajectoryHeightAt, type BallisticPrediction } from './indicators';
 import { applyArk9Materials } from './materials';
 import { sound } from './audio';
 import { HeatHazePass } from './heatHaze';
@@ -174,6 +175,8 @@ let curDpr = quality.dpr; // 唯一像素比来源：仅由画质菜单手动修
 renderer.setPixelRatio(curDpr);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
+// v15：阴影图改为手动节流刷新（见 frame() 末尾），由画质「阴影」开关决定是否渲染
+renderer.shadowMap.autoUpdate = false;
 renderer.shadowMap.type = THREE.PCFShadowMap; // r187：PCF（柔化程度由画质「阴影滤波」档控制 sun.shadow.radius）
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.94;
@@ -455,7 +458,7 @@ const volPass = new VolumetricFogPass();
 volPass.enabled = quality.volFog > 0;
 volPass.quality = quality.volFog;
 composer.addPass(volPass);
-const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.3, 0.5, 0.92);
+const bloom = new BloomPass(window.innerWidth, window.innerHeight, 0.3, 0.5, 0.92);
 composer.addPass(bloom);
 const heatPass = new HeatHazePass();
 composer.addPass(heatPass);
@@ -463,6 +466,50 @@ composer.addPass(new OutputPass());
 const fxaaPass = new FXAAPass();
 fxaaPass.enabled = quality.aa === 1 || quality.aa === 3;
 composer.addPass(fxaaPass);
+
+// v15 调试：把离屏 HDR 缓冲缩到 128×72 采样，统计 NaN/Inf 像素与亮度分布
+// （泛光对 Inf/NaN 极度敏感：一个 NaN 像素经 5 级模糊会扩散整屏，是“整屏黑”的常见元凶）
+const scanQuad = new FullScreenQuad(
+  new THREE.ShaderMaterial({
+    uniforms: { tDiffuse: { value: null as THREE.Texture | null } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `
+      uniform sampler2D tDiffuse; varying vec2 vUv;
+      void main() {
+        vec4 c = texture2D(tDiffuse, vUv);
+        float bad = (any(isnan(c)) || any(isinf(c))) ? 0.5 : 0.0;
+        float l = clamp(dot(c.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+        gl_FragColor = vec4(bad, l, clamp(max(max(c.r, c.g), c.b), 0.0, 1.0), 1.0);
+      }`,
+    depthTest: false,
+    depthWrite: false,
+  }),
+);
+let scanTarget: THREE.WebGLRenderTarget | null = null;
+
+function scanRenderTarget(which: 1 | 2, w = 128, h = 72): { mean: number; bad: number; max: number; count: number } {
+  const rt = which === 2 ? composer.renderTarget2 : composer.renderTarget1;
+  if (!scanTarget) scanTarget = new THREE.WebGLRenderTarget(w, h, { type: THREE.UnsignedByteType, depthBuffer: false });
+  scanTarget.setSize(w, h);
+  (scanQuad.material as THREE.ShaderMaterial).uniforms.tDiffuse.value = rt.texture;
+  const prev = renderer.getRenderTarget();
+  renderer.setRenderTarget(scanTarget);
+  scanQuad.render(renderer);
+  const buf = new Uint8Array(w * h * 4);
+  renderer.readRenderTargetPixels(scanTarget, 0, 0, w, h, buf);
+  renderer.setRenderTarget(prev);
+  let sum = 0;
+  let bad = 0;
+  let max = 0;
+  const n = w * h;
+  for (let i = 0; i < buf.length; i += 4) {
+    if (buf[i] > 120) bad++;
+    const l = (buf[i + 1] + buf[i + 2]) / 2;
+    sum += l;
+    if (l > max) max = l;
+  }
+  return { mean: +(sum / n).toFixed(2), bad: +(bad / n).toFixed(3), max, count: n };
+}
 
 function onResize(): void {
   const w = window.innerWidth, h = window.innerHeight;
@@ -619,7 +666,6 @@ function placeObjectiveVisual(): void {
 // 运行时状态（tank / effects 在模型加载后赋值）
 // ---------------------------------------------------------------------------
 let tank: TankRig | null = null;
-let indicators: Indicators | null = null;
 let lastPrediction: BallisticPrediction | null = null;
 const effects = new Effects(scene);
 
@@ -1074,6 +1120,8 @@ let shakeAmt = 0;
 let dustAcc = 0;
 let heatAcc = 0;
 let hudAcc = 0;
+/** v15：阴影图 30 Hz 节流计数器（0 的帧刷新阴影） */
+let shadowTick = 1;
 const prevTankPos = new THREE.Vector3();
 const tmpVec = new THREE.Vector3();
 const tmpVec2 = new THREE.Vector3();
@@ -1859,14 +1907,7 @@ function launchDrone(): void {
   updateHud();
 }
 
-/** v11：转向灯（左 J / 右 K，再按同向键关闭）；1.6 Hz 闪烁由 TankRig 驱动 */
-function toggleSignal(side: 'left' | 'right'): void {
-  if (!tank) return;
-  const mode = tank.setSignal(side);
-  sound.play('blinker', { gain: 0.5, rate: side === 'left' ? 1.0 : 1.12 });
-  showToast(mode === 'off' ? '转向灯 · 关闭' : mode === 'left' ? '转向灯 · 左' : '转向灯 · 右', 900);
-  updateHud();
-}
+/** v15：转向灯已改为全自动（TankRig.updateSignalAuto 按转向角点亮），这里不再提供手动切换入口 */
 
 /** v11：手动触发一次无人机 Echo 扫描（需要至少一架巡航中的无人机） */
 function manualEcho(): void {
@@ -2293,8 +2334,7 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyT') toggleRcwsAuto();
   else if (e.code === 'KeyM') toggleSound();
   else if (e.code === 'KeyB') launchDrone();
-  else if (e.code === 'KeyJ') toggleSignal('left');
-  else if (e.code === 'KeyK') toggleSignal('right');
+  // v15：转向灯全自动（随转向角点亮），不再保留 J/K 手动键
   else if (e.code === 'KeyN') manualEcho();
   else if (e.code === 'KeyH') $('hint-bar').classList.toggle('hidden');
 });
@@ -2318,9 +2358,42 @@ const activeTouches = new Set<number>();
 let primaryTouchId = -1;
 let touchUsed = false;
 
+/**
+ * v15：模态面板检测 —— 开局选关 / 关卡面板 / 画质面板 / 命中剖面 / 战局结算 任一打开时，
+ * 画布不再接收瞄准、开火、滚轮与视角拖动，系统光标恢复显示，避免「菜单里点一下顺手开了一炮」的冲突。
+ */
+function uiBlocking(): boolean {
+  const ids = ['start-screen', 'quality-panel', 'level-panel', 'hitcam-panel', 'match-overlay'];
+  for (const id of ids) {
+    const el = document.getElementById(id);
+    if (!el || el.classList.contains('hidden')) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity || '1') > 0.01) return true;
+  }
+  return false;
+}
+
+let uiCursorOn = false;
+function syncUiCursor(): void {
+  const on = uiBlocking();
+  if (on === uiCursorOn) return;
+  uiCursorOn = on;
+  document.body.classList.toggle('ui-cursor', on);
+  if (on) {
+    keys.clear();
+    hold.forward = hold.back = hold.left = hold.right = false;
+    setScopeHeld(false);
+    viewDragging = false;
+    pointerDragging = false;
+    reticleEl.classList.remove('locked');
+    aimReadout.classList.remove('locked');
+  }
+}
+
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 // v13：炮长镜内滚轮 = 调倍率（2/3/4/6/8/10/12×）；未开镜时滚轮 = OrbitControls 轨道缩放
 canvas.addEventListener('wheel', (e) => {
+  if (uiBlocking()) return;
   if (scopeHeld) {
     e.preventDefault();
     e.stopPropagation();
@@ -2330,6 +2403,7 @@ canvas.addEventListener('wheel', (e) => {
   aimDirty = true;
 }, { passive: false });
 canvas.addEventListener('pointermove', (e) => {
+  if (uiBlocking()) return;
   if (e.pointerType === 'touch') {
     touchUsed = true;
     // 双指捏合/旋转期间不改准星；只跟随主手指
@@ -2358,6 +2432,7 @@ canvas.addEventListener('pointerleave', (e) => {
   pointerInside = false;
 });
 canvas.addEventListener('pointerdown', (e) => {
+  if (uiBlocking()) return;
   if (e.pointerType === 'touch') {
     if (!touchUsed) {
       touchUsed = true;
@@ -2471,8 +2546,6 @@ document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
     else if (act === 'mg') mgBurst();
     else if (act === 'drone') launchDrone();
     else if (act === 'echo') manualEcho();
-    else if (act === 'sig-left') toggleSignal('left');
-    else if (act === 'sig-right') toggleSignal('right');
     else if (act === 'deploy') toggleDeploy();
     else if (act === 'reload') reload();
     else if (act === 'aps') toggleAps();
@@ -2487,6 +2560,8 @@ document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
         resetCamera();
       }
     }
+    // v15：点击按钮后立刻切换光标让位状态（不等下一帧，低帧率下也即时生效）
+    syncUiCursor();
   });
 });
 
@@ -2544,6 +2619,14 @@ function updateReticleDom(): void {
       if (lastAimInfo.clamped) tail += ' · 限位';
       // v12：可命中判定（落点与目标提前量位置误差在容差内）→ 尾缀 + 准心变红
       if (canHitKind) tail = ` · 可命中 ${canHitWho}`;
+      // v15：锁定了敌坦却不可命中 → 明确给出原因，避免玩家只看到「未命中」而不知道为什么（⑲）
+      else if (lastAimInfo.picked === 'tank' || lastAimInfo.picked === 'soldier') {
+        const predRange = lastPrediction ? lastPrediction.range : Infinity;
+        const want = lastAimInfo.wantRange;
+        if (Number.isFinite(predRange) && predRange < want - 6) tail += ' · 弹道被地形/残骸截断';
+        else if (lastAimInfo.clamped) tail += ' · 超出俯仰/方位限位';
+        else tail += ' · 需重新解算（移动目标提前量）';
+      }
       if (scopeHeld) tail += ` · 炮长镜 ×${scopeZoom.toFixed(0)} · 鼠标随动`;
       text = `炮塔 ${yawDeg >= 0 ? '+' : ''}${yawDeg.toFixed(0)}° · 仰角 ${elevDeg >= 0 ? '+' : ''}${elevDeg.toFixed(1)}°${tail}`;
     }
@@ -2640,7 +2723,7 @@ function applyScopeFov(dt: number): void {
   if (Math.abs(scopeK - want) < 0.0015) scopeK = want;
   const s = scopeK * scopeK * (3 - 2 * scopeK);
   const active = want === 1 || scopeK > 0.0008;
-  controls.enabled = !active;
+  controls.enabled = !active && !uiBlocking();
   if (!active) {
     if (scopeActive) {
       scopeActive = false;
@@ -2694,7 +2777,59 @@ function lodZoomBoost(): number {
 }
 
 let canHitAcc = 1;
-/** 可命中判定（20 Hz）：弹道落点 vs 敌坦「带提前量位置」（容差 3.8 m）或弹道预测直接命中敌坦动态球；步兵容差 1.9 m */
+/**
+ * v15 可命中判定（20 Hz，真弹道解算）：
+ * 旧版用「落点与目标的水平距离 ≤3.8 m」判定，落点在目标身后/地形提前着地时会误报「未命中」；
+ * 现在改为沿真实炮口方向、按同一个 240 Hz 二次阻力弹道模型求**弹丸到达目标水平距离时的高度**，
+ * 与目标车体包络（中心 ±1.95 m）比较；同时用 lastPrediction 的射程判断是否被地形/遮挡体提前拦截。
+ */
+// ---------------------------------------------------------------------------
+// v15：敌我车体碰撞 —— 圆盘刚体分离
+//   · 玩家车体对敌/友坦克都是一堵墙，AI 车体也会被顶开（各自按质量比分配位移）
+//   · 被击毁的残骸不参与（见 EnemyTanks.getCollisionUnits），不会再出现“看不见的墙”
+//   · 相对速度超过阈值时补一次金属撞击与火花，并把玩家速度扣掉
+// ---------------------------------------------------------------------------
+let contactThudAt = 0;
+
+function resolveTankContacts(): void {
+  if (!tank || simFrozen) return;
+  const units: Array<{ rig: typeof tank; radius: number; mass: number }> = [];
+  if (enemyTanks) for (const e of enemyTanks.getCollisionUnits()) units.push({ rig: e.rig, radius: e.radius, mass: 1.0 });
+  if (friendlyTanks) for (const f of friendlyTanks.getCollisionUnits()) units.push({ rig: f.rig, radius: f.radius, mass: 1.0 });
+  if (units.length === 0) return;
+  const playerR = 3.5;
+  const p = tank.pos;
+  for (const u of units) {
+    const q = u.rig.pos;
+    const dx = q.x - p.x;
+    const dz = q.z - p.z;
+    const d = Math.hypot(dx, dz);
+    const minD = playerR + u.radius;
+    if (d >= minD || d < 1e-3) continue;
+    const nx = dx / d;
+    const nz = dz / d;
+    const overlap = minD - d;
+    // 玩家每帧的子步已经把车推进去了，这里把重叠按 0.62 / 0.38 分摊推回
+    const pPush = overlap * 0.62;
+    p.x -= nx * pPush;
+    p.z -= nz * pPush;
+    q.x += nx * overlap * 0.38;
+    q.z += nz * overlap * 0.38;
+    // 顶开后的高度由 TankRig 的地形跟随在下一子步自动校正
+    u.rig.speed *= 0.42;
+    const relSpeed = Math.abs(tank.speed) + Math.abs(u.rig.speed);
+    if (relSpeed > 3.2) {
+      tank.speed *= 0.35;
+      if (gameTime - contactThudAt > 0.35) {
+        contactThudAt = gameTime;
+        const cp = new THREE.Vector3((p.x + q.x) * 0.5, p.y + 1.4, (p.z + q.z) * 0.5);
+        effects.sparkBurst(cp, 0xffd090, 10);
+        sound.play('metalHit', { gain: 1.0, distance: cp.distanceTo(camera.position) });
+      }
+    }
+  }
+}
+
 function updateCanHit(dt: number): void {
   if (!tank || viewDragging || reloading || disabledTimer > 0) {
     canHitKind = '';
@@ -2706,40 +2841,68 @@ function updateCanHit(dt: number): void {
   canHitAcc = 0;
   canHitKind = '';
   canHitWho = '';
-  const pred = lastPrediction;
-  if (!pred) return;
-  const ip = pred.impact;
-  const tof = pred.tof;
-  if (!(tof > 0)) return;
+
+  const mz = tank.getMuzzle();
+  const o = mz.origin;
+  const dir = mz.dir;
+  const hl = Math.hypot(dir.x, dir.z);
+  if (hl < 1e-4) return;
+  const dx = dir.x / hl;
+  const dz = dir.z / hl;
+  const elev = Math.asin(Math.max(-1, Math.min(1, dir.y)));
+  const cosE = Math.max(0.2, Math.cos(elev));
+  const predRange = lastPrediction ? lastPrediction.range : Infinity;
+
+  // ---- 敌坦：3 次迭代求「弹丸到达时的目标位置」 ----
   if (enemyTanks) {
     const targets = enemyTanks.getAimTargets();
-    let best = Infinity;
     let bestId = -1;
+    let bestErr = Infinity;
+    let bestTankId = -1;
     for (const tg of targets) {
-      const lx = tg.x + tg.vx * tof;
-      const lz = tg.z + tg.vz * tof;
-      const d = Math.hypot(ip.x - lx, ip.z - lz);
-      if (d < best) {
-        best = d;
+      let px = tg.x;
+      let pz = tg.z;
+      let distH = Math.hypot(px - o.x, pz - o.z);
+      for (let it = 0; it < 3; it++) {
+        const tof = distH / Math.max(60, 260 * cosE) * 1.06; // 二次阻力的平均速度略低于初速
+        px = tg.x + tg.vx * tof;
+        pz = tg.z + tg.vz * tof;
+        distH = Math.hypot(px - o.x, pz - o.z);
+      }
+      if (distH < 8 || distH > 900) continue;
+      // 被地形/岩石/残骸提前挡住 → 不算可命中
+      if (Number.isFinite(predRange) && predRange < distH - 2.5) continue;
+      const shellY = trajectoryHeightAt(o, dx, dz, elev, distH);
+      if (!Number.isFinite(shellY)) continue;
+      const targetY = groundAt(px, pz) + 1.32;
+      const err = Math.abs(shellY - targetY);
+      // 车体包络：中心 1.32 m，上下各 1.95 m（含炮塔）；取最小误差者
+      if (err < 1.95 && err < bestErr) {
+        bestErr = err;
         bestId = tg.id;
       }
     }
-    if (bestId >= 0 && (pred.kind === 'tank' || best <= 3.8)) {
+    if (bestId >= 0 && bestErr < 1.95) {
       canHitKind = 'tank';
       canHitWho = `敌坦 ${String.fromCharCode(945 + bestId)}`;
+      void bestTankId;
       return;
     }
   }
+
+  // ---- 步兵：目标中心 0.9 m，包络 ±0.78 m ----
   if (soldiers) {
-    const st = soldiers.getAimTargets();
-    let best = Infinity;
-    for (const tg of st) {
-      const d = Math.hypot(ip.x - tg.x, ip.z - tg.z);
-      if (d < best) best = d;
-    }
-    if (best <= 1.9) {
-      canHitKind = 'soldier';
-      canHitWho = '步兵';
+    for (const tg of soldiers.getAimTargets()) {
+      const distH = Math.hypot(tg.x - o.x, tg.z - o.z);
+      if (distH < 6 || distH > 700) continue;
+      if (Number.isFinite(predRange) && predRange < distH - 1.5) continue;
+      const shellY = trajectoryHeightAt(o, dx, dz, elev, distH);
+      if (!Number.isFinite(shellY)) continue;
+      if (Math.abs(shellY - (groundAt(tg.x, tg.z) + 0.9)) <= 0.78) {
+        canHitKind = 'soldier';
+        canHitWho = '步兵';
+        return;
+      }
     }
   }
 }
@@ -2757,6 +2920,8 @@ function frame(): void {
     perfWallAcc += wallMs / 1000;
     // 注意：此处不做也不允许做任何自动画质/分辨率降档——画质只由用户在画质菜单手动设定
   }
+  // v15：模态面板打开时让位鼠标（系统光标恢复、画布输入停止、轨道控制禁用）
+  syncUiCursor();
   const rawDt = Math.min(0.4, clock.getDelta());
   const dt = Math.min(0.05, rawDt);
   const steps = Math.max(1, Math.min(8, Math.ceil(rawDt / 0.05)));
@@ -2894,6 +3059,9 @@ function frame(): void {
         }
         if (drones && aaShooters && aaShooters.length > 0) drones.enemyAA(wdt, aaShooters);
       }
+      // v15：敌我车体碰撞（玩家 vs 存活敌/友坦克）
+      resolveTankContacts();
+      tank.syncWorld();
     } else {
       tank.syncWorld();
     }
@@ -2992,9 +3160,11 @@ function frame(): void {
   if (desertLevel.ready) desertLevel.update(rawDt, camera);
   sound.updateEnv(rawDt);
 
-  // 指示器：仅保留弹道落点指示器（橙色落点环 + 脉冲环 + 图钉 + 标线，由实际炮口位姿按 240 Hz 弹道实时预测）
-  if (tank && indicators) {
-    lastPrediction = indicators.update(dt, tank.getMuzzle(), camera);
+  // v15：去掉浮空的落点指示器（3D 落点环/图钉/标线已移除）——只保留鼠标瞄准指示器与 2D 弹道读数；
+  // lastPrediction 仍然按同一套 240 Hz 弹道模型解算，供 HUD 落点坐标与「可命中」判定使用。
+  if (tank) {
+    const mz = tank.getMuzzle();
+    lastPrediction = predictImpact(mz.origin, mz.dir);
   }
   // v12：可命中判定（准心变红）→ 准星 DOM
   updateCanHit(dt);
@@ -3026,6 +3196,13 @@ function frame(): void {
   // 此时直接渲染到默认帧缓冲：three 在 renderTarget=null 时按 renderer.toneMapping(ACESFilmic) + outputColorSpace(sRGB) 输出，与 OutputPass 等价，
   // 省去 2 次全屏 blit + RT 切换（低配画质档收益最明显）；只要任一后期效果开启则仍走 EffectComposer 完整链路。
   renderer.info.reset();
+  // v15：阴影图节流 —— 太阳阴影相机按纹素对齐并跟随车体，静态阴影本身不会漂移；
+  // 车体/单位的动态阴影以 30 Hz（奇数帧跳过）刷新即可，省掉一半阴影 pass 的 draw call，
+  // 画面几乎无差别（阴影只滞后 1 帧 ≈16 ms），属于纯性能收益，不改变画质设定。
+  if (renderer.shadowMap.autoUpdate === false) {
+    shadowTick = (shadowTick + 1) & 1;
+    renderer.shadowMap.needsUpdate = shadowTick === 0;
+  }
   if (!volPass.enabled && !bloom.enabled && !heatPass.enabled && !fxaaPass.enabled && composerMsaa === 0) {
     renderer.setRenderTarget(null);
     renderer.render(scene, camera);
@@ -3063,14 +3240,10 @@ async function boot(): Promise<void> {
     (window as any).__ARK9_STATS__ = stats;
     // 在玩家炮塔绑定（TankRig 会重挂 ARK9_ROOT/履带节点）之前克隆一份完整车体作为敌坦模板
     baseTankScene = gltf.scene.clone(true);
-    // v13：在 TankRig 改写层级之前，从原始 GLB 场景一次性派生 LOD1 中模 / LOD2 远模模板（全部友军/敌军共用）
-    try {
-      tankLod = buildTankLodTemplate(gltf.scene);
-      (window as any).__ARK9_LOD_STATS__ = tankLod.stats;
-    } catch (err) {
-      console.warn('[ARK9] 坦克 LOD 模板构建失败，将只用 L0：', err);
-      tankLod = null;
-    }
+    // v15：彻底废弃 LOD1/LOD2 低模 —— 敌我坦克全距离复用这份原始高精度车体（L0），
+  // 只按距离做「实时解算」：远距关阴影/软体天线，超远关履带链节逐帧运动学，几何本身永不替换。
+  tankLod = null;
+  (window as any).__ARK9_LOD_STATS__ = { discarded: true, l0Only: true, note: 'v15: low-poly LOD removed; high-poly L0 at all distances' };
     // v12：命中三维剖面（独立小 WebGLRenderer，克隆玩家车体模板 + 内部模块 + 剖切平面）
     hitCam = new HitCam($<HTMLCanvasElement>('hitcam-canvas'), baseTankScene);
     $('hitcam-close').addEventListener('click', () => hideHitcam());
@@ -3083,7 +3256,7 @@ async function boot(): Promise<void> {
     tank = new TankRig(nodes);
     scene.add(tank.root);
     tank.syncWorld();
-    indicators = new Indicators(scene);
+    // v15：不再创建 3D 落点指示器（用户判定其无用且浮空）
     // v10：履带轨迹带 + 「蜂群」无人机编队（复用 GLB 弹射管内折叠无人机节点的 PBR 材质）
     trackMarks = new TrackMarks(scene);
     drones = new DroneSquad(scene, tank, effects);
@@ -3271,6 +3444,8 @@ async function boot(): Promise<void> {
       },
       fxDebug: () => effects.debugState(),
       fxClear: () => effects.clearAll(),
+      /** v15：冻结/恢复特效时间（截图与观测单帧粒子形态用） */
+      fxPause: (p: boolean) => { effects.paused = !!p; return effects.paused; },
       // 验收探针用：在 freezeSim(true) 状态下按精确时间步推进特效系统（激波前缘 Sedov–Taylor 解算 / 碎屑 / 烟团），不推进战斗模拟
       fxStep: (dt: number, n = 1) => {
         if (!(dt > 0) || !(n > 0)) return;
@@ -3283,7 +3458,49 @@ async function boot(): Promise<void> {
       toggleRcwsAuto,
       toggleSound,
       mgBurst,
-      indicator: () => indicators?.debugState ?? null,
+      indicator: () => null,
+      // ---- v15 调试/验收接口 ----
+      audioInfo: () => sound.spatialInfo(),
+      volFar: () => ({
+        farDensity: Number(volPass.material.uniforms.uFarDensity.value.toFixed(6)),
+        skyDist: volPass.material.uniforms.uSkyDist.value,
+        maxDist: volPass.material.uniforms.uMaxDist.value,
+      }),
+      /** v15：沙面着色器调参（探针用）—— ripple=解析风纹强度 / pert=细节法线强度 / detail=细节频率 / baseNormal=基础法线贴图强度 */
+      sandLook: (o?: { ripple?: number; pert?: number; detail?: number; baseNormal?: number }) => {
+        let mat: THREE.MeshStandardMaterial | null = null;
+        desertLevel.group.traverse((obj) => {
+          const m = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+          if (m && (m as unknown as { userData?: { sandUniforms?: unknown } }).userData?.sandUniforms) mat = m;
+        });
+        if (!mat) return null;
+        const u = (mat as unknown as { userData: { sandUniforms: Record<string, { value: number }> } }).userData.sandUniforms;
+        if (o) {
+          if (typeof o.ripple === 'number') u.uSandRipple.value = o.ripple;
+          if (typeof o.pert === 'number') u.uSandPert.value = o.pert;
+          if (typeof o.detail === 'number') u.uSandDetailScale.value = o.detail;
+          if (typeof o.baseNormal === 'number') (mat as THREE.MeshStandardMaterial).normalScale.set(o.baseNormal, o.baseNormal);
+        }
+        return {
+          ripple: u.uSandRipple.value,
+          pert: u.uSandPert.value,
+          detail: u.uSandDetailScale.value,
+          baseNormal: (mat as THREE.MeshStandardMaterial).normalScale.x,
+          hasBaseNormalMap: !!(mat as THREE.MeshStandardMaterial).normalMap,
+          cacheKey: (mat as THREE.Material).customProgramCacheKey(),
+        };
+      },
+      collisions: () => ({
+        enemies: enemyTanks ? enemyTanks.getCollisionUnits().length : 0,
+        friendlies: friendlyTanks ? friendlyTanks.getCollisionUnits().length : 0,
+        deadEnemies: (enemyTanks?.debug().list ?? []).filter((t) => t.state === 'dead').length,
+      }),
+      shadowState: () => ({
+        autoUpdate: renderer.shadowMap.autoUpdate,
+        needsUpdate: renderer.shadowMap.needsUpdate,
+        tick: shadowTick,
+        mapSize: sun.castShadow ? sun.shadow.mapSize.x : 0,
+      }),
       aim: () => lastAimInfo,
       prediction: () =>
         lastPrediction
@@ -3439,6 +3656,7 @@ async function boot(): Promise<void> {
           const steps = Math.max(1, Math.min(8, Math.ceil(dt / 0.05)));
           const dtSim = dt / steps;
           for (let s = 0; s < steps; s++) tank.update(dtSim, input);
+          resolveTankContacts();
           tank.syncWorld();
           const wSteps = Math.min(steps, 2);
           const wdt = dtSim / wSteps;
@@ -3502,6 +3720,29 @@ async function boot(): Promise<void> {
         panelOpen: isQualityPanelOpen(),
       }),
       preset: (name: Exclude<QualityPresetName, 'custom'>) => selectQualityPreset(name),
+      /** v15：逐项画质调试（探针用于二分定位渲染问题） */
+      qualityPatch: (p: Partial<QualitySettings>) => { patchQuality(p); return { ...quality }; },
+      qualityState: () => ({ ...quality }),
+      /** v15 调试：扫描后期缓冲里的 NaN/Inf 与亮度（which: 1/2 对应 composer 双缓冲） */
+      scanRT: (which: 1 | 2) => scanRenderTarget(which),
+      /** v15 调试：临时摘掉 composer 双缓冲的深度贴图，用来验证「深度贴图 + 泛光叠加」是否互相干扰 */
+      rtDetachDepth: () => {
+        for (const rt of [composer.renderTarget1, composer.renderTarget2]) {
+          rt.depthTexture = null;
+          rt.dispose();
+        }
+        return true;
+      },
+      rtInfo: () => [composer.renderTarget1, composer.renderTarget2].map((rt) => ({
+        w: rt.width,
+        h: rt.height,
+        type: rt.texture.type,
+        format: rt.texture.format,
+        colorSpace: rt.texture.colorSpace,
+        samples: rt.samples,
+        hasDepthTex: !!rt.depthTexture,
+        depthBuffer: rt.depthBuffer,
+      })),
       setQuality: (patch: Partial<QualitySettings>) => patchQuality(patch),
       openQuality: (on: boolean) => toggleQualityPanel(on),
       // 关卡调试接口
@@ -3679,7 +3920,7 @@ async function boot(): Promise<void> {
         solverMode: 'local-frontend',
         camera: camera.position.toArray(),
         target: controls.target.toArray(),
-        indicator: indicators?.debugState ?? null,
+        indicator: null,
         aim: lastAimInfo,
         shots: localShots.length,
         armor: Number(playerArmor.toFixed(1)),

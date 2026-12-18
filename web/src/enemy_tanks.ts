@@ -480,7 +480,7 @@ export class EnemyTanks {
     const rig = t.rig;
     const muzzle = rig.getMuzzle();
     const ox = muzzle.origin.x, oy = muzzle.origin.y, oz = muzzle.origin.z;
-    const lead = this.rnd() * 0.7 + 0.35; // 提前量系数 0.35–1.0（不完全预测，给玩家机动空间）
+    const lead = this.rnd() * 0.3 + 0.7; // v15：提前量系数 0.7–1.0（AI 会正确预判，但仍有 30% 欠量给玩家机动空间）
     // 提前量迭代（3 次）：解算器直接瞄准目标脚下地面（弹着点，贴合地形高度），命中/溅射结算以弹着点水平距为准
     const targetPt = new THREE.Vector3(tx, groundAt(tx, tz) + 0.05, tz);
     let tt = Math.max(0.2, Math.hypot(targetPt.x - ox, targetPt.z - oz) / SHELL_V);
@@ -496,10 +496,10 @@ export class EnemyTanks {
       }
     }
     const dir = solved.dir.clone();
-    // 随机散布：约 ±0.4–0.6°（远距离有概率打偏，给主动防御留出反应窗口）
-    dir.x += (this.rnd() - 0.5) * 0.016;
-    dir.y += (this.rnd() - 0.5) * 0.010;
-    dir.z += (this.rnd() - 0.5) * 0.016;
+    // 随机散布：约 ±0.35°（v15 收窄，远距离不再固定打偏）
+    dir.x += (this.rnd() - 0.5) * 0.010;
+    dir.y += (this.rnd() - 0.5) * 0.006;
+    dir.z += (this.rnd() - 0.5) * 0.010;
     dir.normalize();
     const sol = integrateShell(muzzle.origin, dir);
     const shotId = this.effects.spawnShot(
@@ -559,7 +559,7 @@ export class EnemyTanks {
     t.shotsFired++;
     this.totalShots++;
     // v12：自动装弹机 / 乘员舱受损 → 装填时间乘惩罚系数
-    t.cooldown = (4.0 + this.rnd() * 2.4) * (t.reloadMulT > 0 ? t.reloadMul : 1);
+    t.cooldown = (3.2 + this.rnd() * 1.8) * (t.reloadMulT > 0 ? t.reloadMul : 1);
   }
 
   private camApprox(): THREE.Vector3 {
@@ -578,12 +578,34 @@ export class EnemyTanks {
     const dx = target.x - t.rig.pos.x;
     const dz = target.z - t.rig.pos.z;
     const dist = Math.hypot(dx, dz);
-    if (dist < 45 || dist > 720) return;
-    const m = t.rig.getMuzzle();
-    const want = new V3(dx, groundAt(target.x, target.z) + 1.35 - m.origin.y, dz).normalize();
-    const ang = Math.acos(clamp(m.dir.dot(want), -1, 1));
-    if (ang > 0.055) return;
+    if (dist < 45 || dist > 780) return;
+    // v15：开火门限改用「炮塔水平方位误差」。
+    // 旧判定用炮口 3D 方向与目标直线的夹角 <3.15°，但炮口已经按弹道抬角抬起，300 m 外抬角就超过门限，
+    // 导致敌坦永远卡在“瞄准但不开火”的弱智状态。方位对准 + 视线通畅才是正确的开火条件。
+    const bearing = Math.atan2(dx, dz);
+    const yawErr = Math.abs(shortestAngle(bearing - t.rig.turretWorldYaw));
+    if (yawErr > 0.085) return;
+    // 视线检查：炮口到目标之间若被岩石/残骸挡住，不开火而是换位（避免对着掩体打空炮）
+    const m0 = t.rig.getMuzzle();
+    const eyeY = groundAt(target.x, target.z) + 1.2;
+    let blocked = false;
+    for (let k = 1; k <= 5; k++) {
+      const f = k / 6;
+      const sx = m0.origin.x + (target.x - m0.origin.x) * f;
+      const sz = m0.origin.z + (target.z - m0.origin.z) * f;
+      const sy = m0.origin.y + (eyeY - m0.origin.y) * f;
+      if (pointInAny(sx, sy, sz) !== null) {
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) {
+      t.waypoint.set(t.rig.pos.x + Math.cos(bearing) * 24 * t.flankSign, 0, t.rig.pos.z - Math.sin(bearing) * 24 * t.flankSign);
+      return;
+    }
     this.fireAtTarget(t, target.x, target.z, targetVel);
+    // 打了就跑：中近距离打完立刻换位，不再原地站着等装填
+    if (dist < 300 && t.state === 'hold' && this.rnd() < 0.5) this.enterState(t, 'flank', 3.0 + this.rnd() * 1.6);
   }
 
   /** 主炮落点范围伤害（玩家/友军开火 → 命中敌坦）。
@@ -1089,13 +1111,14 @@ export class EnemyTanks {
       switch (t.state) {
         case 'advance': {
           this.driveTo(t, t.waypoint, 0.72, dt);
-          if (dist <= 345 || t.stateTimer <= 0) this.enterState(t, 'hold', 3.6 + this.rnd() * 2.8);
+          // v15：推进到 300 m 内才停车射击（旧值 345 m 让敌坦停在火力边缘、命中率极低）
+          if (dist <= 300 || t.stateTimer <= 0) this.enterState(t, 'hold', 2.8 + this.rnd() * 2.0);
           break;
         }
         case 'hold': {
-          // 停车射击；若玩家拉远 >420m 则继续推进
+          // 停车射击；若玩家拉远 > 360 m 则继续推进
           t.rig.update(dt, { throttle: 0, steer: 0, manualTurret: 0, manualElev: 0 });
-          if (dist > 430) this.enterState(t, 'advance', 6);
+          if (dist > 360) this.enterState(t, 'advance', 6);
           else if (t.stateTimer <= 0) {
             if (this.rnd() < 0.62) this.enterState(t, 'flank', 5.5 + this.rnd() * 2.5);
             else this.enterState(t, 'advance', 5 + this.rnd() * 2);
@@ -1177,6 +1200,16 @@ export class EnemyTanks {
       tris += d.tris[d.level];
     }
     return { levels, tris: Math.round(tris) };
+  }
+
+  /** v15：车体碰撞数据源 —— 仅存活坦克；被击毁的残骸不再参与碰撞（避免看不见的墙） */
+  getCollisionUnits(): Array<{ id: number; rig: TankRig; radius: number; alive: boolean }> {
+    const out: Array<{ id: number; rig: TankRig; radius: number; alive: boolean }> = [];
+    for (const t of this.tanks) {
+      if (t.state === 'dead') continue;
+      out.push({ id: t.id, rig: t.rig, radius: 3.55, alive: true });
+    }
+    return out;
   }
 
   /** 鼠标指向拾取：存活敌坦的瞄准包围球（地面中心 x,z、球心高度 y、半径 r）与当前速度（供弹道提前量） */

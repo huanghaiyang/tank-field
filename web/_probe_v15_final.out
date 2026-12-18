@@ -1,0 +1,41 @@
+{
+ "ok": true,
+ "shots": [
+  "v15_final2_default_high.png",
+  "v15_final2_battle_high.png",
+  "v15_final2_echo_high.png",
+  "v15_final2_scope_high.png",
+  "v15_final2_sand_high.png",
+  "v15_final2_wreck_high.png",
+  "v15_final2_menu_high.png",
+  "v15_final2_ultra.png"
+ ],
+ "ui": {
+  "hint": 5,
+  "actions": 12,
+  "signalButtons": 0
+ },
+ "panel": {
+  "body": true,
+  "cursor": "default",
+  "open": true,
+  "reticle": "0"
+ },
+ "lodTemplate": null,
+ "coll": [
+  {
+   "enemies": 6,
+   "friendlies": 10,
+   "deadEnemies": 0
+  },
+  {
+   "enemies": 6,
+   "friendlies": 10,
+   "deadEnemies": 0
+  }
+ ],
+ "kill": {
+  "error": "no target"
+ },
+ "errors": []
+}

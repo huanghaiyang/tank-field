@@ -477,17 +477,19 @@ button.chip:hover { border-color: var(--line-strong); background: rgba(18, 58, 7
 #cursor-reticle.hit svg circle:last-of-type { fill: #fff1c8; }
 #cursor-reticle.hit .hit-tag { display: block; }
 
-/* ---------- v13 右键炮长镜：圆形分划固定在屏幕中心（= 炮管轴线），暗角遮住镜外视野 ---------- */
+/* ---------- v15 右键炮长镜：整屏光学放大（狙击镜式），镜外视野不再涂黑 ---------- */
 #scope-overlay { position: fixed; inset: 0; z-index: 38; pointer-events: none; display: none; animation: scope-in 0.22s ease-out; }
 body.scope-on #scope-overlay { display: block; }
 @keyframes scope-in { from { opacity: 0; } to { opacity: 1; } }
 .scope-mask {
   position: absolute; inset: 0;
-  background: radial-gradient(circle at 50% 50%, rgba(0, 0, 0, 0) 0 186px, rgba(1, 4, 8, 0.42) 190px, rgba(1, 4, 8, 0.88) 214px, rgba(1, 4, 8, 0.975) 260px, rgba(1, 4, 8, 0.99) 100%);
+  /* 只保留镜筒边缘的轻微光学渐晕（中心 0 → 四角 18%），不影响圈外观测 */
+  background: radial-gradient(circle at 50% 50%, rgba(1, 4, 8, 0) 0 42vmin, rgba(1, 4, 8, 0.05) 62vmin, rgba(1, 4, 8, 0.16) 92vmin, rgba(1, 4, 8, 0.26) 130vmin);
 }
 .scope-ring {
-  position: absolute; left: 50%; top: 50%; width: 360px; height: 360px; margin: -180px 0 0 -180px;
-  border-radius: 50%; filter: drop-shadow(0 0 12px rgba(60, 200, 255, 0.4));
+  position: absolute; left: 50%; top: 50%; width: min(84vmin, 720px); height: min(84vmin, 720px);
+  margin: calc(min(84vmin, 720px) / -2) 0 0 calc(min(84vmin, 720px) / -2);
+  border-radius: 50%; filter: drop-shadow(0 0 12px rgba(60, 200, 255, 0.32));
 }
 .scope-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 /* 炮长镜内：准星跟随鼠标（v14：镜内移动鼠标直接随动瞄准，不再冻结炮管） */
@@ -502,6 +504,12 @@ body.scope-on #cursor-reticle { opacity: 0.95; }
   background: rgba(4, 14, 20, 0.82); border: 1px solid var(--line); border-radius: 2px;
 }
 body.scope-on #aim-readout { opacity: 0.92; }
+
+/* ---------- v15 菜单打开时让位给系统光标：避免“看不见鼠标 / 与游戏准星抢指针” ---------- */
+body.ui-cursor, body.ui-cursor * { cursor: default !important; }
+body.ui-cursor button, body.ui-cursor .q-preset, body.ui-cursor [data-action], body.ui-cursor [data-preset] { cursor: pointer !important; }
+body.ui-cursor #cursor-reticle, body.ui-cursor #aim-readout { opacity: 0 !important; }
+body.ui-cursor #scope-overlay { display: none !important; }
 
 /* ---------- v14 战局结算（占点 / 全歼） ---------- */
 .match-overlay {

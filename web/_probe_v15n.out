@@ -1,0 +1,80 @@
+{
+ "ok": false,
+ "errors": [],
+ "aim": [
+  {
+   "id": 0,
+   "onScreen": true,
+   "screen": [
+    255,
+    197
+   ],
+   "picked": "tank",
+   "canHit": {
+    "kind": "",
+    "who": ""
+   },
+   "pred": 434.37181363509274
+  },
+  {
+   "id": 1,
+   "onScreen": true,
+   "screen": [
+    1374,
+    199
+   ],
+   "picked": "tank",
+   "canHit": {
+    "kind": "",
+    "who": ""
+   },
+   "pred": 434.37181363509274
+  },
+  {
+   "id": 2,
+   "onScreen": true,
+   "screen": [
+    592,
+    184
+   ],
+   "picked": "tank",
+   "canHit": {
+    "kind": "",
+    "who": ""
+   },
+   "pred": 434.37181363509274
+  },
+  {
+   "id": 3,
+   "onScreen": true,
+   "screen": [
+    980,
+    159
+   ],
+   "picked": "tank",
+   "canHit": {
+    "kind": "",
+    "who": ""
+   },
+   "pred": 434.37181363509274
+  },
+  {
+   "id": 4,
+   "onScreen": false,
+   "screen": {
+    "x": -201.0972647918558,
+    "y": 160.65519035257705,
+    "onScreen": false
+   }
+  },
+  {
+   "id": 5,
+   "onScreen": false,
+   "screen": {
+    "x": 1846.3415700256264,
+    "y": 165.39126013173762,
+    "onScreen": false
+   }
+  }
+ ]
+}

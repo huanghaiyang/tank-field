@@ -1,0 +1,11 @@
+{
+ "ok": true,
+ "errors": [],
+ "shots": [
+  "v15_final_high_default.png",
+  "v15_final_echo_high.png",
+  "v15_final_battle_high.png",
+  "v15_final_scope_high.png",
+  "v15_final_ultra.png"
+ ]
+}

@@ -11,8 +11,14 @@ import type { TankLodLevel, TankLodPart, TankLodTemplate } from './tank_lod';
  *  T2=500 m：500 m 处屏占高约 5.5 px，LOD2（2,000–5,000 三角形可辨识坦克：首上/首下车体、双履带、轮圆柱、楔形炮塔、RCWS、12 边炮管 +
  *    炮口制退器，复用原 PBR 材质与米制 UV）足够。
  *  开镜（炮长镜）时由调用方传入 zoomBoost（最多 4×），把远处目标的有效距离拉近以提升档位，保证镜内精度。 */
-export const LOD_TIER1_DIST = 110;
-export const LOD_TIER2_DIST = 500;
+/**
+ * v15：不再使用 LOD 低模。所有距离都渲染原始高精度车体（L0），距离只用于「实时解算」轻量项：
+ *  - LOD_TIER1_DIST 以内：完整细节 + 投射/接收阴影 + 每帧履带/软体天线解算；
+ *  - 超过 TIER1：仍用同一套高模几何（无任何替换），但关闭阴影投射与天线软体等逐帧开销；
+ *  - 超过 TIER2：保留高模可见性，仅跳过履带链节逐帧运动学（远到看不出链节位移）。
+ */
+export const LOD_TIER1_DIST = 68;
+export const LOD_TIER2_DIST = 460;
 
 /** ARK-9 车辆运动学 + 可动部件绑定：车体行进/转向、悬挂/轮系/自适应履带、炮塔/火炮、后坐、姿态展开。 */
 
@@ -247,14 +253,21 @@ export class TankRig {
   private signalLamps: Array<{ mat: THREE.MeshBasicMaterial; glow: THREE.Sprite; side: 'left' | 'right' }> = [];
   private signalLit = false;
   private signalBlinkCount = 0;
+  /** v15：转向灯自动模式（打方向即亮，回正后 0.9 s 自动熄灭；不再需要手动按键） */
+  private signalAuto = true;
+  private signalHoldT = 0;
   /** 炮口制退器中心（gunRecoil 局部坐标 z：制退器 bbox 整机 z 7.38–7.80，gunRecoil 原点 z 0.85） */
   private static readonly BRAKE_LOCAL_Z = 6.74;
   /** 无人机弹射管内的折叠无人机节点（RIG_Drone_D01..D06，放出时隐藏对应节点） */
   private dronePods: THREE.Object3D[] = [];
 
-  // ---- v13 LOD（仅 simple 模式：友军 / 敌军坦克）----
+  // ---- v13/v15 距离解算（仅 simple 模式：友军 / 敌军坦克；几何始终为 L0 原模）----
   private lod: TankLodBinding | null = null;
   private lodLevel: TankLodLevel = 0;
+  /** 远距（≥LOD_TIER1_DIST）：关闭阴影投射 / 天线软体逐帧解算 */
+  lodFar = false;
+  /** 超远（≥LOD_TIER2_DIST）：跳过履带链节逐帧运动学 */
+  lodVeryFar = false;
   /** L0 原始网格（切到 LOD1/2 时整组隐藏）；首次切档时惰性收集 */
   private lodL0: THREE.Mesh[] | null = null;
   /** 三档三角形数 [L0, LOD1, LOD2]（用于调试钩子统计） */
@@ -603,6 +616,11 @@ export class TankRig {
     return this.apsPods[side];
   }
 
+  /** v15：模型自带的烟雾弹舱节点（ARK9_SMOKE_L / ARK9_SMOKE_R）——功能直接挂在这两个原有节点上 */
+  getSmokePod(side: 'L' | 'R'): THREE.Object3D | null {
+    return this.root.getObjectByName(side === 'L' ? 'ARK9_SMOKE_L' : 'ARK9_SMOKE_R') ?? null;
+  }
+
   /** 弹射管数量（= 舱盖数量） */
   droneCapCount(): number {
     return this.droneCaps.length;
@@ -635,6 +653,26 @@ export class TankRig {
   }
 
   /** 转向灯开关（再次调用同一方向即关闭；关闭时立即熄灭灯罩与辉光） */
+  /** v15：自动转向灯 —— steer>0 为右转、<0 为左转；回正 0.9 s 后自动熄灭 */
+  private updateSignalAuto(steer: number, dt: number): void {
+    if (!this.signalAuto) return;
+    const want: 'left' | 'right' | null = steer > 0.28 ? 'right' : steer < -0.28 ? 'left' : null;
+    if (want) {
+      this.signalHoldT = 0.9;
+      if (this.signalMode !== want) {
+        this.signalMode = want;
+        // 左右切换时立刻改写灯罩（旧实现只在关闭时刷新，导致换向不亮）
+        this.applySignalLamps(true);
+      }
+    } else if (this.signalMode !== 'off') {
+      this.signalHoldT -= dt;
+      if (this.signalHoldT <= 0) {
+        this.signalMode = 'off';
+        this.applySignalLamps(false);
+      }
+    }
+  }
+
   setSignal(mode: 'off' | 'left' | 'right'): 'off' | 'left' | 'right' {
     this.signalMode = mode === 'off' ? 'off' : this.signalMode === mode ? 'off' : mode;
     if (this.signalMode === 'off') this.applySignalLamps(false);
@@ -787,37 +825,39 @@ export class TankRig {
     return out;
   }
 
-  /** 切换 LOD 档位（0 = L0 原模，1 = 中模，2 = 远模）。无 LOD 绑定（玩家车）时恒为 0 */
+  /** v15：低模已整体废弃 —— 任何 setLod 请求都强制显示 L0 原始高模（保留 API 供旧代码/探针调用） */
   setLod(level: TankLodLevel, force = false): void {
-    if (!this.lod) {
-      this.lodLevel = 0;
-      return;
+    void level;
+    void force;
+    if (this.lod) {
+      const l0 = this.lodL0 ?? this.collectLodL0();
+      for (const m of l0) if (!m.visible) m.visible = true;
+      for (const g of this.lod.l1) if (g.visible) g.visible = false;
+      for (const g of this.lod.l2) if (g.visible) g.visible = false;
     }
-    if (level === this.lodLevel && !force) return;
-    this.lodLevel = level;
-    const l0 = this.lodL0 ?? this.collectLodL0();
-    const show0 = level === 0;
-    for (const m of l0) if (m.visible !== show0) m.visible = show0;
-    for (const g of this.lod.l1) g.visible = level === 1;
-    for (const g of this.lod.l2) g.visible = level === 2;
+    this.lodLevel = 0;
   }
 
-  /** 每帧 LOD 选择：按相机到车体距离 + 15% 迟滞；enabled=false（画质菜单关闭 LOD）时强制 L0；
-   *  zoomBoost > 1（炮长镜放大中）时把距离除以该系数，再选档（远处目标在镜内保持更精细的模型） */
+  /**
+   * v15 实时距离解算：几何恒为 L0 原模（绝不切换低模），只切换「逐帧开销档」。
+   * 返回 0 表示全细节；1 = 远距（关阴影 / 天线简化）；2 = 超远（再关履带链节逐帧运动学）。
+   */
   updateLod(camPos: THREE.Vector3, enabled = true, zoomBoost = 1): TankLodLevel {
-    if (!this.lod) return 0;
-    if (!enabled) {
-      this.setLod(0);
-      return 0;
-    }
     const d = this.root.position.distanceTo(camPos) / (zoomBoost > 1 ? zoomBoost : 1);
-    const cur = this.lodLevel;
-    // 目标档位（含 15% 迟滞）：先按 d 与滞后阈值求目标，再从当前档位一步跨到目标（换车/开关 LOD/开镜后首帧即到位，无需逐帧爬档）
-    let want: TankLodLevel;
-    if (d > LOD_TIER2_DIST * (cur === 2 ? 0.87 : 1.15)) want = 2;
-    else if (d > LOD_TIER1_DIST * (cur >= 1 ? 0.87 : 1.15)) want = 1;
-    else want = 0;
-    if (want !== cur) this.setLod(want);
+    const want: TankLodLevel = !enabled ? 0 : d > LOD_TIER2_DIST * (this.lodLevel === 2 ? 0.9 : 1.1) ? 2 : d > LOD_TIER1_DIST * (this.lodLevel >= 1 ? 0.9 : 1.1) ? 1 : 0;
+    if (want !== this.lodLevel) {
+      const wasShadow = this.lodLevel === 0;
+      const nowShadow = want === 0;
+      this.lodLevel = want;
+      this.lodFar = want >= 1;
+      this.lodVeryFar = want >= 2;
+      if (wasShadow !== nowShadow) this.setLodShadows(nowShadow);
+    }
+    return this.lodLevel;
+  }
+
+  /** 距离解算档位（0 全细节 / 1 远距 / 2 超远）——几何不变，仅逐帧开销不同 */
+  getDetailTier(): number {
     return this.lodLevel;
   }
 
@@ -1362,6 +1402,8 @@ export class TankRig {
     this.yawRate += (targetYawRate - this.yawRate) * Math.min(1, dt * 5.0);
     if (Math.abs(input.steer) < 0.01 && Math.abs(this.yawRate) < 0.01) this.yawRate = 0;
     this.yaw += this.yawRate * dt;
+    // v15：转向灯自动联动（打方向即亮对应侧，回正后延时熄灭）
+    this.updateSignalAuto(input.steer, dt);
 
     // ---- 位置积分（玩家坦：车体轮廓撞到残骸/晶柱/台地/高岩时阻挡并尝试单轴滑动）----
     const fx = Math.sin(this.yaw);

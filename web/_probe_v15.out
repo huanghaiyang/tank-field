@@ -1,0 +1,26 @@
+{
+ "ok": true,
+ "fatal": null,
+ "errors": [],
+ "steps": [
+  "lod",
+  "audio",
+  "collision",
+  "shadow",
+  "desert",
+  "fxBefore",
+  "apsDonut",
+  "volFar",
+  "echoReady",
+  "scope",
+  "ui",
+  "menuCursor",
+  "menuCursorClosed",
+  "terrain",
+  "aps",
+  "aiCombat",
+  "deadCollider",
+  "fxAfter",
+  "perf"
+ ]
+}

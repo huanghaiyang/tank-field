@@ -39,6 +39,8 @@ uniform float uTime;
 uniform float uDustDensity;  // 近地沙尘附加浓度 σ_d (1/m)
 uniform float uDustHeight;   // 沙尘层厚度 H_d (m)
 uniform float uRayStrength; // 太阳体积光束强度系数
+uniform float uFarDensity;   // v15：远场大气透视（与高度无关的距离消光 1/m）
+uniform float uSkyDist;      // 天空像素的等效光学路径（m）
 varying vec2 vUv;
 
 float hgPhase(float cosT, float g) {
@@ -56,8 +58,23 @@ float hash12(vec2 p) {
 void main() {
   vec4 scene = texture2D(tDiffuse, vUv);
   float depth = texture2D(tDepth, vUv).x;
+  float cosTSky = 0.0;
   if (depth >= 0.99995) {
-    gl_FragColor = scene;
+    // v15：天空/远场不再直接放行 —— 用无穷远方向做一次大气透视，让地平线与远山（现在是沙丘）一起被沙尘吞掉
+    // 但必须按仰角加权：旧版对整片天空用等效路径 9000 m，透射率只剩 7% → 天顶也被涂成一整面橘色墙，
+    // 天空渐变、太阳晕、云感全部消失。现在仰角越高沙尘越薄（天顶仍能看到钢蓝渐变），只有贴地平线才被吞掉。
+    vec4 ndcS = vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 wsS = uInvViewProj * ndcS;
+    vec3 rdS = normalize(wsS.xyz / wsS.w - uCameraPos);
+    cosTSky = dot(rdS, normalize(uSunDir));
+    float upS = clamp(rdS.y, 0.0, 1.0);
+    float horizonW = exp(-upS * 4.6);                  // 1=贴地平线，0.01=天顶
+    float tauS = (uFarDensity * uSkyDist * 1.35 + uDensity * 220.0) * mix(0.06, 1.0, horizonW);
+    float trS = exp(-clamp(tauS, 0.0, 6.0));
+    float scS = 1.0 - trS;
+    float phS = hgPhase(cosTSky, 0.72) * 0.85 + 0.008;
+    vec3 skyCol = scene.rgb * trS + uFogColor * scS * 1.06 + uSunColor * uSunStrength * phS * scS * 1.35;
+    gl_FragColor = vec4(skyCol, scene.a);
     return;
   }
   // 反投影到世界坐标
@@ -89,7 +106,7 @@ void main() {
     tauDust = dustSigma * (1.0 - exp(-clamp(bD * D, -30.0, 30.0))) / bD;
   }
 
-  tau = clamp(tau + tauDust, 0.0, 8.0);
+  tau = clamp(tau + tauDust + uFarDensity * D, 0.0, 8.0);
   float trans = exp(-tau);
   float scat = 1.0 - trans;
 
@@ -131,11 +148,13 @@ export class VolumetricFogPass extends Pass {
         uHeightBase: { value: 0.0 },
         uHeightFalloff: { value: 0.026 },
         uSunStrength: { value: 0.55 },
-        uMaxDist: { value: 520 },
+        uMaxDist: { value: 5200 },
         uTime: { value: 0 },
         uDustDensity: { value: 0.0022 },
         uDustHeight: { value: 6.0 },
         uRayStrength: { value: 0.5 },
+        uFarDensity: { value: 0.00028 },
+        uSkyDist: { value: 9000 },
       },
       vertexShader,
       fragmentShader,
@@ -161,6 +180,10 @@ export class VolumetricFogPass extends Pass {
     u.uDustDensity.value = opts.density * 0.62;
     u.uDustHeight.value = 6.0;
     u.uRayStrength.value = this.quality >= 2 ? 0.5 : 0;
+    // v15：远场大气透视随基础雾密度同步（沙暴天更浑浊），路径上限拉到 5.2 km，远场不再“清晰见底”
+    u.uFarDensity.value = Math.max(0.00012, opts.density * 0.085);
+    u.uSkyDist.value = 9000;
+    u.uMaxDist.value = 5200;
   }
 
   render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget): void {

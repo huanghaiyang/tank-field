@@ -6,16 +6,15 @@ import { groundAt } from './terrain';
 import type { TankRig } from './tank';
 
 /**
- * 主动防御系统 APS（v11 重写）：
- *  - 炮塔两侧颊各挂一座双联装发射器（ARK9_APS_L / ARK9_APS_R 上方的程序化双联装模型），共 4 发拦截弹；
- *  - 每管一发可见的拦截弹模型：发射后弹体离开发射管 → 管内变空（露出深色内膛），RELOAD_TIME 后自动再装填；
+ * 主动防御系统 APS（v15：功能移植到模型自带的近防弹舱）
+ *  - 不再程序化新建发射器模型：直接绑定 GLB 上已有的 ARK9_APS_L / ARK9_APS_R（aps_housing 网格）作为回转发射器，
+ *    ARK9_SMOKE_L / ARK9_SMOKE_R（smoke_mount）作为烟雾弹舱 —— 与美术模型完全一致，不额外挂「可选装弹舱」。
+ *  - 每侧 2 管（由弹舱原有双管位置给出管口偏移），管内无新增弹体模型（原模型自身管口即为空管）。
  *  - 真实弹道：来袭弹（IncomingThreat 带速度）按  p(τ)=p0+v·τ−½gτ²  外推，
  *    拦截解算迭代求 T = flightTime(|target(T) + ½gT²ŷ − p0|)，其中 flightTime 用二次阻力解析式 T = (e^{kD}−1)/(k·v0)；
  *  - 拦截弹按 240 Hz 子步积分（重力 + 二次阻力 + 侧向过载受限的指令制导：每子步重解交汇点，速度矢量以 ≤ a_max 的角速率转向），
- *    近炸引信 KILL_RADIUS 内起爆（effects.airBurst + cancelShot + notifyIntercepted + 破片）；
- *  - 发射管口：闪光 + 燃气 + 3D 金属碎屑（effects.apsLaunchFx → debrisBurst）；
- *  - 联动雷达：按最近来袭弹距离写入 tank.setRadarThreat(1 − d/ENGAGE_RANGE) → 雷达转速 1.15 + 8.2·threat² rad/s；
- *  - 发射器随威胁提前量瞄准（无解时指向威胁当前位），无威胁时回到前向待机位。
+ *    近炸引信 KILL_RADIUS 内起爆（effects.apsDonut 空心环状爆轰 + cancelShot + notifyIntercepted + 破片）；
+ *  - 烟雾弹：装甲受损后自动从 ARK9_SMOKE_L/R 投放烟幕（无需手动按键）。
  */
 
 const G = 9.81;
@@ -49,6 +48,8 @@ const _xAxis = new THREE.Vector3();
 const _yAxis = new THREE.Vector3();
 const _zAxis = new THREE.Vector3();
 const _qTarget = new THREE.Quaternion();
+const _qRecoil = new THREE.Quaternion();
+const _mInv = new THREE.Matrix4();
 
 interface Tube {
   side: 'L' | 'R';
@@ -56,14 +57,19 @@ interface Tube {
   xOff: number;
   loaded: boolean;
   reload: number;
-  round: THREE.Object3D;
+  /** v15：不再为弹舱新建弹体模型（原模型管口本身就是空的） */
+  round: THREE.Object3D | null;
 }
 
 interface Gimbal {
   side: 'L' | 'R';
+  /** 发射器在炮塔局部坐标系中的挂点（= 原模型 ARK9_APS_L/R 的位置） */
   pivot: THREE.Vector3;
-  root: THREE.Group;
+  /** v15：直接复用模型节点本身作为回转体 */
+  node: THREE.Object3D;
   restQuat: THREE.Quaternion;
+  /** 模型节点静止时在炮塔空间的朝向（+Z 视为管口轴向） */
+  baseDir: THREE.Vector3;
   aimDir: THREE.Vector3;
   recoil: number;
   tubes: Tube[];
@@ -290,104 +296,42 @@ export class ApsSystem {
     this.matLiner = new THREE.MeshStandardMaterial({ name: 'APS_Tube_Bore', color: 0x0d1014, metalness: 0.4, roughness: 0.85, side: THREE.DoubleSide });
     this.matBlock = new THREE.MeshStandardMaterial({ name: 'APS_Launcher_Mount', color: 0x2a2f36, metalness: 0.82, roughness: 0.38, envMapIntensity: 1.2 });
     this.matAccent = new THREE.MeshStandardMaterial({ name: 'APS_Launcher_Accent', color: 0xe0661a, metalness: 0.4, roughness: 0.42 });
-    if (tank) this.buildLaunchers(tank);
+    if (tank) this.bindLaunchers(tank);
   }
 
   // -------------------------------------------------------------------------
-  // 发射器建模：挂接在炮塔侧颊 APS 挂点上方（双联装、可俯仰/回转、发射管开口 + 装填弹体）
+  // v15：绑定模型自带的近防弹舱（ARK9_APS_L / ARK9_APS_R）
+  //   —— 不新建任何发射器 / 弹舱几何，只把原有节点当作回转体与管口基准
   // -------------------------------------------------------------------------
-  private buildLaunchers(tank: TankRig): void {
+  private bindLaunchers(tank: TankRig): void {
     const turret = tank.getTurretObject();
-    const sides: Array<{ side: 'L' | 'R'; fallback: THREE.Vector3 }> = [
-      { side: 'L', fallback: new THREE.Vector3(-1.1125, 0.2555, -0.2) },
-      { side: 'R', fallback: new THREE.Vector3(1.1125, 0.2555, -0.2) },
-    ];
-    const tubeLen = 0.58;
-    const tubeOuterR = 0.052;
-    const tubeInnerR = 0.041;
-    const tubeGeo = new THREE.CylinderGeometry(tubeOuterR, tubeOuterR, tubeLen, 14, 1, true);
-    tubeGeo.rotateX(Math.PI / 2);
-    const linerGeo = new THREE.CylinderGeometry(tubeInnerR, tubeInnerR, tubeLen - 0.02, 12, 1, true);
-    linerGeo.rotateX(Math.PI / 2);
-    const collarGeo = new THREE.TorusGeometry(tubeOuterR + 0.004, 0.011, 6, 16);
-    const baseGeo = new THREE.BoxGeometry(0.05, tubeLen * 0.9, 0.36);
-    const yokeGeo = new THREE.BoxGeometry(0.29, 0.075, 0.15);
-    const stripeGeo = new THREE.BoxGeometry(0.296, 0.02, 0.05);
-    const pedestalGeo = new THREE.CylinderGeometry(0.05, 0.062, 0.12, 10);
-    const cradleGeo = new THREE.CylinderGeometry(0.036, 0.036, 0.33, 10);
-    cradleGeo.rotateZ(Math.PI / 2);
-    for (const s of sides) {
-      const pod = tank.getApsPod(s.side);
-      const podPos = pod ? pod.position : s.fallback;
-      // 挂点：APS 吊舱（高 0.46 m）顶面上方
-      const pivot = new THREE.Vector3(podPos.x * 1.015, podPos.y + 0.465, podPos.z + 0.1);
-      // 基座（固定在炮塔上）
-      const ped = new THREE.Mesh(pedestalGeo, this.matBlock);
-      ped.position.set(pivot.x, pivot.y - 0.09, pivot.z);
-      ped.castShadow = true;
-      turret.add(ped);
-      const yawRing = new THREE.Mesh(new THREE.TorusGeometry(0.078, 0.018, 6, 16), this.matAccent);
-      yawRing.rotation.x = Math.PI / 2;
-      yawRing.position.set(pivot.x, pivot.y - 0.045, pivot.z);
-      turret.add(yawRing);
-      // 回转体（gimbal）：+Z 对准目标
-      const root = new THREE.Group();
-      root.name = `RIG_APS_Launcher_${s.side}`;
-      root.position.copy(pivot);
-      turret.add(root);
-      const yoke = new THREE.Mesh(yokeGeo, this.matBlock);
-      yoke.position.set(0, -0.075, -0.06);
-      yoke.castShadow = true;
-      root.add(yoke);
-      const stripe = new THREE.Mesh(stripeGeo, this.matAccent);
-      stripe.position.set(0, -0.075, -0.128);
-      root.add(stripe);
-      const cradle = new THREE.Mesh(cradleGeo, this.matBlock);
-      cradle.position.set(0, -0.012, -0.06);
-      root.add(cradle);
+    turret.updateWorldMatrix(true, true);
+    const invTurret = new THREE.Matrix4().copy(turret.matrixWorld).invert();
+    for (const side of ['L', 'R'] as const) {
+      const node = tank.getApsPod(side);
+      if (!node) continue;
+      node.updateWorldMatrix(true, false);
+      const pivot = new THREE.Vector3().setFromMatrixPosition(node.matrixWorld).applyMatrix4(invTurret);
+      const restQuat = node.quaternion.clone();
+      // 模型弹舱的管口轴向：以节点局部 +Z 为基准（aps_housing 沿车体前向布置）
+      const baseDir = new THREE.Vector3(0, 0, 1).applyQuaternion(restQuat).normalize();
       const tubes: Tube[] = [];
       for (let i = 0; i < TUBES_PER_SIDE; i++) {
-        const xOff = (i === 0 ? -1 : 1) * 0.082;
-        // 外侧夹板
-        const rib = new THREE.Mesh(baseGeo, this.matBlock);
-        rib.position.set(xOff * 1.02 + Math.sign(xOff) * 0.008, -0.03, 0.01);
-        rib.scale.set(1, 0.72, 0.66);
-        root.add(rib);
-        // 发射管外壳（两端开口）
-        const tube = new THREE.Mesh(tubeGeo, this.matTube);
-        tube.position.set(xOff, 0, 0.0);
-        tube.castShadow = true;
-        root.add(tube);
-        // 内膛（深色，发射后从管口看进去是空的）
-        const liner = new THREE.Mesh(linerGeo, this.matLiner);
-        liner.position.set(xOff, 0, 0.0);
-        root.add(liner);
-        // 管口加强箍
-        for (const zz of [tubeLen / 2, -tubeLen / 2 + 0.02]) {
-          const collar = new THREE.Mesh(collarGeo, this.matBlock);
-          collar.position.set(xOff, 0, zz);
-          root.add(collar);
-        }
-        // 装填的拦截弹（管口可见弹头；发射后隐藏 → 管内变空）
-        const round = makeInterceptorModel({ body: this.matBody, fin: this.matFin, glow: this.matGlow });
-        round.position.set(xOff, 0, tubeLen / 2 - 0.155);
-        root.add(round);
-        tubes.push({ side: s.side, idx: i, xOff, loaded: true, reload: 0, round });
-        this.tubes.push(tubes[tubes.length - 1]);
+        const xOff = (i === 0 ? -1 : 1) * 0.09;
+        const t: Tube = { side, idx: i, xOff, loaded: true, reload: 0, round: null };
+        tubes.push(t);
+        this.tubes.push(t);
       }
-      // 待机姿态：沿炮塔前方（+Z），略上仰 9°
-      const restQuat = new THREE.Quaternion().setFromAxisAngle(_xAxis.set(1, 0, 0), -0.16);
-      const g: Gimbal = {
-        side: s.side,
+      this.gimbals.push({
+        side,
         pivot,
-        root,
+        node,
         restQuat,
+        baseDir,
         aimDir: new THREE.Vector3(0, 0.16, 1).normalize(),
         recoil: 0,
         tubes,
-      };
-      root.quaternion.copy(restQuat);
-      this.gimbals.push(g);
+      });
     }
   }
 
@@ -396,17 +340,43 @@ export class ApsSystem {
     return this.enabled;
   }
 
+  /** v15：模型自带烟雾弹舱（ARK9_SMOKE_L / ARK9_SMOKE_R）自动投放烟幕；返回是否有弹舱动作 */
+  smokeCooldown = 0;
+  smokeSalvos = 0;
+  deploySmoke(): boolean {
+    if (!this.tank || this.smokeCooldown > 0) return false;
+    let fired = 0;
+    for (const side of ['L', 'R'] as const) {
+      const pod = this.tank.getSmokePod(side);
+      if (!pod) continue;
+      pod.updateWorldMatrix(true, false);
+      const p = new THREE.Vector3(0, 0.08, 0.3);
+      pod.localToWorld(p);
+      const q = pod.getWorldQuaternion(new THREE.Quaternion());
+      const dir = new THREE.Vector3(0, 0.55, 1).applyQuaternion(q).normalize();
+      this.effects.smokeScreen(p, dir);
+      sound.play('deploy', { gain: 0.72, rate: 0.9, position: p });
+      fired++;
+    }
+    if (fired > 0) {
+      this.smokeCooldown = 24;
+      this.smokeSalvos++;
+      this.effects.shake = Math.max(this.effects.shake, 0.05);
+    }
+    return fired > 0;
+  }
+
   reset(): void {
     for (const it of this.interceptors) this.retireInterceptor(it, false);
     this.interceptors.length = 0;
     for (const t of this.tubes) {
       t.loaded = true;
       t.reload = 0;
-      t.round.visible = true;
+      if (t.round) t.round.visible = true;
     }
     for (const g of this.gimbals) {
       g.recoil = 0;
-      g.root.quaternion.copy(g.restQuat);
+      g.node.quaternion.copy(g.restQuat);
       g.aimDir.set(0, 0.16, 1).normalize();
     }
     this.intercepted = 0;
@@ -421,37 +391,39 @@ export class ApsSystem {
 
   /** 某管发射后剩余装填状态（探针用） */
   private tubesDebug(): Array<{ side: string; idx: number; loaded: boolean; roundVisible: boolean; reload: number }> {
-    return this.tubes.map((t) => ({ side: t.side, idx: t.idx, loaded: t.loaded, roundVisible: t.round.visible, reload: Number(t.reload.toFixed(2)) }));
+    return this.tubes.map((t) => ({ side: t.side, idx: t.idx, loaded: t.loaded, roundVisible: t.round ? t.round.visible : false, reload: Number(t.reload.toFixed(2)) }));
   }
 
-  /** 把发射器指向世界方向 dirWorld（平滑或立即） */
+  /** 把发射器指向世界方向 dirWorld（平滑或立即）—— v15 直接旋转模型自带的弹舱节点 */
   private aimGimbal(g: Gimbal, dirWorld: THREE.Vector3, dt: number, snap: boolean): void {
     const turret = this.tank!.getTurretObject();
-    turret.getWorldQuaternion(_q1);
+    turret.updateWorldMatrix(true, false);
+    _mInv.copy(turret.matrixWorld).invert();
     // 世界方向 → 炮塔局部方向
-    _vA.copy(dirWorld).applyQuaternion(_q1.invert());
+    _vA.copy(dirWorld).transformDirection(_mInv);
     if (_vA.lengthSq() < 1e-8) return;
     _vA.normalize();
     // 俯仰限位（炮塔局部 y 分量）
     let el = Math.asin(Math.max(-1, Math.min(1, _vA.y)));
     el = Math.max(GIMBAL_MIN_EL, Math.min(GIMBAL_MAX_EL, el));
     const hl = Math.hypot(_vA.x, _vA.z) || 1e-6;
-    _zAxis.set((_vA.x / hl) * Math.cos(el), Math.sin(el), (_vA.z / hl) * Math.cos(el));
-    // 正交基（X = up × Z, Y = Z × X）
-    _xAxis.crossVectors(_vUp, _zAxis).normalize();
-    _yAxis.crossVectors(_zAxis, _xAxis).normalize();
-    _mBasis.makeBasis(_xAxis, _yAxis, _zAxis);
-    _qTarget.setFromRotationMatrix(_mBasis);
-    if (snap) g.root.quaternion.copy(_qTarget);
-    else g.root.quaternion.slerp(_qTarget, 1 - Math.exp(-20 * dt));
+    _zAxis.set((_vA.x / hl) * Math.cos(el), Math.sin(el), (_vA.z / hl) * Math.cos(el)).normalize();
+    // 从模型弹舱的静止朝向转到期望朝向（局部旋转），再叠回静止姿态
+    _qTarget.setFromUnitVectors(g.baseDir, _zAxis).multiply(g.restQuat);
+    // 后坐：绕局部 X 轴回摆一个小角度（模型节点不位移，避免脱离挂点）
+    if (g.recoil > 0.001) _qTarget.multiply(_qRecoil.setFromAxisAngle(_xAxis.set(1, 0, 0), -0.12 * g.recoil));
+    if (snap) g.node.quaternion.copy(_qTarget);
+    else g.node.quaternion.slerp(_qTarget, 1 - Math.exp(-20 * dt));
     g.aimDir.copy(dirWorld).normalize();
   }
 
-  /** 管口世界位置和方向（由发射器当前姿态求出） */
+  /** 管口世界位置和方向（由模型弹舱节点当前姿态求出） */
   private tubeMuzzle(g: Gimbal, tube: Tube, outPos: THREE.Vector3, outDir: THREE.Vector3): void {
-    outPos.set(tube.xOff, 0, 0.58 / 2 + 0.02);
-    g.root.localToWorld(outPos);
-    outDir.set(0, 0, 1).applyQuaternion(g.root.getWorldQuaternion(_q1));
+    g.node.updateWorldMatrix(true, false);
+    outPos.set(tube.xOff, 0, 0.46);
+    g.node.localToWorld(outPos);
+    g.node.getWorldQuaternion(_q1);
+    outDir.set(0, 0, 1).applyQuaternion(_q1).normalize();
   }
 
   /** 发射一发拦截弹 */
@@ -464,10 +436,10 @@ export class ApsSystem {
     // 出管状态：装填弹体隐藏（管内变空）、开始再装填、发射器后坐
     tube.loaded = false;
     tube.reload = RELOAD_TIME;
-    tube.round.visible = false;
+    if (tube.round) tube.round.visible = false;
     g.recoil = 1;
     this.effects.apsLaunchFx(p, launchDir);
-    sound.play('apsLaunch', { gain: 0.9, rate: 0.96 + Math.random() * 0.08 });
+    sound.play('apsLaunch', { gain: 0.9, rate: 0.96 + Math.random() * 0.08, position: p });
     if (this.scene) {
       const grp = this.pool.pop() ?? makeInterceptorModel({ body: this.matBody, fin: this.matFin, glow: this.matGlow });
       grp.visible = true;
@@ -525,15 +497,16 @@ export class ApsSystem {
     it.alive = false;
   }
 
-  /** 拦截成功：近炸起爆 + 破片 + 取消敌弹 + 压制敌坦 */
+  /** 拦截成功：空心环状（甜甜圈）定向爆轰 + 破片 + 取消敌弹 + 压制敌坦 */
   private onIntercept(it: Interceptor, th: IncomingThreat): void {
     const pos = it.pos.clone();
-    this.effects.airBurst(pos);
-    // 拦截弹破片（青白钢片向四周飞散）
-    this.effects.debrisBurst(pos, _vC.copy(it.vel).normalize().negate(), 16, 24, 0.95);
+    const axis = _vC.copy(it.vel).normalize().negate().clone();
+    this.effects.apsDonut(pos, axis);
+    // 拦截弹破片（青白钢片沿环面外缘飞散）
+    this.effects.debrisBurst(pos, axis, 18, 26, 0.95);
     this.effects.cancelShot(th.shotId);
     this.enemyTanks.notifyIntercepted(th.shellId);
-    sound.play('aps', { gain: 1.15, rate: 1.0 + Math.random() * 0.06 });
+    sound.play('aps', { gain: 1.15, rate: 1.0 + Math.random() * 0.06, position: pos });
     this.effects.shake = Math.max(this.effects.shake, 0.22);
     this.intercepted++;
     this.lastInterceptPos = pos;
@@ -554,7 +527,7 @@ export class ApsSystem {
         t.reload = Math.max(0, t.reload - dt);
         if (t.reload <= 0) {
           t.loaded = true;
-          t.round.visible = true;
+          if (t.round) t.round.visible = true;
         }
       }
       if (t.loaded) loadedCount++;
@@ -753,11 +726,8 @@ export class ApsSystem {
       _vC.set(0, 0.16, 1).normalize().applyQuaternion(_q1);
       for (const g of this.gimbals) this.aimGimbal(g, _vC, dt, false);
     }
-    // 发射器后坐位移（沿当前指向的反方向）
-    for (const g of this.gimbals) {
-      _zAxis.set(0, 0, 1).applyQuaternion(g.root.quaternion);
-      g.root.position.copy(g.pivot).addScaledVector(_zAxis, -0.085 * g.recoil);
-    }
+    // v15：后坐改由 aimGimbal 内的局部回摆表达（模型节点不能再位移，否则会脱离挂点）
+    void _zAxis;
     return hitThisCall;
   }
 

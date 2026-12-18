@@ -196,8 +196,6 @@
         <button class="act" data-action="mg" title="30mm 遥控武器站点射 (V)"><b>机枪</b><small>V</small></button>
         <button class="act act-toggle" id="btn-drone" data-action="drone" title="放飞「蜂群」折叠翼无人机：舱盖开启 → 垂直弹射 → 展翼 → 常驻绕飞 (B)"><b>无人机</b><small id="lbl-drone">B · 6/6</small></button>
         <button class="act" data-action="echo" title="手动触发无人机 Echo 扫描 (N)"><b>Echo 扫描</b><small>N</small></button>
-        <button class="act act-mini" data-action="sig-left" title="左转向灯 (J)"><b>◀ 左灯</b><small>J</small></button>
-        <button class="act act-mini" data-action="sig-right" title="右转向灯 (K)"><b>右灯 ▶</b><small>K</small></button>
         <button class="act" data-action="deploy" title="战斗姿态展开/收起 (X)"><b>战斗姿态</b><small>X</small></button>
         <button class="act" data-action="reload" title="装填主炮 (G)"><b>装填</b><small>G</small></button>
         <button class="act act-third act-toggle" id="btn-sound" data-action="sound" title="音效开关 (M)"><b>音效</b><small id="lbl-sound">M · 开</small></button>
@@ -219,22 +217,11 @@
       </div>
 
       <div class="hint-bar" id="hint-bar">
-        <span><kbd>W</kbd><kbd>S</kbd> 前进/后退</span>
-        <span><kbd>A</kbd><kbd>D</kbd> 左转/右转</span>
-        <span><kbd>Shift</kbd> 引擎加力 50 km/h</span>
+        <span><kbd>W</kbd><kbd>S</kbd> 前进 / 后退</span>
+        <span><kbd>A</kbd><kbd>D</kbd> 转向</span>
+        <span><kbd>Shift</kbd> 引擎加力</span>
         <span><kbd>鼠标</kbd> 指哪打哪</span>
-        <span><kbd>空格</kbd> 开火</span>
-        <span><kbd>V</kbd> 机枪</span>
-        <span><kbd>F</kbd> 主动防御</span>
-        <span><kbd>B</kbd> 无人机</span>
-        <span><kbd>N</kbd> Echo 扫描</span>
-        <span><kbd>J</kbd><kbd>K</kbd> 左/右转向灯</span>
-        <span><kbd>X</kbd> 战斗姿态</span>
-        <span><kbd>G</kbd> 装填</span>
-        <span><kbd>R</kbd> 视角</span>
-        <span><kbd>P</kbd> 画质</span>
-        <span><kbd>L</kbd> 关卡</span>
-        <span class="drag-tip">左/中键拖动 绕车旋转视角 · 滚轮缩放 · 右键按住 炮长镜（滚轮 2–12× 调倍率）</span>
+        <span class="drag-tip">左/中键拖动 绕车旋转 · 滚轮缩放 · 右键按住 炮长镜（滚轮 2–12× 调倍率）</span>
       </div>
 
       <div class="dpad" aria-label="行驶控制">
@@ -322,7 +309,7 @@
         <div class="q-toggles">
           <label class="q-check"><input type="checkbox" id="q-bloom" /><span>泛光 Bloom</span></label>
           <label class="q-check"><input type="checkbox" id="q-heat" /><span>尾部空气热浪</span></label>
-          <label class="q-check"><input type="checkbox" id="q-lod" /><span>LOD 细节层级（远距自动低模）</span></label>
+          <label class="q-check"><input type="checkbox" id="q-lod" /><span>距离分级（仅逐帧开销档，不再切换低模）</span></label>
         </div>
         <div class="q-status" id="q-status">—</div>
         <div class="q-actions">

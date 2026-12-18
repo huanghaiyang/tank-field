@@ -45,6 +45,44 @@ export const SURFACE_PROFILES: Record<SurfaceKind, SurfaceProfile> = {
   concrete: { halfW: 0.29, yOffset: 0.035, r: 0.075, g: 0.08, b: 0.09, alpha: 0.68, hold: 40, fade: 20, contrast: 1.0 },
 };
 
+/**
+ * v15：由履带压痕贴图的亮度梯度生成法线贴图（Sobel）—— 让压痕在低角度阳光下产生真实凹陷明暗，
+ * 配合 MeshStandardMaterial 的 PBR 光照（旧版是 MeshBasicMaterial，纯贴图、没有光照响应，看起来像贴在地上的纸）。
+ */
+function normalFromCanvas(src: HTMLCanvasElement, strength: number): THREE.CanvasTexture {
+  const w = src.width, h = src.height;
+  const sctx = src.getContext('2d')!;
+  const sd = sctx.getImageData(0, 0, w, h).data;
+  const dst = document.createElement('canvas');
+  dst.width = w;
+  dst.height = h;
+  const dctx = dst.getContext('2d')!;
+  const out = dctx.createImageData(w, h);
+  const lum = (x: number, y: number): number => {
+    const ix = ((y + h) % h) * w + ((x + w) % w);
+    const a = sd[ix * 4 + 3] / 255;
+    return (0.299 * sd[ix * 4] + 0.587 * sd[ix * 4 + 1] + 0.114 * sd[ix * 4 + 2]) / 255 * a;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = (lum(x + 1, y) - lum(x - 1, y)) * strength;
+      const dy = (lum(x, y + 1) - lum(x, y - 1)) * strength;
+      // 法线 = normalize(-dx, -dy, 1)，编码到 0..1
+      const nx = -dx, ny = -dy, nz = 1;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      const o = (y * w + x) * 4;
+      out.data[o] = Math.round((nx / len * 0.5 + 0.5) * 255);
+      out.data[o + 1] = Math.round((ny / len * 0.5 + 0.5) * 255);
+      out.data[o + 2] = Math.round((nz / len * 0.5 + 0.5) * 255);
+      out.data[o + 3] = 255;
+    }
+  }
+  dctx.putImageData(out, 0, 0);
+  const tex = new THREE.CanvasTexture(dst);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
 const PROFILE_BY_TRACK: Record<TrackProfile, SurfaceProfile> = {
   sand: SURFACE_PROFILES.sand,
   concrete: SURFACE_PROFILES.concrete,
@@ -92,6 +130,19 @@ function makeTreadTexture(kind: TrackProfile): THREE.CanvasTexture {
       g.fillRect(6, y, 14, 6);
       g.fillRect(108, y, 14, 6);
     }
+    // v15：凹陷感 —— 横断面明暗：两侧被挤出的沙脊（亮）+ 中央深槽（暗），配合法线贴图在低太阳角下形成真实压痕
+    const groove = g.createLinearGradient(0, 0, 128, 0);
+    groove.addColorStop(0.0, 'rgba(255,236,200,0)');
+    groove.addColorStop(0.1, 'rgba(182,150,110,0.34)');
+    groove.addColorStop(0.2, 'rgba(120,88,54,0.28)');
+    groove.addColorStop(0.34, 'rgba(16,10,4,0.8)');
+    groove.addColorStop(0.5, 'rgba(26,16,8,0.74)');
+    groove.addColorStop(0.66, 'rgba(16,10,4,0.8)');
+    groove.addColorStop(0.8, 'rgba(120,88,54,0.24)');
+    groove.addColorStop(0.9, 'rgba(176,144,106,0.3)');
+    groove.addColorStop(1.0, 'rgba(255,236,200,0)');
+    g.fillStyle = groove;
+    g.fillRect(0, 0, 128, 128);
   } else {
     // —— 试炼场混凝土：黑灰橡胶擦痕带 + 清晰人字胎纹 + 两侧边缘拖痕 ——
     const grad = g.createLinearGradient(0, 0, 128, 0);
@@ -171,7 +222,8 @@ const _f = new THREE.Vector3();
 export class TrackMarks {
   private scene: THREE.Scene;
   private tex: Record<TrackProfile, THREE.CanvasTexture>;
-  private mat: THREE.MeshBasicMaterial;
+  private normalTex: Record<TrackProfile, THREE.CanvasTexture>;
+  private mat: THREE.MeshLambertMaterial;
   private units = new Map<string, UnitTracks>();
   private time = 0;
   private profile: TrackProfile = 'sand';
@@ -181,9 +233,16 @@ export class TrackMarks {
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.tex = { sand: makeTreadTexture('sand'), concrete: makeTreadTexture('concrete') };
-    this.mat = new THREE.MeshBasicMaterial({
+    this.normalTex = {
+      sand: normalFromCanvas(this.tex.sand.image as HTMLCanvasElement, 3.4),
+      concrete: normalFromCanvas(this.tex.concrete.image as HTMLCanvasElement, 2.2),
+    };
+    // v15：Lambert 受光材质（只有漫反射、没有镜面项）——Standard 在掠射角下 Fresnel 会把贴地条带打成
+    // 一条条刺眼白线（低角度俯视时尤其明显），Lambert 既保留太阳/阴影响应又不会反光。
+    this.mat = new THREE.MeshLambertMaterial({
       name: 'FX_TrackMarks',
       map: this.tex.sand,
+      color: 0xffffff,
       transparent: true,
       depthWrite: false,
       vertexColors: true,
@@ -192,7 +251,6 @@ export class TrackMarks {
       polygonOffsetFactor: -3,
       polygonOffsetUnits: -3,
       fog: true,
-      toneMapped: true,
     });
     // 玩家车辆条带在构造时即创建（保持 v13 调试/探针的网格命名 FX_TrackMarks_L/R 与初始状态）
     this.ensureUnit('player', 'player');

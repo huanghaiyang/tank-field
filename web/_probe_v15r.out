@@ -1,0 +1,235 @@
+{
+ "ok": true,
+ "data": {
+  "tracks": {
+   "emitted": 1933,
+   "resets": 1,
+   "time": 4.57,
+   "profile": "sand",
+   "surfaces": {},
+   "sides": [
+    {
+     "key": "L",
+     "points": 0,
+     "indices": 0,
+     "last": null,
+     "lastAge": -1
+    },
+    {
+     "key": "R",
+     "points": 0,
+     "indices": 0,
+     "last": null,
+     "lastAge": -1
+    }
+   ],
+   "unitCount": 17,
+   "units": [
+    {
+     "id": "player",
+     "kind": "player",
+     "emitted": 0,
+     "points": 0,
+     "indices": 0,
+     "surfaces": {}
+    },
+    {
+     "id": "enemy-0",
+     "kind": "enemy",
+     "emitted": 115,
+     "points": 115,
+     "indices": 678,
+     "surfaces": {
+      "sand": 115
+     }
+    },
+    {
+     "id": "enemy-1",
+     "kind": "enemy",
+     "emitted": 115,
+     "points": 115,
+     "indices": 678,
+     "surfaces": {
+      "sand": 115
+     }
+    },
+    {
+     "id": "enemy-2",
+     "kind": "enemy",
+     "emitted": 114,
+     "points": 114,
+     "indices": 672,
+     "surfaces": {
+      "sand": 114
+     }
+    },
+    {
+     "id": "enemy-3",
+     "kind": "enemy",
+     "emitted": 114,
+     "points": 114,
+     "indices": 672,
+     "surfaces": {
+      "sand": 114
+     }
+    },
+    {
+     "id": "enemy-4",
+     "kind": "enemy",
+     "emitted": 115,
+     "points": 115,
+     "indices": 678,
+     "surfaces": {
+      "sand": 115
+     }
+    },
+    {
+     "id": "enemy-5",
+     "kind": "enemy",
+     "emitted": 114,
+     "points": 114,
+     "indices": 672,
+     "surfaces": {
+      "sand": 114
+     }
+    },
+    {
+     "id": "friendly-0",
+     "kind": "friendly",
+     "emitted": 108,
+     "points": 70,
+     "indices": 408,
+     "surfaces": {
+      "sand": 108
+     }
+    },
+    {
+     "id": "friendly-1",
+     "kind": "friendly",
+     "emitted": 145,
+     "points": 145,
+     "indices": 858,
+     "surfaces": {
+      "sand": 145
+     }
+    },
+    {
+     "id": "friendly-2",
+     "kind": "friendly",
+     "emitted": 145,
+     "points": 145,
+     "indices": 858,
+     "surfaces": {
+      "sand": 145
+     }
+    },
+    {
+     "id": "friendly-3",
+     "kind": "friendly",
+     "emitted": 145,
+     "points": 145,
+     "indices": 858,
+     "surfaces": {
+      "sand": 145
+     }
+    },
+    {
+     "id": "friendly-4",
+     "kind": "friendly",
+     "emitted": 145,
+     "points": 145,
+     "indices": 858,
+     "surfaces": {
+      "sand": 145
+     }
+    },
+    {
+     "id": "friendly-5",
+     "kind": "friendly",
+     "emitted": 126,
+     "points": 107,
+     "indices": 630,
+     "surfaces": {
+      "sand": 126
+     }
+    },
+    {
+     "id": "friendly-6",
+     "kind": "friendly",
+     "emitted": 108,
+     "points": 70,
+     "indices": 408,
+     "surfaces": {
+      "gravel": 108
+     }
+    },
+    {
+     "id": "friendly-7",
+     "kind": "friendly",
+     "emitted": 108,
+     "points": 70,
+     "indices": 408,
+     "surfaces": {
+      "sand": 108
+     }
+    },
+    {
+     "id": "friendly-8",
+     "kind": "friendly",
+     "emitted": 108,
+     "points": 70,
+     "indices": 408,
+     "surfaces": {
+      "sand": 108
+     }
+    },
+    {
+     "id": "friendly-9",
+     "kind": "friendly",
+     "emitted": 108,
+     "points": 70,
+     "indices": 408,
+     "surfaces": {
+      "sand": 108
+     }
+    }
+   ]
+  },
+  "look": {
+   "ripple": 1,
+   "pert": 0.1,
+   "detail": 0.85,
+   "baseNormal": 1,
+   "hasBaseNormalMap": false,
+   "cacheKey": "ark9-sand-finesand-v5"
+  },
+  "perfHigh": {
+   "fps": 6.58,
+   "frameMs": 152,
+   "dpr": 2,
+   "quality": "ultra",
+   "autoAdjust": false,
+   "shadowEnabled": true,
+   "shadowMapSize": 4096,
+   "bloomEnabled": true,
+   "heatEnabled": true,
+   "fxDensity": 1.5,
+   "frames": 73,
+   "calls": 1901,
+   "triangles": 6453772,
+   "programs": 78,
+   "meshes": 1275,
+   "visibleMeshes": 1223,
+   "skinned": 7,
+   "geometries": 755,
+   "textures": 76
+  }
+ },
+ "shots": [
+  "v15r_01_tracks_high.png",
+  "v15r_02_tracks_ground.png",
+  "v15r_03_default_high.png",
+  "v15r_04_ultra.png"
+ ],
+ "errors": []
+}

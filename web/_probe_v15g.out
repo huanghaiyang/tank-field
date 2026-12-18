@@ -1,0 +1,10 @@
+{
+ "ok": true,
+ "gpu": {
+  "vendor": "WebKit",
+  "renderer": "WebKit WebGL",
+  "unmasked": "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Laptop GPU (0x00002520) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "maxSamples": 8
+ },
+ "errors": []
+}

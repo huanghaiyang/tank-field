@@ -541,6 +541,16 @@ export class FriendlyTanks {
     return { hit: true, killed, dmg: Math.round(real) };
   }
 
+  /** v15：车体碰撞数据源 —— 仅存活友军 */
+  getCollisionUnits(): Array<{ id: number; rig: TankRig; radius: number; alive: boolean }> {
+    const out: Array<{ id: number; rig: TankRig; radius: number; alive: boolean }> = [];
+    for (const u of this.units) {
+      if (!u.alive) continue;
+      out.push({ id: u.id, rig: u.rig, radius: 3.55, alive: true });
+    }
+    return out;
+  }
+
   /** 履带痕迹数据源：供主程序绘制两侧履带轨迹（id = friendly-<index>） */
   getTrackUnits(): Array<{ id: string; root: THREE.Object3D; speed: number; yawRate: number; alive: boolean; kind: 'enemy' | 'friendly' }> {
     return this.units.map((u, i) => ({

@@ -36,14 +36,14 @@ export const DESERT_THEME: DesertTheme = {
   // v12：战场面积 ×5（线性 ×√5）→ 雾的可视纵深同步外扩（near/far × MAP_SCALE），沙暴幕 / 远景台地一起外推
   fog: { color: 0xca9058, near: 240 * MAP_SCALE, far: 2600 * MAP_SCALE },
   bg: 0xca9058,
-  sky: { top: 0x123869, horizon: 0xee8c3e, sun: 0xffb266, haze: 0xcc8448, hazeStrength: 0.34, sunDisc: 1.0 },
-  hemi: { sky: 0x86b3d0, ground: 0xa8744a, intensity: 0.78 },
-  sun: { color: 0xffae64, intensity: 5.0, offset: [-46, 20, 68], shadowExtent: 108, shadowFar: 380 },
-  fill: { color: 0x6f9cc4, intensity: 0.74, pos: [-14, 9, -16] },
+  sky: { top: 0x1b4a80, horizon: 0xe9a05e, sun: 0xffb266, haze: 0xcc8448, hazeStrength: 0.26, sunDisc: 1.0 },
+  hemi: { sky: 0x8fbcd8, ground: 0xa8744a, intensity: 0.92 },
+  sun: { color: 0xffae64, intensity: 5.6, offset: [-52, 34, 72], shadowExtent: 108, shadowFar: 380 },
+  fill: { color: 0x7aa8cf, intensity: 0.95, pos: [-14, 9, -16] },
   rim: { color: 0xff8f4e, intensity: 0.62, pos: [-30, 12, 42] },
   exposure: 1.0,
   bloom: { strength: 0.36, radius: 0.55, threshold: 0.94 },
-  envIntensity: 0.34,
+  envIntensity: 0.44,
 };
 
 // 战斗区范围（玩家、敌坦、步兵均在此范围内活动；区内为缓起伏沙丘，区外过渡为大沙丘）
@@ -103,20 +103,20 @@ export function desertInnerHeight(x: number, z: number): number {
   return h;
 }
 
-/** 全域沙丘地形高度：战斗区内 = 沙丘 + 河床下切；区外 6→520 m 平滑过渡为大沙丘（30–60 m） */
+/** 全域沙丘地形高度：以战场盆地中心为原点，240 m 内保持平坦可机动，240→880 m 过渡为 10–60 m 风成沙丘（无岩山） */
 export function desertHeight(x: number, z: number): number {
   const h = desertInnerHeight(x, z);
-  const dx = Math.max(0, Math.abs(x) - DESERT_FLAT.xMax);
-  const dz = Math.max(0, DESERT_FLAT.zMin - z, z - DESERT_FLAT.zMax);
-  const d = Math.hypot(dx, dz);
-  if (d <= 6) return h;
-  const t = smoothstep(6, 520 * MAP_SCALE, d);
+  // v15：旧版按矩形边界外 6→1700 m 才起沙丘，导致可视范围内始终是一张平板；
+  // 改为以盆地中心的径向过渡，240 m 之外就开始出现真实沙丘轮廓，880 m 外为纯沙丘海。
+  const r = Math.hypot(x, z * 0.94);
+  if (r <= 240) return h;
+  const t = smoothstep(240, 880, r);
   const warp = Math.sin(x * 0.004 + z * 0.003) * 46 + Math.sin(x * 0.011 - z * 0.006) * 19;
   const ridge = Math.sin((x * 0.9 + z * 0.42 + warp) * 0.0125);
   const dune = Math.pow(0.5 + 0.5 * ridge, 1.7);
   const big = 0.5 + 0.5 * Math.sin(x * 0.0035 - z * 0.0028 + 0.7);
   const swell = 0.5 + 0.5 * Math.sin(x * 0.0072 + z * 0.0081 + 2.1);
-  return h * (1 - t) + t * (dune * 30 + big * 20 + swell * 8 + 3);
+  return h * (1 - t) + t * (dune * 34 + big * 20 + swell * 8 + 2);
 }
 
 interface TexSet {
@@ -246,7 +246,16 @@ export class DesertLevel {
   private emberDebrisMat!: THREE.MeshStandardMaterial;
   private glowSprites: Array<{ sprite: THREE.Sprite; base: number; phase: number }> = [];
   private stormMats: THREE.ShaderMaterial[] = [];
+  private stormBase: number[] = [];
   private windLayers: Array<{ points: THREE.Points; pos: Float32Array; speed: number; size: number }> = [];
+  /** v15 黄沙天气：0.2（晴朗薄沙）…1（强沙暴），由慢周期 + 阵风叠加驱动沙暴幕/风沙速度/能见度 */
+  weatherIntensity = 0.55;
+  windGust = 1;
+  /** v15 贴地飞沙（saltation）：流体（无散度旋度场）平流 + 跃移弹跳，独立于点云背景风沙 */
+  private saltation: THREE.Points | null = null;
+  private saltPos: Float32Array = new Float32Array(0);
+  private saltVel: Float32Array = new Float32Array(0);
+  private saltHops = 0;
   private ringEmberMats: THREE.MeshStandardMaterial[] = [];
   private updateT = 0;
   private terrainStats = { verts: 0, tris: 0, minY: 0, maxY: 0, stepX: 0 };
@@ -346,7 +355,9 @@ export class DesertLevel {
 
     const sandMat = new THREE.MeshStandardMaterial({
       map: sandSet.map,
-      normalMap: sandSet.normalMap,
+      // v15：去掉贴图自带法线（其纹理内部含 ~0.3 m 的高频波纹，正是“密集波纹地毯”的根源）；
+      // 中近景细节改由解析风纹 + 2.4 m 细节法线层（uSandPert）承担，远处自然平滑。
+      normalMap: null,
       roughnessMap: sandSet.orm,
       metalnessMap: sandSet.orm,
       aoMap: sandSet.aoMap,
@@ -369,8 +380,8 @@ export class DesertLevel {
     // 另有贴图细节层（1.45 m 平铺细法线，uSandPert）+ 宏观色差 tint + 粗糙度波动。
     const sandUniforms = {
       uSandDetail: { value: sandSet.normalMap as THREE.Texture },
-      uSandPert: { value: 0.15 },        // 贴图细节法线扰动强度（世界空间法线斜率）
-      uSandDetailScale: { value: 0.69 }, // 细节层世界频率（1/m，0.69 → 1.45 m 平铺）
+      uSandPert: { value: 0.10 },        // v15：细节法线扰动（细砂颗粒），配合 1.1 m 平铺
+      uSandDetailScale: { value: 0.85 }, // 细节层世界频率（1/m，0.85 → 1.18 m 平铺，颗粒感而非波纹）
       uSandRipple: { value: 1.0 },       // 解析风纹总强度倍率（0 关闭）
     };
     (sandMat as unknown as { userData: Record<string, unknown> }).userData.sandUniforms = sandUniforms;
@@ -413,6 +424,15 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
   float dh = 1.35 * pow(max(s, 0.0001), 0.35) * 0.5 * cos(ph);
   float att = 1.0 - smoothstep(f0, f1, fwidth(d));
   return vec4(h, dh * (k + dWd), dh * dWq, att);
+}
+
+// 细砂颗粒噪声（值噪声，两级）：0.3 m 砂粒 + 1.1 m 斑驳，远处按 fwidth 自动收敛避免闪烁
+float sandHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+float sandNoise(vec2 p) {
+  vec2 i = floor(p); vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(sandHash(i), sandHash(i + vec2(1.0, 0.0)), u.x),
+             mix(sandHash(i + vec2(0.0, 1.0)), sandHash(i + vec2(1.0, 1.0)), u.x), u.y);
 }`
         )
         .replace(
@@ -421,14 +441,26 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
   {
     vec3 swp = vSandWPos;
     // ---- 解析风纹 ----
-    gSandA = sandWave(swp.xz, vec2(0.978, 0.208), 17.45, 0.0, 0.030, 0.085);   // λ≈0.36 m
-    gSandB = sandWave(swp.xz, vec2(0.927, -0.375), 4.75, 2.3, 0.10, 0.30);     // λ≈1.32 m，斜交 21.6°
+    // v15：风纹尺度写实化 —— 旧版 λ0.36 m / 1.32 m 在 2048² 沙面上过度密集（远看像细网格/噪点）；
+    // 真实沙漠风纹主波长 2–8 m、脊高 3–8 cm，因此改为 A 层 λ≈2.6 m、B 层 λ≈7.4 m，并把坡度扰动调柔。
+    gSandA = sandWave(swp.xz, vec2(0.978, 0.208), 2.42, 0.0, 0.05, 0.14);   // λ≈2.6 m 主风纹
+    gSandB = sandWave(swp.xz, vec2(0.927, -0.375), 0.85, 2.3, 0.12, 0.34);  // λ≈7.4 m 次级沙垄，斜交 21.6°
     float rA = (gSandA.x - 0.5) * gSandA.w;
     float rB = (gSandB.x - 0.5) * gSandB.w;
     // 风纹明暗：脊线（风选细石英砂）偏亮暖金，谷底偏暗；谷底再略带红褐细尘
-    diffuseColor.rgb *= 1.0 + rA * uSandRipple * 0.085 + rB * uSandRipple * 0.065;
+    diffuseColor.rgb *= 1.0 + rA * uSandRipple * 0.030 + rB * uSandRipple * 0.022;
     float trough = clamp(-(rA * 0.8 + rB) * 1.1, 0.0, 1.0);
-    diffuseColor.rgb *= mix(vec3(1.0), vec3(0.945, 0.915, 0.885), trough);
+    diffuseColor.rgb *= mix(vec3(1.0), vec3(0.958, 0.936, 0.912), trough);
+    // ---- v15 细砂颗粒 / 砾石斑点（近景质感的关键：没有颗粒的沙面必然像塑料）----
+    {
+      float gAtt = 1.0 - smoothstep(0.35, 1.15, fwidth(swp.x * 3.1));
+      float n1 = sandNoise(swp.xz * 3.1);              // ≈0.32 m 砂粒
+      float n2 = sandNoise(swp.xz * 0.78 + 17.0);      // ≈1.28 m 斑驳
+      float n3 = sandNoise(swp.xz * 9.4 + 43.0);       // ≈0.11 m 细颗粒
+      diffuseColor.rgb *= 1.0 + ((n1 - 0.5) * 0.085 + (n3 - 0.5) * 0.05) * gAtt + (n2 - 0.5) * 0.07;
+      float grav = smoothstep(0.70, 0.90, sandNoise(swp.xz * 5.2 + 61.0)) * gAtt;
+      diffuseColor.rgb *= mix(vec3(1.0), vec3(0.78, 0.714, 0.636), grav * 0.6);
+    }
     // ---- 宏观色差（波长 20–130 m，打破平铺重复）----
     float m1 = sin(swp.x * 0.023 + sin(swp.z * 0.011) * 1.6 + 0.4) * (0.5 + 0.5 * cos(swp.z * 0.017 - swp.x * 0.006 + 1.2));
     float m2 = sin(swp.x * 0.083 - swp.z * 0.061 + 2.1) * 0.5 + 0.5;
@@ -456,13 +488,13 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
     vec2 duv = vec2(swp2.x * 0.66 + swp2.z * 0.19, -swp2.x * 0.19 + swp2.z * 0.66) * uSandDetailScale;
     vec2 dn = texture2D(uSandDetail, duv).xy * 2.0 - 1.0;
     vec3 pert = vec3(dn.x * 0.66 - dn.y * 0.19, 0.0, dn.x * 0.19 + dn.y * 0.66) * uSandPert;
-    // 解析风纹 A 层（λ≈0.36 m）与 B 层（λ≈1.32 m）的坡度 → 世界空间法线扰动：n = normalize(-dh/dx, 1, -dh/dz)
+    // 解析风纹 A 层（λ≈2.6 m）与 B 层（λ≈7.4 m）的坡度 → 世界空间法线扰动：n = normalize(-dh/dx, 1, -dh/dz)
     vec2 dA = vec2(0.978, 0.208);
-    float gAx = (gSandA.y * dA.x - gSandA.z * dA.y) * 0.0150 * gSandA.w;
-    float gAz = (gSandA.y * dA.y + gSandA.z * dA.x) * 0.0150 * gSandA.w;
+    float gAx = (gSandA.y * dA.x - gSandA.z * dA.y) * 0.013 * gSandA.w;
+    float gAz = (gSandA.y * dA.y + gSandA.z * dA.x) * 0.013 * gSandA.w;
     vec2 dB = vec2(0.927, -0.375);
-    float gBx = (gSandB.y * dB.x - gSandB.z * dB.y) * 0.0620 * gSandB.w;
-    float gBz = (gSandB.y * dB.y + gSandB.z * dB.x) * 0.0620 * gSandB.w;
+    float gBx = (gSandB.y * dB.x - gSandB.z * dB.y) * 0.016 * gSandB.w;
+    float gBz = (gSandB.y * dB.y + gSandB.z * dB.x) * 0.016 * gSandB.w;
     pert.x -= (gAx + gBx) * uSandRipple;
     pert.z -= (gAz + gBz) * uSandRipple;
     vec3 snW = normalize((vec4(normal, 0.0) * viewMatrix).xyz + pert);
@@ -470,7 +502,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
   }`
         );
     };
-    sandMat.customProgramCacheKey = () => 'ark9-sand-finesand-v3';
+    sandMat.customProgramCacheKey = () => 'ark9-sand-finesand-v5';
 
     const gravelMat = pbrStd(gravelSet, {
       normalScale: 1.25,
@@ -907,54 +939,9 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       this.colliders.push(makeBox('wreck', wcx, wcy, wcz, ws.hx * p.s, ws.hy * p.s, ws.hz * p.s, p.yaw));
     }
 
-    // ---------------- 道具：平顶台地（远景）+ 岩石 / 枯灌木（近景实例化）----------------
-    const mesaMatMap: Record<string, THREE.Material> = { ...mesaMats };
-    // 台地实测外形（desert_rocks.glb）：崖壁半径 r、高度 h（本地单位，随放置缩放 s）
-    const MESA_SHAPE: Record<string, { r: number; h: number }> = {
-      Mesa_A: { r: 100, h: 67.3 },
-      Mesa_B: { r: 85, h: 44.9 },
-      Mesa_C: { r: 52, h: 89.8 },
-    };
-    const mesaPlacements: Placement[] = ([
-      { name: 'Mesa_A', x: -600, z: 1120, s: 3.0, yaw: 0.4 },
-      { name: 'Mesa_C', x: 180, z: 1300, s: 2.3, yaw: 1.2 },
-      { name: 'Mesa_B', x: 600, z: 1160, s: 2.7, yaw: 2.0 },
-      { name: 'Mesa_A', x: 900, z: 880, s: 2.5, yaw: 0.9 },
-      { name: 'Mesa_B', x: 1080, z: 320, s: 2.4, yaw: 2.6 },
-      { name: 'Mesa_B', x: -1080, z: 400, s: 2.7, yaw: 1.9 },
-      { name: 'Mesa_C', x: -900, z: 880, s: 2.2, yaw: 0.3 },
-      { name: 'Mesa_A', x: 120, z: -1040, s: 2.8, yaw: 1.1 },
-      { name: 'Mesa_B', x: -440, z: -940, s: 2.4, yaw: 2.2 },
-      { name: 'Mesa_C', x: 1220, z: -480, s: 2.4, yaw: 0.5 },
-      // —— v12 追加：5× 战场中远圈新增 6 座台地（原尺度坐标）——
-      { name: 'Mesa_C', x: 240, z: 900, s: 2.6, yaw: 0.8 },
-      { name: 'Mesa_B', x: -260, z: 760, s: 2.9, yaw: 1.4 },
-      { name: 'Mesa_A', x: 420, z: 300, s: 2.3, yaw: 2.4 },
-      { name: 'Mesa_C', x: -390, z: -120, s: 2.5, yaw: 0.2 },
-      { name: 'Mesa_B', x: 320, z: -260, s: 2.2, yaw: 1.7 },
-      { name: 'Mesa_A', x: -140, z: 520, s: 2.0, yaw: 1.0 },
-    ] as Placement[]).map((p) => ({ ...p, x: p.x * MAP_SCALE, z: p.z * MAP_SCALE }));
-    for (const p of mesaPlacements) {
-      const src = rocksGltf.scene.getObjectByName(p.name);
-      if (!src) continue;
-      const obj = src.clone(true);
-      replaceByMap(obj, mesaMatMap);
-      const mBaseY = desertHeight(p.x, p.z) - 10 - p.s * 2.5;
-      obj.position.set(p.x, mBaseY, p.z);
-      obj.scale.setScalar(p.s);
-      obj.rotation.y = p.yaw;
-      obj.traverse((o) => {
-        const mesh = o as THREE.Mesh;
-        if (mesh.isMesh) {
-          mesh.castShadow = false;
-          mesh.receiveShadow = false;
-        }
-      });
-      this.group.add(obj);
-      // —— 遮挡体：竖直圆柱（崖壁半径 r·s，从基座到台顶 h·s） ——
-      const ms = MESA_SHAPE[p.name];
-      if (ms) this.colliders.push(makeCylinder('mesa', p.x, p.z, mBaseY, mBaseY + ms.h * p.s, ms.r * p.s));
-    }
+    // ---------------- 道具：岩石 / 枯灌木（近景实例化）----------------
+    // v15：删除远景平顶台地/山体（Mesa_A/B/C）—— 沙漠不再有凸起的岩石山，远景完全交给地形高度场里的
+    // 大尺度风成沙丘（见 desertHeight 的 30–60 m 外圈沙丘）。这样既不遮挡视线，也消除「远山无碰撞」的问题。
 
     // 岩石 InstancedMesh（三种几何）
     const rockGeos: THREE.BufferGeometry[] = [];
@@ -1149,6 +1136,7 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         mesh.frustumCulled = false;
         mesh.name = `SandstormWall_${layer}`;
         this.stormMats.push(mat);
+        this.stormBase.push(opacity);
         this.group.add(mesh);
       };
       // v12：沙暴幕半径 / 高度 / 抬升按 MAP_SCALE 外推（与雾距同比例，保持地平线沙暴墙的画面占比）
@@ -1191,6 +1179,55 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       mkWind(1150, [150, 34, 150], 0.34, 0.55, 0xf6d2a0, 1.0);
       mkWind(320, [170, 26, 170], 2.1, 0.11, 0xe8b27a, 0.75);
       mkWind(220, [120, 20, 120], 5.2, 0.06, 0xdca26a, 0.55);
+    }
+
+    // ---------------- v15：贴地飞沙（saltation）流体层 ----------------
+    {
+      const N = 1500;
+      const geo = new THREE.BufferGeometry();
+      const arr = new Float32Array(N * 3);
+      const vel = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        const x = (Math.random() - 0.5) * 180;
+        const z = (Math.random() - 0.5) * 180;
+        arr[i * 3] = x;
+        arr[i * 3 + 1] = desertHeight(x, z) + Math.random() * 1.4;
+        arr[i * 3 + 2] = z;
+        vel[i * 3] = 3 + Math.random() * 5;
+        vel[i * 3 + 1] = Math.random() * 1.6;
+        vel[i * 3 + 2] = -2 - Math.random() * 4;
+      }
+      geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+      // 沙粒贴图：64px 径向亮核（比纯方块点更像细沙），一次性生成
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = 64;
+      const g2 = cv.getContext('2d')!;
+      const grd = g2.createRadialGradient(32, 32, 0, 32, 32, 32);
+      grd.addColorStop(0, 'rgba(255,238,205,1)');
+      grd.addColorStop(0.45, 'rgba(238,200,148,0.7)');
+      grd.addColorStop(1, 'rgba(210,160,110,0)');
+      g2.fillStyle = grd;
+      g2.fillRect(0, 0, 64, 64);
+      const tex = new THREE.CanvasTexture(cv);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const mat = new THREE.PointsMaterial({
+        size: 0.16,
+        map: tex,
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+        sizeAttenuation: true,
+        blending: THREE.NormalBlending,
+        fog: true,
+      });
+      const pts = new THREE.Points(geo, mat);
+      pts.frustumCulled = false;
+      pts.renderOrder = 5;
+      pts.name = 'SandSaltation';
+      this.group.add(pts);
+      this.saltation = pts;
+      this.saltPos = arr;
+      this.saltVel = vel;
     }
 
     // v13 LOD：按默认相机位（车后视角附近）初始化一次道具近/远分档（首帧渲染前即生效）
@@ -1321,21 +1358,42 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
     for (const g of this.glowSprites) {
       (g.sprite.material as THREE.SpriteMaterial).opacity = g.base * (0.86 + 0.14 * Math.sin(t * 1.9 + g.phase));
     }
-    // 风沙：统一风向（侧风 +X，迎面吹向镜头 −Z），在相机周围盒子内循环
+    // ---- v15 黄沙天气系统：慢周期沙暴强度 + 阵风（驱动沙幕不透明度 / 风沙速度 / 贴地飞沙 / 能见度）----
+    const slow = 0.5 + 0.5 * Math.sin(t * 0.029 + 0.8);
+    const medium = 0.5 + 0.5 * Math.sin(t * 0.113 + 2.3);
+    this.weatherIntensity = Math.max(0.22, Math.min(1, 0.34 + 0.46 * slow + 0.2 * medium));
+    this.windGust = 0.65 + 0.75 * (0.5 + 0.5 * Math.sin(t * 0.37 + 1.1)) * (0.6 + 0.4 * Math.sin(t * 0.071));
+    const wi = this.weatherIntensity;
+    for (let i = 0; i < this.stormMats.length; i++) {
+      const base = this.stormBase[i] ?? 1;
+      this.stormMats[i].uniforms.uOpacity.value = base * (0.42 + 0.78 * wi);
+    }
+    // 风沙：统一风向（侧风 +X，迎面吹向镜头 −Z），叠加无散度旋度场（流体感），在相机周围盒子内循环
     const cx = camera.position.x, cy = camera.position.y, cz = camera.position.z;
-    const wx = 8.5, wy = 0.6, wz = -12.5;
+    const windScale = (0.55 + 0.75 * wi) * this.windGust;
+    const wx = 9.6 * windScale, wy = 0.55 * windScale, wz = -13.5 * windScale;
+    // 旋度场 ψ(x,z)=A·sin(kx x+ωt)·sin(kz z−ωt)；u=∂ψ/∂z，w=−∂ψ/∂x（∂u/∂x+∂w/∂z≡0 → 不可压流体）
+    const curlA = 2.6 * windScale;
+    const kx = 0.045, kz = 0.058, om = 0.55;
+    const csT = Math.cos(om * t), snT = Math.sin(om * t);
     for (const layer of this.windLayers) {
       const p = layer.pos;
       const n = p.length / 3;
-      const sp = layer.speed;
+      const sp = layer.speed * (0.55 + 0.6 * wi);
       // 盒子尺寸按层记录在 points.userData 中
       const box = (layer.points.userData.box as [number, number, number]) || [150, 34, 150];
       const hx = box[0] * 0.5, hz = box[2] * 0.5;
       for (let i = 0; i < n; i++) {
         const ix = i * 3;
-        p[ix] += wx * sp * step + Math.sin(t * 1.3 + i) * step * 0.8;
-        p[ix + 1] += wy * sp * step + Math.sin(t * 2.1 + i * 0.7) * step * 0.35;
-        p[ix + 2] += wz * sp * step;
+        const px = p[ix], pz = p[ix + 2];
+        // 旋度项（按粒子所在位置采样，产生绕流/涡街）
+        const uCurl = curlA * Math.sin(kx * px + om * t) * Math.cos(kz * pz - om * t);
+        const wCurl = -curlA * Math.cos(kx * px + om * t) * Math.sin(kz * pz - om * t);
+        void csT;
+        void snT;
+        p[ix] += (wx * sp + uCurl * 0.22) * step + Math.sin(t * 1.3 + i) * step * 0.7;
+        p[ix + 1] += (wy * sp + Math.sin(t * 2.1 + i * 0.7) * 0.3) * step;
+        p[ix + 2] += (wz * sp + wCurl * 0.22) * step;
         // 相对相机包裹
         const dx = p[ix] - cx;
         if (dx > hx) p[ix] -= box[0]; else if (dx < -hx) p[ix] += box[0];
@@ -1345,6 +1403,49 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         if (dy > box[1]) p[ix + 1] -= box[1]; else if (dy < 0) p[ix + 1] += box[1];
       }
       (layer.points.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    }
+    // ---- v15 贴地飞沙：流体平流 + 跃移（saltation）弹跳 ----
+    if (this.saltation) {
+      const p = this.saltPos;
+      const v = this.saltVel;
+      const n = p.length / 3;
+      const hopBoost = 0.8 + 1.5 * wi;
+      for (let i = 0; i < n; i++) {
+        const ix = i * 3;
+        const x = p[ix], y = p[ix + 1], z = p[ix + 2];
+        const gy = desertHeight(x, z);
+        // 空中：重力 + 旋度场横向输运
+        if (y > gy + 0.02) {
+          v[ix + 1] -= 9.81 * step;
+          const uCurl = curlA * Math.sin(kx * x + om * t) * Math.cos(kz * z - om * t);
+          const wCurl = -curlA * Math.cos(kx * x + om * t) * Math.sin(kz * z - om * t);
+          v[ix] += (uCurl * 0.9 + wx * 0.55) * step;
+          v[ix + 2] += (wCurl * 0.9 + wz * 0.55) * step;
+        } else {
+          // 落地：按风速与沙面剪切重新跃移（弹起速度 ∝ 风速）
+          v[ix + 1] = (0.7 + Math.random() * 1.7) * hopBoost;
+          v[ix] = wx * 0.55 + (Math.random() - 0.5) * 1.2;
+          v[ix + 2] = wz * 0.55 + (Math.random() - 0.5) * 1.2;
+          this.saltHops++;
+        }
+        p[ix] = x + v[ix] * step;
+        p[ix + 1] = y + v[ix + 1] * step;
+        p[ix + 2] = z + v[ix + 2] * step;
+        // 相机周围 220 m 包裹（贴地重生成，保证始终围绕玩家）
+        if (Math.hypot(p[ix] - cx, p[ix + 2] - cz) > 110) {
+          const ang = Math.random() * Math.PI * 2;
+          const r = 70 + Math.random() * 38;
+          const nx = cx + Math.cos(ang) * r;
+          const nz = cz + Math.sin(ang) * r;
+          p[ix] = nx;
+          p[ix + 1] = desertHeight(nx, nz) + Math.random() * 0.6;
+          p[ix + 2] = nz;
+          v[ix] = wx * 0.5;
+          v[ix + 1] = Math.random() * 1.2;
+          v[ix + 2] = wz * 0.5;
+        }
+      }
+      (this.saltation.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     }
   }
 
@@ -1367,7 +1468,15 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         hLeftDune: Number(desertHeight(-260, 160).toFixed(2)),
         hOuter: Number(desertHeight(0, 1100).toFixed(1)),
       },
-      sandDetail: 'finesand-v3 (2048² base + 1.45 m detail normal + analytic wind ripples λ0.36/1.32 m + macro tint)',
+      sandDetail: 'finesand-v5 (2048² base + 1.45 m detail normal + analytic wind ripples λ2.6/7.4 m + macro tint)',
+      // v15 天气与贴地飞沙遥测
+      weather: {
+        intensity: Number(this.weatherIntensity.toFixed(3)),
+        gust: Number(this.windGust.toFixed(3)),
+        saltation: this.saltation ? this.saltPos.length / 3 : 0,
+        hops: this.saltHops,
+        stormLayers: this.stormMats.length,
+      },
       // v13 场景道具 LOD 状态：实例近/远分档数量、克隆体分档、各简化几何三角形数
       lod: {
         instNear: this.lodStats.instNear,
