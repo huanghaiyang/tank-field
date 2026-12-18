@@ -149,6 +149,8 @@ const CELL = 40;
 let colliders: Collider[] = [];
 let grid: Map<number, Collider[]> = new Map();
 let dynamicSpheres: SphereCollider[] = [];
+/** 含「可翻越岩石（kind=rock）」的网格单元：履带/车轮支撑查询可快速跳过无岩石的单元 */
+let rockCells: Set<number> = new Set();
 
 function cellKey(ix: number, iz: number): number {
   return ix * 8192 + iz;
@@ -158,6 +160,7 @@ function cellKey(ix: number, iz: number): number {
 export function setStaticColliders(list: Collider[]): void {
   colliders = list;
   grid = new Map();
+  rockCells = new Set();
   for (const c of colliders) {
     const ix0 = Math.floor(c.minX / CELL), ix1 = Math.floor(c.maxX / CELL);
     const iz0 = Math.floor(c.minZ / CELL), iz1 = Math.floor(c.maxZ / CELL);
@@ -170,6 +173,7 @@ export function setStaticColliders(list: Collider[]): void {
           grid.set(k, bucket);
         }
         bucket.push(c);
+        if (c.kind === 'rock') rockCells.add(k);
       }
     }
   }
@@ -488,4 +492,76 @@ export function isOccludedFrom(ax: number, ay: number, az: number, bx: number, b
     if (pointInAny(x, y, z) !== null) return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// 履带 / 悬挂支撑查询： (x,z) 处障碍体顶面高度的垂直探测
+// ---------------------------------------------------------------------------
+export interface TopHit {
+  y: number;
+  kind: ObstacleKind;
+}
+
+/**
+ * 从 (x, fromY, z) 垂直向下探测障碍体顶面（取最高命中面）。
+ * 忽略悬空的环轨（ring）与动态球（敌坦）；圆柱（台地）没有底面，按水平包含判定。
+ * 起点位于高障碍体内部时（如残骸 / 高岩），射线从内部穿出仍会命中 → 返回低于 fromY 的表面。
+ */
+export function obstacleTopAt(x: number, z: number, fromY: number, groundY: number): TopHit | null {
+  if (!colliders.length) return null;
+  const bucket = grid.get(cellKey(Math.floor(x / CELL), Math.floor(z / CELL)));
+  if (!bucket) return null;
+  const maxT = fromY - groundY + 0.6;
+  let bestY = -Infinity;
+  let kind: ObstacleKind | null = null;
+  for (let i = 0; i < bucket.length; i++) {
+    const c = bucket[i];
+    if (c.kind === 'ring' || c.kind === 'tank') continue;
+    if (x < c.minX || x > c.maxX || z < c.minZ || z > c.maxZ) continue;
+    if (c.type === 'cylinder') {
+      const dx = x - c.cx, dz = z - c.cz;
+      if (dx * dx + dz * dz <= c.r * c.r && c.y1 > groundY) {
+        const y = Math.min(fromY, c.y1);
+        if (y > bestY) {
+          bestY = y;
+          kind = c.kind;
+        }
+      }
+      continue;
+    }
+    const t = rayCollider(c, x, fromY, z, 0, -1, 0, maxT);
+    if (t > 0 && t <= maxT) {
+      const y = fromY - t;
+      if (y > bestY) {
+        bestY = y;
+        kind = c.kind;
+      }
+    }
+  }
+  return kind ? { y: bestY, kind } : null;
+}
+
+/**
+ * 可翻越岩石的顶面高度：仅统计 kind=rock 且顶面高出地面不超过 maxRise 的碰撞体。
+ * 没有命中返回 -Infinity。供负重轮 / 履带贴地支撑使用（无岩石单元走 O(1) 快速分支）。
+ */
+export function climbableTopAt(x: number, z: number, fromY: number, groundY: number, maxRise: number): number {
+  if (rockCells.size === 0) return -Infinity;
+  const key = cellKey(Math.floor(x / CELL), Math.floor(z / CELL));
+  if (!rockCells.has(key)) return -Infinity;
+  const bucket = grid.get(key);
+  if (!bucket) return -Infinity;
+  const maxT = Math.max(0.01, fromY - groundY);
+  let best = -Infinity;
+  for (let i = 0; i < bucket.length; i++) {
+    const c = bucket[i];
+    if (c.kind !== 'rock') continue;
+    if (x < c.minX || x > c.maxX || z < c.minZ || z > c.maxZ) continue;
+    const t = rayCollider(c, x, fromY, z, 0, -1, 0, maxT);
+    if (t > 0 && t <= maxT) {
+      const y = fromY - t;
+      if (y - groundY <= maxRise && y > best) best = y;
+    }
+  }
+  return best;
 }

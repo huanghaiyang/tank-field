@@ -91,6 +91,27 @@ interface FxCone {
   age: number;
   life: number;
   mat: THREE.MeshBasicMaterial;
+  sx: number;
+  sy: number;
+  op: number;
+  grow: number;
+}
+
+/** 炮口制退器信息（由 TankRig.getBrakeInfo() 提供，世界坐标） */
+export interface BrakeInfo {
+  /** 制退器中心 */
+  center: V3;
+  /** 左右侧向喷口方向（世界坐标单位向量） */
+  left: V3;
+  right: V3;
+  /** 后向泄流方向（指向炮塔/车体） */
+  back: V3;
+  /** 炮口前向 */
+  forward: V3;
+  /** 口径（m） */
+  caliber: number;
+  /** 枪口位置（主炮炮口） */
+  muzzle: V3;
 }
 
 interface LightSlot {
@@ -118,6 +139,8 @@ interface ActiveShot {
   progress: number;
   impact: V3;
   head: THREE.Sprite;
+  /** 炮弹弹体 3D 模型（曳光弹丸 + 尾翼 + 发光示踪环） */
+  shell: THREE.Group | null;
   light: LightSlot;
   trail: THREE.Line;
   trailMat: THREE.LineBasicMaterial;
@@ -133,14 +156,103 @@ interface ActiveShot {
 interface MgTracer {
   sprite: THREE.Sprite;
   mat: THREE.SpriteMaterial;
+  /** 30mm 子弹 3D 模型（弹头 + 弹壳 + 曳光底焰） */
+  mesh: THREE.Group;
   vel: V3;
   age: number;
   life: number;
 }
 
+interface ShellSets {
+  player: THREE.Group[];
+  enemy: THREE.Group[];
+  bullets: THREE.Group[];
+}
+
 // 固定 3 盏点光源（原 10 盏会让所有 PBR 材质片元多跑 10 次点光源循环；3 盏足够覆盖炮口/爆炸/APS 重叠）
 const LIGHT_POOL_SIZE = 3;
 const UP_Y = new V3(0, 1, 0);
+const Z_AXIS = new V3(0, 0, 1);
+const _dirTmp = new V3();
+const _dirTmp2 = new V3();
+
+/**
+ * 主炮炮弹 3D 模型（+Z 为飞行方向，总长 1.08 m / 口径半径 0.078 m）：
+ * 风帽 + 弹体（LatheGeometry 旋转体） + 4 片尾翼 + 曳光示踪环 + 尾部发光示踪剂。
+ */
+function makeShellGroup(
+  bodyMat: THREE.Material,
+  finMat: THREE.Material,
+  glowMat: THREE.Material
+): THREE.Group {
+  const g = new THREE.Group();
+  g.name = 'FX_Shell';
+  // 弹体母线（x=半径, y=轴向）：船尾 → 弹带 → 圆柱弹体 → 尖拱风帽
+  const prof: Array<[number, number]> = [
+    [-0.54, 0.048], [-0.51, 0.060], [-0.47, 0.071], [-0.43, 0.077], [-0.40, 0.078],
+    [-0.30, 0.078], [-0.12, 0.078], [0.08, 0.078], [0.15, 0.077], [0.21, 0.073],
+    [0.27, 0.066], [0.33, 0.057], [0.39, 0.046], [0.45, 0.032], [0.50, 0.017], [0.54, 0.0],
+  ];
+  const pts = prof.map(([y, r]) => new THREE.Vector2(r, y));
+  const bodyGeo = new THREE.LatheGeometry(pts, 22);
+  bodyGeo.rotateX(Math.PI / 2);
+  bodyGeo.computeVertexNormals();
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  g.add(body);
+  // 弹带（紫铜驱动环）
+  const bandGeo = new THREE.CylinderGeometry(0.0805, 0.0805, 0.035, 22, 1, true);
+  bandGeo.rotateX(Math.PI / 2);
+  const band = new THREE.Mesh(bandGeo, finMat);
+  band.position.z = -0.335;
+  g.add(band);
+  // 4 片尾翼
+  const finGeo = new THREE.BoxGeometry(0.008, 0.078, 0.17);
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2 + Math.PI / 4;
+    const fin = new THREE.Mesh(finGeo, finMat);
+    fin.position.set(Math.cos(a) * 0.110, Math.sin(a) * 0.110, -0.445);
+    fin.rotation.z = a - Math.PI / 2;
+    g.add(fin);
+  }
+  // 曳光示踪环（加法混合发光）
+  const ringGeo = new THREE.TorusGeometry(0.081, 0.0085, 8, 22);
+  const ring = new THREE.Mesh(ringGeo, glowMat);
+  ring.position.z = -0.30;
+  g.add(ring);
+  // 尾部示踪剂发光球
+  const coreGeo = new THREE.SphereGeometry(0.052, 12, 8);
+  const core = new THREE.Mesh(coreGeo, glowMat);
+  core.position.z = -0.535;
+  core.scale.z = 0.6;
+  g.add(core);
+  g.traverse((o) => { o.frustumCulled = false; });
+  return g;
+}
+
+/** 30mm 遥控武器站子弹模型（+Z 为飞行方向，总长 0.17 m） */
+function makeBulletGroup(bodyMat: THREE.Material, glowMat: THREE.Material): THREE.Group {
+  const g = new THREE.Group();
+  g.name = 'FX_Bullet';
+  const caseGeo = new THREE.CylinderGeometry(0.017, 0.017, 0.10, 10);
+  caseGeo.rotateX(Math.PI / 2);
+  const body = new THREE.Mesh(caseGeo, bodyMat);
+  body.position.z = -0.02;
+  g.add(body);
+  const noseGeo = new THREE.ConeGeometry(0.017, 0.065, 10);
+  noseGeo.rotateX(Math.PI / 2);
+  const nose = new THREE.Mesh(noseGeo, bodyMat);
+  nose.position.z = 0.062;
+  g.add(nose);
+  const tailGeo = new THREE.SphereGeometry(0.015, 8, 6);
+  const tail = new THREE.Mesh(tailGeo, glowMat);
+  tail.position.z = -0.072;
+  tail.scale.z = 1.6;
+  g.add(tail);
+  g.userData.tail = tail;
+  g.userData.glowMat = glowMat;
+  g.traverse((o) => { o.frustumCulled = false; });
+  return g;
+}
 
 export class Effects {
   private scene: THREE.Scene;
@@ -157,6 +269,16 @@ export class Effects {
   private spritePool: Array<{ sprite: THREE.Sprite; mat: THREE.SpriteMaterial; key: string }> = [];
   private ringMeshPool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
   private conePool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
+  /** 激波环（垂直于炮膛轴线，独立于地面冲击环池） */
+  private shockPool: Array<{ mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }> = [];
+  private shockRings: FxRing[] = [];
+  /** 炮弹 / 子弹 3D 模型池 */
+  private shellPool: ShellSets = { player: [], enemy: [], bullets: [] };
+  private shellBodyMat!: THREE.MeshStandardMaterial;
+  private shellFinMat!: THREE.MeshStandardMaterial;
+  private shellGlowPlayer!: THREE.MeshBasicMaterial;
+  private shellGlowEnemy!: THREE.MeshBasicMaterial;
+  private bulletBodyMat!: THREE.MeshStandardMaterial;
   private unitRingGeo = new THREE.RingGeometry(0.78, 1.0, 56);
   private unitConeGeo: THREE.ConeGeometry;
   private shotPos = new V3();
@@ -169,7 +291,7 @@ export class Effects {
   /** 粒子密度倍率（画质菜单手动设定，0.25–1.5；仅缩放粒子数量，不改变单粒子质量/时长） */
   density = 1;
   /** 外部只读计数（调试/验收） */
-  stats = { lightsCreated: 0, shotsSpawned: 0, bursts: 0 };
+  stats = { lightsCreated: 0, shotsSpawned: 0, bursts: 0, shocksSpawned: 0, brakeJets: 0, shellsSpawned: 0, bulletsSpawned: 0 };
   /** 按密度缩放粒子数量（至少 1 个） */
   private dn(n: number): number {
     return Math.max(1, Math.round(n * Math.max(0.25, Math.min(1.5, this.density))));
@@ -200,6 +322,23 @@ export class Effects {
     this.ringTex = makeRingTexture();
     this.unitConeGeo = new THREE.ConeGeometry(0.55, 3.2, 18, 1, true);
     this.unitConeGeo.translate(0, 1.6, 0);
+
+    // —— 炮弹 / 子弹 共用材质 ——
+    this.shellBodyMat = new THREE.MeshStandardMaterial({
+      name: 'FX_ShellBody', color: 0x7b8591, metalness: 0.94, roughness: 0.32, envMapIntensity: 1.35,
+    });
+    this.shellFinMat = new THREE.MeshStandardMaterial({
+      name: 'FX_ShellFin', color: 0x3f4650, metalness: 0.85, roughness: 0.45, envMapIntensity: 1.1,
+    });
+    this.shellGlowPlayer = new THREE.MeshBasicMaterial({
+      name: 'FX_ShellGlowP', color: 0xffb45c, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+    });
+    this.shellGlowEnemy = new THREE.MeshBasicMaterial({
+      name: 'FX_ShellGlowE', color: 0xff5a2c, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+    });
+    this.bulletBodyMat = new THREE.MeshStandardMaterial({
+      name: 'FX_BulletBody', color: 0xc79c54, metalness: 0.95, roughness: 0.28, envMapIntensity: 1.4,
+    });
 
     for (let i = 0; i < LIGHT_POOL_SIZE; i++) {
       const light = new THREE.PointLight(0xffa54a, 0, 40, 1.6);
@@ -255,7 +394,11 @@ export class Effects {
     }
   }
 
-  private acquireCone(pos: V3, dir: V3): FxCone {
+  private acquireCone(
+    pos: V3,
+    dir: V3,
+    opt?: { life?: number; sx?: number; sy?: number; color?: number; opacity?: number; grow?: number }
+  ): FxCone {
     let entry = this.conePool.pop();
     if (!entry) {
       const mat = new THREE.MeshBasicMaterial({
@@ -269,12 +412,18 @@ export class Effects {
       });
       entry = { mesh: new THREE.Mesh(this.unitConeGeo, mat), mat };
     }
-    entry.mat.opacity = 0.9;
+    const op = opt?.opacity ?? 0.9;
+    const sx = opt?.sx ?? 1;
+    const sy = opt?.sy ?? 1;
+    entry.mat.color.setHex(opt?.color ?? 0xffd28a);
+    entry.mat.opacity = op;
     entry.mesh.position.copy(pos);
-    entry.mesh.quaternion.setFromUnitVectors(UP_Y, dir);
-    entry.mesh.scale.set(1, 1, 1);
+    entry.mesh.quaternion.setFromUnitVectors(UP_Y, _dirTmp.copy(dir).normalize());
+    entry.mesh.scale.set(sx, sy, sx);
     this.scene.add(entry.mesh);
-    const c: FxCone = { mesh: entry.mesh, age: 0, life: 0.11, mat: entry.mat };
+    const c: FxCone = {
+      mesh: entry.mesh, age: 0, life: opt?.life ?? 0.11, mat: entry.mat, sx, sy, op, grow: opt?.grow ?? 0.9,
+    };
     this.cones.push(c);
     return c;
   }
@@ -318,6 +467,76 @@ export class Effects {
       if (this.ringMeshPool.length < 32) this.ringMeshPool.push({ mesh: r.obj as THREE.Mesh, mat: r.mat as THREE.MeshBasicMaterial });
       else (r.mat as THREE.MeshBasicMaterial).dispose();
     }
+  }
+
+  /** 激波环：环面垂直于轴线 axis（炮口激波 / 制退器侧向激波） */
+  private acquireShockRing(pos: V3, axis: V3, life: number, from: number, to: number, color: number, opacity: number): void {
+    let entry = this.shockPool.pop();
+    if (!entry) {
+      const mat = new THREE.MeshBasicMaterial({
+        color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false,
+        blending: THREE.AdditiveBlending, fog: false,
+      });
+      entry = { mesh: new THREE.Mesh(this.unitRingGeo, mat), mat };
+    }
+    entry.mat.color.setHex(color);
+    entry.mat.opacity = opacity;
+    entry.mat.userData.peak = opacity;
+    entry.mesh.position.copy(pos);
+    _dirTmp.copy(axis).normalize();
+    entry.mesh.quaternion.setFromUnitVectors(Z_AXIS, _dirTmp);
+    entry.mesh.scale.setScalar(from);
+    this.scene.add(entry.mesh);
+    this.shockRings.push({ obj: entry.mesh, isSprite: false, age: 0, life, from, to, mat: entry.mat });
+    this.stats.shocksSpawned++;
+  }
+
+  private releaseShockRing(r: FxRing): void {
+    this.scene.remove(r.obj);
+    if (this.shockPool.length < 24) this.shockPool.push({ mesh: r.obj as THREE.Mesh, mat: r.mat as THREE.MeshBasicMaterial });
+    else (r.mat as THREE.MeshBasicMaterial).dispose();
+  }
+
+  private acquireShell(kind: 'player' | 'enemy'): THREE.Group {
+    const pool = this.shellPool[kind];
+    let g = pool.pop();
+    if (!g) {
+      g = makeShellGroup(this.shellBodyMat, this.shellFinMat, kind === 'enemy' ? this.shellGlowEnemy : this.shellGlowPlayer);
+    }
+    g.visible = true;
+    g.scale.setScalar(kind === 'enemy' ? 0.92 : 1.0);
+    this.scene.add(g);
+    this.stats.shellsSpawned++;
+    return g;
+  }
+
+  private releaseShell(g: THREE.Group | null, kind: 'player' | 'enemy'): void {
+    if (!g) return;
+    this.scene.remove(g);
+    const pool = this.shellPool[kind];
+    if (pool.length < 8) pool.push(g);
+  }
+
+  private acquireBullet(color: number): THREE.Group {
+    let g = this.shellPool.bullets.pop();
+    if (!g) {
+      const mat = new THREE.MeshBasicMaterial({
+        color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+      });
+      g = makeBulletGroup(this.bulletBodyMat, mat);
+    }
+    (g.userData.glowMat as THREE.MeshBasicMaterial).color.setHex(color);
+    g.visible = true;
+    g.scale.setScalar(1);
+    g.rotation.set(0, 0, 0);
+    this.scene.add(g);
+    this.stats.bulletsSpawned++;
+    return g;
+  }
+
+  private releaseBullet(g: THREE.Group): void {
+    this.scene.remove(g);
+    if (this.shellPool.bullets.length < 72) this.shellPool.bullets.push(g);
   }
 
   private addSprite(
@@ -389,9 +608,10 @@ export class Effects {
     slot.light.intensity = 0;
   }
 
-  /** 炮口焰 + 冲击波 + 硝烟 */
-  muzzleFlash(pos: V3, dir: V3): void {
+  /** 炮口焰 + 激波（马赫盘/激波锥） + 硝烟 + 制退器侧向/后向喷流 */
+  muzzleFlash(pos: V3, dir: V3, brake?: BrakeInfo): void {
     const d = dir.clone().normalize();
+    // —— 1) 炮口焰 ——
     const p1 = this.addSprite(this.flashTex, pos.clone().addScaledVector(d, 0.5), 2.2, 4.6, 1.0, 0.0, 0.10, d.clone().multiplyScalar(6), {
       color: 0xfff0c8,
       blending: THREE.AdditiveBlending,
@@ -402,17 +622,74 @@ export class Effects {
       color: 0xffb060,
       blending: THREE.AdditiveBlending,
     });
-
     // 拉长的焰锥（沿炮管方向，复用池化锥体）
     this.acquireCone(pos, d);
 
-    // 炮口前向硝烟
-    const smokeN = this.dn(7);
+    // —— 2) 激波：垂直于炮膛轴线的马赫盘薄环 ×2（内亮外暗）+ 前推激波锥 ——
+    // 尺寸按 140 mm 口径标定：主环终态半径 1.9 m（直径 3.8 m ≈ 1/2 车宽），不再用 6 m 级大环遮挡坦克
+    const shockP = pos.clone().addScaledVector(d, 0.30);
+    this.acquireShockRing(shockP, d, 0.20, 0.28, 1.9, 0xfff6e2, 0.8);
+    this.acquireShockRing(shockP, d, 0.30, 0.16, 1.15, 0xffc27a, 0.42);
+    this.acquireCone(shockP, d, { life: 0.16, sx: 0.85, sy: 0.36, color: 0xffe2b8, opacity: 0.5, grow: 1.8 });
+
+    // —— 3) 炮口硝烟：瞬态高速烟团（近口浓、向外径向扩散） + 慢速滞留烟幕 ——
+    const smokeN = this.dn(12);
     for (let i = 0; i < smokeN; i++) {
-      const spread = new V3((Math.random() - 0.5) * 1.2, (Math.random() - 0.2) * 0.8, (Math.random() - 0.5) * 1.2);
-      const vel = d.clone().multiplyScalar(4.5 + Math.random() * 7).add(spread);
-      this.addSprite(this.smokeTex, pos.clone().addScaledVector(d, 0.6 + Math.random() * 1.2), 1.0, 4.2 + Math.random() * 2.5,
-        0.5, 0.0, 1.0 + Math.random() * 0.9, vel, { color: 0x9a9892, grav: -0.5, drag: 1.9, spin: 0.5 });
+      const fwd = 0.4 + Math.random() * 2.2;
+      const radial = new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
+      radial.addScaledVector(d, -radial.dot(d)).normalize().multiplyScalar(1.2 + Math.random() * 3.6);
+      const vel = d.clone().multiplyScalar(7 + Math.random() * 14).add(radial);
+      this.addSprite(this.smokeTex, pos.clone().addScaledVector(d, fwd), 1.0, 4.4 + Math.random() * 3.2,
+        0.6, 0.0, 0.85 + Math.random() * 0.95, vel, {
+          color: i % 3 === 0 ? 0xbcb6ab : 0x8c8a85, grav: -0.6, drag: 2.1, spin: 0.6,
+        });
+    }
+    const lingerN = this.dn(5);
+    for (let i = 0; i < lingerN; i++) {
+      const off = d.clone().multiplyScalar(1.0 + Math.random() * 2.6);
+      const vel = d.clone().multiplyScalar(1.4 + Math.random() * 2.4).add(new V3((Math.random() - 0.5) * 1.3, 0.25 + Math.random() * 0.55, (Math.random() - 0.5) * 1.3));
+      this.addSprite(this.smokeTex, pos.clone().add(off), 1.5, 6.6 + Math.random() * 3.2, 0.4, 0.0, 2.3 + Math.random() * 1.5, vel, {
+        color: 0x9d9b96, grav: -0.35, drag: 1.25, spin: 0.35,
+      });
+    }
+
+    // —— 4) 炮口制退器：左右侧向喷口各有高速燃气射流 + 激波环 + 闪光；制退器后方有泄流烟 ——
+    if (brake) {
+      for (const side of [brake.left, brake.right]) {
+        const sd = side.clone().normalize();
+        this.addSprite(this.flashTex, brake.center.clone().addScaledVector(sd, 0.25), 0.65, 1.7, 0.95, 0.0, 0.09, sd.clone().multiplyScalar(9), {
+          color: 0xffd9a0, blending: THREE.AdditiveBlending,
+        });
+        this.addSprite(this.glowTex, brake.center.clone().addScaledVector(sd, 0.55), 0.5, 1.25, 0.85, 0.0, 0.12, sd.clone().multiplyScalar(14), {
+          color: 0xffa858, blending: THREE.AdditiveBlending,
+        });
+        // 侧向喷流激波环（环面垂直于侧喷方向）：终态半径 1.0 m
+        this.acquireShockRing(brake.center.clone().addScaledVector(sd, 0.22), sd, 0.14, 0.18, 1.0, 0xfff0d0, 0.62);
+        this.acquireCone(brake.center.clone().addScaledVector(sd, 0.10), sd, {
+          life: 0.12, sx: 0.36, sy: 0.34, color: 0xffe0b0, opacity: 0.7, grow: 1.2,
+        });
+        const n = this.dn(6);
+        for (let i = 0; i < n; i++) {
+          const spread = new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
+          spread.addScaledVector(sd, -spread.dot(sd));
+          const vel = sd.clone().multiplyScalar(12 + Math.random() * 13).add(spread).addScaledVector(d, 1.2 + Math.random() * 2.4);
+          this.addSprite(this.smokeTex, brake.center.clone().addScaledVector(sd, 0.2 + Math.random() * 0.5), 0.55, 2.9 + Math.random() * 1.7,
+            0.55, 0.0, 0.5 + Math.random() * 0.55, vel, { color: 0xbab4a9, grav: -0.4, drag: 2.8, spin: 0.5 });
+        }
+        this.stats.brakeJets++;
+      }
+      // 后向泄流（制退器后喷口朝炮塔方向喷出气流与烟）
+      const bd = brake.back.clone().normalize();
+      this.addSprite(this.flashTex, brake.center.clone().addScaledVector(bd, 0.3), 0.5, 1.3, 0.8, 0.0, 0.1, bd.clone().multiplyScalar(7), {
+        color: 0xffcf90, blending: THREE.AdditiveBlending,
+      });
+      const bn = this.dn(5);
+      for (let i = 0; i < bn; i++) {
+        const spread = new V3((Math.random() - 0.5) * 1.6, (Math.random() - 0.5) * 1.0, (Math.random() - 0.5) * 1.6);
+        const vel = bd.clone().multiplyScalar(6 + Math.random() * 8).add(spread);
+        this.addSprite(this.smokeTex, brake.center.clone().addScaledVector(bd, 0.3 + Math.random() * 0.6), 0.7, 3.0 + Math.random() * 1.4,
+          0.42, 0.0, 0.7 + Math.random() * 0.6, vel, { color: 0xa6a29a, grav: -0.3, drag: 2.4, spin: 0.5 });
+      }
     }
     this.acquireLight(pos.clone().addScaledVector(d, 0.8), 0xffa54a, 900, 38, 0.10);
     this.shake = Math.max(this.shake, 0.42);
@@ -451,12 +728,19 @@ export class Effects {
       opacity: 1,
       rot: 0,
     });
-    head.scale.setScalar(kind === 'enemy' ? 2.0 : 2.4);
+    // v10：有了弹体 3D 模型后，光晕头只保留贴身的示踪辉光（0.62 m，不再遮住/冲淡弹体轮廓与金属质感）
+    head.scale.setScalar(kind === 'enemy' ? 0.52 : 0.62);
     head.position.copy(samples[0]);
     this.scene.add(head);
 
+    // 炮弹 3D 模型：初始位置 = 炮口，初始朝向 = 出膛切线
+    const shell = this.acquireShell(kind);
+    shell.position.copy(samples[0]);
+    _dirTmp.copy(samples[1]).sub(samples[0]);
+    if (_dirTmp.lengthSq() > 1e-8) shell.quaternion.setFromUnitVectors(Z_AXIS, _dirTmp.normalize());
+
     const tof = Math.max(0.05, sol.time_of_flight);
-    const light = this.acquireLight(samples[0], kind === 'enemy' ? 0xff7040 : 0xffb366, kind === 'enemy' ? 180 : 240, 46, tof + 6);
+    const light = this.acquireLight(samples[0], kind === 'enemy' ? 0xff7040 : 0xffb366, kind === 'enemy' ? 26 : 35, 30, tof + 6);
 
     const impact = samples[samples.length - 1].clone();
     const id = this.nextShotId++;
@@ -470,6 +754,7 @@ export class Effects {
       progress: 0,
       impact,
       head,
+      shell,
       light,
       trail,
       trailMat,
@@ -491,6 +776,8 @@ export class Effects {
     if (idx < 0) return false;
     const s = this.shots[idx];
     this.releaseSprite(s.head);
+    this.releaseShell(s.shell, s.kind);
+    s.shell = null;
     this.releaseLight(s.light);
     this.scene.remove(s.trail);
     s.trailGeom.dispose();
@@ -512,10 +799,16 @@ export class Effects {
     sp.position.copy(origin).addScaledVector(d, 1.2);
     this.scene.add(sp);
     const jitter = new V3((Math.random() - 0.5) * 2.2, (Math.random() - 0.5) * 1.6, (Math.random() - 0.5) * 2.2);
+    const vel = d.clone().multiplyScalar(opts?.speed ?? 210).add(jitter);
+    // 30mm 子弹 3D 模型：从枪口起点沿速度方向飞行（与曳光光斑同速）
+    const bullet = this.acquireBullet(opts?.color ?? 0xffcf80);
+    bullet.position.copy(origin);
+    bullet.quaternion.setFromUnitVectors(Z_AXIS, _dirTmp.copy(vel).normalize());
     this.mgTracers.push({
       sprite: sp,
       mat,
-      vel: d.multiplyScalar(opts?.speed ?? 210).add(jitter),
+      mesh: bullet,
+      vel,
       age: 0,
       life: opts?.life ?? 0.75 + Math.random() * 0.35,
     });
@@ -714,20 +1007,66 @@ export class Effects {
       }
     }
     this.rings.length = 0;
+    for (const r of this.shockRings) this.releaseShockRing(r);
+    this.shockRings.length = 0;
     for (const c of this.cones) this.releaseCone(c);
     this.cones.length = 0;
     for (const s of this.shots) {
       this.releaseSprite(s.head);
+      this.releaseShell(s.shell, s.kind);
+      s.shell = null;
       this.scene.remove(s.trail);
       s.trailGeom.dispose();
       s.trailMat.dispose();
       this.releaseLight(s.light);
     }
     this.shots.length = 0;
-    for (const m of this.mgTracers) this.releaseSprite(m.sprite);
+    for (const m of this.mgTracers) {
+      this.releaseSprite(m.sprite);
+      this.releaseBullet(m.mesh);
+    }
     this.mgTracers.length = 0;
     for (const slot of this.lightPool) this.releaseLight(slot);
     this.shake = 0;
+  }
+
+  /** 调试/验收：当前活跃特效计数与最近一发炮弹模型信息 */
+  debugState(): {
+    shots: number; shells: number; shockRings: number; cones: number; particles: number; mgTracers: number; bullets: number;
+    lastShell: { kind: 'player' | 'enemy'; pos: [number, number, number]; dir: [number, number, number]; childCount: number } | null;
+    stats: { lightsCreated: number; shotsSpawned: number; bursts: number; shocksSpawned: number; brakeJets: number; shellsSpawned: number; bulletsSpawned: number };
+  } {
+    let shells = 0;
+    type ShellInfo = { kind: 'player' | 'enemy'; pos: [number, number, number]; dir: [number, number, number]; childCount: number };
+    let lastShell: ShellInfo | null = null;
+    // 优先取最新一枚玩家炮弹，其次取最新在飞炮弹
+    let lastPlayerShell: ShellInfo | null = null;
+    for (const s of this.shots) {
+      if (s.shell) {
+        shells++;
+        _dirTmp2.set(0, 0, 1).applyQuaternion(s.shell.quaternion);
+        const info = {
+          kind: s.kind,
+          pos: [s.shell.position.x, s.shell.position.y, s.shell.position.z] as [number, number, number],
+          dir: [_dirTmp2.x, _dirTmp2.y, _dirTmp2.z] as [number, number, number],
+          childCount: s.shell.children.length,
+        };
+        lastShell = info;
+        if (s.kind === 'player') lastPlayerShell = info;
+      }
+    }
+    if (lastPlayerShell) lastShell = lastPlayerShell;
+    return {
+      shots: this.shots.length,
+      shells,
+      shockRings: this.shockRings.length,
+      cones: this.cones.length,
+      particles: this.particles.length,
+      mgTracers: this.mgTracers.length,
+      bullets: this.mgTracers.length,
+      lastShell,
+      stats: this.stats,
+    };
   }
 
   /** 主循环更新；返回当前相机震动强度（随后由主程序衰减） */
@@ -765,7 +1104,24 @@ export class Effects {
       r.obj.scale.setScalar(s);
       r.mat.opacity = 0.85 * (1 - t) * (1 - t);
     }
-    // 焰锥
+    // 激波环（垂直于炮膛轴线的马赫盘 / 制退器侧向激波）
+    for (let i = this.shockRings.length - 1; i >= 0; i--) {
+      const r = this.shockRings[i];
+      r.age += dt;
+      const t = Math.min(1, r.age / r.life);
+      if (r.age >= r.life) {
+        this.releaseShockRing(r);
+        this.shockRings.splice(i, 1);
+        continue;
+      }
+      // 激波前缘：极快（ease-out 四次方）扩张后骤停
+      const e = 1 - Math.pow(1 - t, 4);
+      const s = r.from + (r.to - r.from) * e;
+      r.obj.scale.setScalar(s);
+      const peak = (r.mat.userData.peak as number | undefined) ?? 0.85;
+      r.mat.opacity = peak * Math.pow(1 - t, 1.6);
+    }
+    // 焰锥 / 激波锥
     for (let i = this.cones.length - 1; i >= 0; i--) {
       const c = this.cones[i];
       c.age += dt;
@@ -775,9 +1131,9 @@ export class Effects {
         this.cones.splice(i, 1);
         continue;
       }
-      c.mat.opacity = 0.9 * (1 - t);
-      const s = 0.7 + 0.9 * (1 - Math.pow(1 - t, 2));
-      c.mesh.scale.set(s, s * 1.4, s);
+      c.mat.opacity = c.op * (1 - t);
+      const s = 0.7 + c.grow * (1 - Math.pow(1 - t, 2));
+      c.mesh.scale.set(c.sx * s, c.sy * s * 1.4, c.sx * s);
     }
     // 常驻点光源池
     for (const slot of this.lightPool) {
@@ -808,14 +1164,20 @@ export class Effects {
         const pos = this.shotPos.copy(s.samples[i0]).lerp(s.samples[i1], f);
         s.head.position.copy(pos);
         s.light.light.position.copy(pos);
+        // 弹体模型：位置插值 + 朝向跟随弹道切线
+        if (s.shell) {
+          s.shell.position.copy(pos);
+          _dirTmp.copy(s.samples[i1]).sub(s.samples[i0]);
+          if (_dirTmp.lengthSq() > 1e-10) s.shell.quaternion.setFromUnitVectors(Z_AXIS, _dirTmp.normalize());
+        }
         // 飞行过程中维持弹体灯光强度（life 留有余量，避免被池衰减系统熄灭）
         s.light.age = Math.min(s.light.age, s.light.life * 0.25);
-        s.light.light.intensity = s.kind === 'enemy' ? 180 : 240;
+        s.light.light.intensity = s.kind === 'enemy' ? 26 : 35;
         const cnt = Math.min(s.total, i0 + 2);
         s.trailGeom.setDrawRange(0, cnt);
         // 距离越远曳光略放大保证可见
         const dist = pos.distanceTo(s.samples[0]);
-        s.head.scale.setScalar(Math.min(9, (s.kind === 'enemy' ? 1.9 : 2.2) + dist * 0.003));
+        s.head.scale.setScalar(Math.min(5.5, (s.kind === 'enemy' ? 0.52 : 0.62) + dist * 0.0024));
         if (prog >= 1) {
           s.finished = true;
           s.fadeAfter = 1.8;
@@ -825,6 +1187,8 @@ export class Effects {
             s.onImpact?.(s.impact.clone());
           }
           this.releaseSprite(s.head);
+          this.releaseShell(s.shell, s.kind);
+          s.shell = null;
           this.releaseLight(s.light);
         }
       } else {
@@ -844,10 +1208,12 @@ export class Effects {
       m.age += dt;
       if (m.age >= m.life) {
         this.releaseSprite(m.sprite);
+        this.releaseBullet(m.mesh);
         this.mgTracers.splice(i, 1);
         continue;
       }
       m.sprite.position.addScaledVector(m.vel, dt);
+      m.mesh.position.addScaledVector(m.vel, dt);
       const t = m.age / m.life;
       m.mat.opacity = 1 - t * t;
     }

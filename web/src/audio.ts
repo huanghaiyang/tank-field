@@ -10,6 +10,8 @@ export type SoundName =
   | 'metalHit'
   | 'reload'
   | 'deploy'
+  | 'droneLaunch'
+  | 'droneFly'
   | 'ui'
   | 'alarm';
 
@@ -112,6 +114,25 @@ function buildBuffers(ctx: AudioContext): Record<SoundName, AudioBuffer> {
     return Math.sin(2 * Math.PI * f * t) * env * 0.32 + Math.sin(2 * Math.PI * f * 2.01 * t) * env * 0.12;
   });
 
+  // 无人机气动弹射：气爆闷响 + 高压气嘶鸣 + 电机升调启动
+  const droneLaunch = makeBuffer(ctx, 0.95, (t, _sr, rnd) => {
+    const pop = Math.sin(2 * Math.PI * (118 * Math.exp(-t * 6) + 52) * t) * Math.exp(-t * 13) * 0.85;
+    const hiss = (rnd() * 2 - 1) * Math.exp(-t * 4.2) * (t < 0.5 ? 0.55 : 0.12);
+    const f = 300 + 1450 * Math.min(1, t / 0.62);
+    const spin = Math.sin(2 * Math.PI * f * t + 0.6 * Math.sin(2 * Math.PI * 30 * t)) * Math.min(1, t / 0.05) * Math.exp(-Math.max(0, t - 0.45) * 3.2) * 0.3;
+    return (pop + hiss + spin) * 0.85;
+  });
+
+  // 无人机巡航：双转子电机啸叫 + 桨叶拍击
+  const droneFly = makeBuffer(ctx, 2.2, (t, _sr, rnd) => {
+    const rotor =
+      Math.sin(2 * Math.PI * (168 + 10 * Math.sin(2 * Math.PI * 0.6 * t)) * t) * 0.26 +
+      Math.sin(2 * Math.PI * (336 + 22 * Math.sin(2 * Math.PI * 0.6 * t + 0.4)) * t) * 0.12;
+    const buzz = (rnd() * 2 - 1) * 0.22 * (0.55 + 0.45 * Math.sin(2 * Math.PI * 13 * t));
+    const env = Math.min(1, t / 0.25) * Math.min(1, (2.2 - t) / 0.4);
+    return (rotor + buzz) * env * 0.8;
+  });
+
   const ui = makeBuffer(ctx, 0.06, (t, _sr, rnd) => (rnd() * 2 - 1) * Math.exp(-t * 120) * 0.5);
 
   const alarm = makeBuffer(ctx, 0.6, (t) => {
@@ -120,7 +141,7 @@ function buildBuffers(ctx: AudioContext): Record<SoundName, AudioBuffer> {
     return Math.sign(Math.sin(2 * Math.PI * f * t)) * env * 0.16;
   });
 
-  return { cannon, explosion, mg, aps, enemyCannon, rifle, metalHit, reload, deploy, ui, alarm };
+  return { cannon, explosion, mg, aps, enemyCannon, rifle, metalHit, reload, deploy, droneLaunch, droneFly, ui, alarm };
 }
 
 class SoundSystem {

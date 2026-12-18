@@ -16,6 +16,8 @@ import { HeatHazePass } from './heatHaze';
 import { EnemySoldiers, type Soldier } from './enemy_soldier';
 import { EnemyTanks } from './enemy_tanks';
 import { ApsSystem } from './aps';
+import { DroneSquad } from './drone';
+import { TrackMarks } from './trackmarks';
 import { DesertLevel, DESERT_THEME, DESERT_FLAT, desertHeight } from './desert';
 import { setGroundProvider, groundAt, rayGroundT, hasRelief } from './terrain';
 import { solveFire, type FireRequest, type FireSolution, type ShotSummary, type Vec3 } from './api';
@@ -638,6 +640,8 @@ setQuality(quality, false);
 let soldiers: EnemySoldiers | null = null;
 let enemyTanks: EnemyTanks | null = null;
 let aps: ApsSystem | null = null;
+let drones: DroneSquad | null = null;
+let trackMarks: TrackMarks | null = null;
 let baseTankScene: THREE.Object3D | null = null;
 
 const keys = new Set<string>();
@@ -1021,6 +1025,10 @@ function updateHud(): void {
   btnSound.classList.toggle('on', !sound.muted);
   btnSound.classList.toggle('off', sound.muted);
   $('lbl-sound').textContent = sound.muted ? 'M · 静音' : 'M · 开';
+  if (drones) {
+    const lblDrone = $('lbl-drone');
+    if (lblDrone) lblDrone.textContent = `B · ${drones.podsFree()}/6`;
+  }
 
   if (lastShotView) {
     $('val-solver').textContent = `本地 · ${lastShotView.solver}`;
@@ -1176,7 +1184,8 @@ function fireMain(): void {
   const req: FireRequest = { origin, dir, muzzle_velocity: 260 };
 
   // 0 帧延迟：同一调用栈内完成 炮口闪光 / 音效 / 后坐 / 弹道解算 / 弹丸发射 / HUD 更新
-  effects.muzzleFlash(m.origin, m.dir);
+  // v10：炮口激波（马赫盘/激波锥）+ 浓烟 + 制退器左右侧向喷流/后向泄流（BrakeInfo 由火炮实时位姿给出）
+  effects.muzzleFlash(m.origin, m.dir, tank.getBrakeInfo());
   sound.play('cannon', { gain: 1.1, rate: 0.97 + Math.random() * 0.06 });
   tank.triggerRecoil();
 
@@ -1242,6 +1251,23 @@ function toggleDeploy(): void {
   tank.toggleDeploy();
   sound.play('deploy', { gain: 0.8 });
   showToast(tank.deployTarget > 0.5 ? '战斗姿态 · 展开桅杆 / 尾舱盖 / 侧裙' : '战斗姿态 · 收起');
+  updateHud();
+}
+
+/** v10：放飞一架「蜂群」折叠翼无人机（占用一个空闲弹射管：垂直弹射 → 展开机翼 → 倾转前飞 → 绕车盘旋） */
+function launchDrone(): void {
+  if (!tank || !drones) return;
+  if (disabledTimer > 0) {
+    showToast('车辆瘫痪中…');
+    return;
+  }
+  const pod = drones.launch();
+  if (pod < 0) {
+    showToast('无人机全部在空中 · 等待返航复位', 1200);
+    return;
+  }
+  sound.play('droneLaunch', { gain: 0.95 });
+  showToast(`无人机 D${String(pod + 1).padStart(2, '0')} 气压弹射 · 展开机翼放飞 · 待命 ${drones.podsFree()}/6`, 1500);
   updateHud();
 }
 
@@ -1396,6 +1422,8 @@ function resetBattleForLevel(): void {
   localShots = [];
   renderShotList(localShots);
   effects.clearAll();
+  drones?.reset();
+  trackMarks?.reset();
   enemyTanks?.deploy(tank.pos, tank.yaw);
   soldiers?.spawnWave(tank.pos, tank.yaw);
   resetCamera(true);
@@ -1480,6 +1508,7 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyF') toggleAps();
   else if (e.code === 'KeyT') toggleRcwsAuto();
   else if (e.code === 'KeyM') toggleSound();
+  else if (e.code === 'KeyB') launchDrone();
   else if (e.code === 'KeyH') $('hint-bar').classList.toggle('hidden');
 });
 window.addEventListener('keyup', (e) => keys.delete(e.code));
@@ -1613,6 +1642,7 @@ document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
     const act = btn.dataset.action;
     if (act === 'fire') void fireMain();
     else if (act === 'mg') mgBurst();
+    else if (act === 'drone') launchDrone();
     else if (act === 'deploy') toggleDeploy();
     else if (act === 'reload') reload();
     else if (act === 'aps') toggleAps();
@@ -1800,6 +1830,11 @@ function frame(): void {
       tank.syncWorld();
     }
     updateWeapons(dtSim);
+    // v10：履带轨迹（双履带贴地压痕带，随行驶距离铺设）与「蜂群」无人机编队（弹射 → 展翼 → 倾转 → 绕飞）
+    if (!simFrozen) {
+      trackMarks?.update(dtSim, tank.root, tank.speed, tank.yawRate);
+      drones?.update(dtSim);
+    }
 
     // 跟随：相机与轨道目标随车体平移（保持用户视角方向/距离）
     tmpVec.copy(tank.root.position).sub(prevTankPos);
@@ -1932,6 +1967,9 @@ async function boot(): Promise<void> {
     scene.add(tank.root);
     tank.syncWorld();
     indicators = new Indicators(scene);
+    // v10：履带轨迹带 + 「蜂群」无人机编队（复用 GLB 弹射管内折叠无人机节点的 PBR 材质）
+    trackMarks = new TrackMarks(scene);
+    drones = new DroneSquad(scene, tank, effects);
     prevTankPos.copy(tank.root.position);
 
     // 默认车后视角
@@ -2005,6 +2043,33 @@ async function boot(): Promise<void> {
       fire: fireMain,
       deploy: toggleDeploy,
       reload,
+      // ---- v10 调试接口：无人机 / 履带轨迹 / 雷达 / 制退器 / 特效池状态 ----
+      launchDrone,
+      // 无头探针用：在 freezeSim(true) 状态下以 0.05 s 子步手动推进无人机状态机（逐阶段截图 / 精确取样）
+      droneTick: (dt: number) => {
+        if (!drones || !(dt > 0)) return;
+        const n = Math.max(1, Math.min(800, Math.ceil(dt / 0.05)));
+        const h = dt / n;
+        for (let i = 0; i < n; i++) drones.update(h);
+      },
+      drones: () => drones?.debugState() ?? null,
+      trackMarks: () => trackMarks?.debugState() ?? null,
+      radar: () => tank?.getRadarDebug() ?? null,
+      brake: () => {
+        if (!tank) return null;
+        const b = tank.getBrakeInfo();
+        return {
+          center: b.center.toArray().map((v) => Number(v.toFixed(3))),
+          left: b.left.toArray().map((v) => Number(v.toFixed(3))),
+          right: b.right.toArray().map((v) => Number(v.toFixed(3))),
+          back: b.back.toArray().map((v) => Number(v.toFixed(3))),
+          forward: b.forward.toArray().map((v) => Number(v.toFixed(3))),
+          caliber: b.caliber,
+        };
+      },
+      fxDebug: () => effects.debugState(),
+      fxClear: () => effects.clearAll(),
+      podsVisible: () => (tank ? Array.from({ length: tank.dronePodCount() }, (_, i) => tank!.getDronePodObject(i)?.visible ?? null) : null),
       resetCamera,
       toggleAps,
       toggleRcwsAuto,
@@ -2042,6 +2107,7 @@ async function boot(): Promise<void> {
       forceEnemyFire: () => enemyTanks?.forceFire(),
       killAllInfantry: () => soldiers?.forceKillAll('debug'),
       antenna: () => tank?.getAntennaDebug() ?? null,
+      suspension: () => tank?.getSuspensionDebug() ?? null,
       heat: () => ({
         enabled: quality.heat,
         strength: Number((quality.heat ? heatPass.strength : 0).toFixed(3)),
@@ -2102,6 +2168,29 @@ async function boot(): Promise<void> {
         camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
       },
       groundY: (x: number, z: number) => groundAt(x, z),
+      // 可翻越矮岩清单（自动化探针：验证负重轮/履带翻越障碍；按离出生点距离排序）
+      climbRocks: () => {
+        if (currentLevel !== 'desert' || !desertAvailable) return [];
+        const out: Array<{ x: number; z: number; top: number; ground: number; rise: number; rx: number; rz: number }> = [];
+        for (const c of desertLevel.colliders) {
+          if (c.kind !== 'rock' || c.type !== 'ellipsoid') continue;
+          const g = groundAt(c.cx, c.cz);
+          const rise = c.maxY - g;
+          if (rise >= 0.3 && rise <= 0.9) {
+            out.push({
+              x: Number(c.cx.toFixed(2)),
+              z: Number(c.cz.toFixed(2)),
+              top: Number(c.maxY.toFixed(2)),
+              ground: Number(g.toFixed(2)),
+              rise: Number(rise.toFixed(2)),
+              rx: Number(c.rx.toFixed(2)),
+              rz: Number(c.rz.toFixed(2)),
+            });
+          }
+        }
+        out.sort((a, b) => a.x * a.x + a.z * a.z - (b.x * b.x + b.z * b.z));
+        return out.slice(0, 24);
+      },
       // 遮挡体调试接口：静态碰撞体数量 / 网格单元数 / 动态球数；某点是否位于遮挡体内；视线遮挡判定
       obstacles: () => obstacleStats(),
       blockerAt: (x: number, y: number, z: number) => pointInAny(x, y, z),

@@ -1,13 +1,10 @@
 import * as THREE from 'three';
 import { collectMeshesExcluding, mergeMeshesByMaterial } from './tank_opt';
 import { groundAt } from './terrain';
+import { climbableTopAt, obstacleTopAt } from './obstacles';
+import type { BrakeInfo } from './effects';
 
-/** ARK-9 车辆运动学 + 可动部件绑定：车体行进/转向、轮系/履带、炮塔/火炮、后坐、姿态展开。 */
-
-interface TrackSlot {
-  pos: THREE.Vector3;
-  quat: THREE.Quaternion;
-}
+/** ARK-9 车辆运动学 + 可动部件绑定：车体行进/转向、悬挂/轮系/自适应履带、炮塔/火炮、后坐、姿态展开。 */
 
 interface TrackInstEntry {
   link: number;
@@ -19,18 +16,49 @@ interface TrackInstGroup {
   entries: TrackInstEntry[];
 }
 
+/**
+ * 履带（每侧）数据：
+ *  - objs：74 个链节节点（InstancedMesh 的运动学载体，亦保留作旧版回退）
+ *  - loop*：车体局部 yz 平面内的动态闭合环折线（逐帧按轮系位置 + 地形/障碍重算）+ 累积弧长
+ *  - trackDist：履带环上的行走弧长（米），链节按 (trackDist + i·pitch) mod L 等弧长重采样
+ */
 interface TrackData {
+  side: 'L' | 'R';
+  sideIdx: 0 | 1;
+  x: number;
   objs: THREE.Object3D[];
-  slots: TrackSlot[];
-  pitch: number;
   insts?: TrackInstGroup[];
+  loopY: Float64Array;
+  loopZ: Float64Array;
+  loopS: Float64Array;
+  loopN: number;
+  loopLen: number;
+  /** 调试：各阶段（诱导轮弧 / 下支 / 主动轮弧 / 上支）末点对应的累计弧长 */
+  partLen?: number[];
+  /** 诱导轮张紧器纵向位移（+ 前移；维持履带环长 ≈ 名义环长 74×0.1888 m） */
+  idlerDz: number;
+  /** 履带行走弧长（米，带符号） */
+  dist: number;
 }
 
-interface CarrierEntry {
-  obj: THREE.Object3D;
-  base: THREE.Vector3;
+/** 单轮独立悬挂（摆臂式）：压缩量 → 枢轴摆角 → 轮心圆弧位置 */
+interface SusWheel {
   side: 'L' | 'R';
+  sideIdx: 0 | 1;
   idx: number;
+  lx: number;
+  lz: number;
+  wheel: THREE.Object3D;
+  pivot: THREE.Group;
+  /** 当前压缩量（m，+ 上跳 / − 下垂） */
+  comp: number;
+  lastComp: number;
+  contact: boolean;
+  /** 轮下支撑面世界 y（地形或可翻越矮岩顶面） */
+  support: number;
+  /** 履带环用：轮心局部 y / z（摆臂圆弧） */
+  cy: number;
+  cz: number;
 }
 
 interface SkirtEntry {
@@ -70,12 +98,53 @@ const RECOIL_STROKE = 0.32;
 const ELEV_MIN = -8 * Math.PI / 180;
 const ELEV_MAX = 22 * Math.PI / 180;
 
+// ---------------------------------------------------------------------------
+// 履带 / 悬挂几何常量（全部取自 ark9.glb 实测；单位 m；车体局部系 +X 左 / +Y 上 / +Z 车头）
+// ---------------------------------------------------------------------------
+const TRACK_X = 0.9;                    // 履带与轮系横向中心（L 节点组在 x = −0.9，R 在 +0.9）
+const R_WHEEL = 0.31;                   // 负重轮半径（bbox ±0.310）
+const TRACK_OUTER = 0.042;              // 链节外表面相对履带环中心线（= 轮底）的外伸量（链节局部 y∈[−0.042, 0.090]）
+const WHEEL_H = R_WHEEL + TRACK_OUTER;  // 轮心到支撑面的高度 = 0.352
+const WHEEL_Y0 = 0.36;                  // 负重轮静平衡时的轮心高度（车体局部 y）
+const ARM_LEN = 0.33;                   // 摆臂枢轴（轮后 0.33 m）→ 轮心 的水平距离
+const SUSP_BUMP = 0.16;                 // 压缩行程（轮相对车体上跳，越障用）
+const SUSP_DROOP = 0.16;                // 伸张行程（轮相对车体下垂，过坑/翻脊用）
+const WHEEL_Z = [2.16, 1.44, 0.72, 0.0, -0.72, -1.44, -2.16]; // 负重轮 z（第 1 轮在最前）
+const IDLER_Y = 0.56, IDLER_Z = 2.95, R_IDLER = 0.345;        // 诱导轮（前；中心线包角半径 = 轮半径 0.292 + 0.053）
+const SPROCKET_Y = 0.56, SPROCKET_Z = -2.95, R_SPROCKET = 0.385; // 主动轮（后；0.332 + 0.053）
+const ROLLER_Y = 0.70, R_ROLLER = 0.108;                      // 托带轮（4 个，上支履带从其上通过）
+const ROCK_CLIMB_MAX = 0.8;             // 可翻越矮岩：顶面高出地面 ≤ 0.8 m（高于车体离地间隙的巨石会刮碰车体前悬，视为墙体）
+const TRACK_LINKS = 74;
+const TRACK_NOMINAL_LEN = 74 * 0.1888;  // 链节节距 0.1888 m → 名义环长 13.9712 m（诱导轮张紧器维持）
+const IDLER_DZ_MIN = -0.16, IDLER_DZ_MAX = 0.22;
+/**
+ * 下支履带"贴地垂坠"上限：切线链（轮底）之外的沙地/矮岩把履带顶起的最大量（m）。
+ * 张紧器行程仅 0.38 m，不能让孤立岩肩把环长顶出 1 m+；超过该值的凸起由负重轮抬升车体吸收。
+ */
+const DRAPE_MAX = 0.14;
+
+// 车身悬挂（三点弹簧-阻尼：垂向 / 俯仰 / 侧倾）
+const HEAVE_W = 11.0, HEAVE_ZETA = 0.52;
+const ROT_W = 10.0, ROT_ZETA = 0.58;
+
+// 车体轮廓碰撞探针（车体局部 x,z）：前/中/后三排 + 两侧 —— 用于阻挡残骸/晶柱/台地/高岩
+const COLLISION_PROBES: readonly number[] = [
+  -0.95, 3.5, 0, 3.58, 0.95, 3.5,
+  -1.2, 1.85, 1.2, 1.85,
+  -1.24, 0, 1.24, 0,
+  -1.2, -1.85, 1.2, -1.85,
+  -0.95, -3.5, 0, -3.58, 0.95, -3.5,
+];
+
 const _aimLocal = new THREE.Vector3();
 const _rcwsLocal = new THREE.Vector3();
 const _q1 = new THREE.Quaternion();
 const _axisX = new THREE.Vector3(1, 0, 0);
 const _axisZ = new THREE.Vector3(0, 0, 1);
 const _instMat = new THREE.Matrix4();
+const _pa = { y: 0, z: 0 };
+const _pb = { y: 0, z: 0 };
+const _pc = { y: 0, z: 0 };
 
 function shortestAngle(a: number): number {
   let x = a;
@@ -88,14 +157,40 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
+/** 两圆（车体局部 yz 平面）的公切线切点：返回 [TAz, TAy, TBz, TBy]，lower=true 取下切线，false 取上切线 */
+function circleTangent(
+  zA: number, yA: number, rA: number,
+  zB: number, yB: number, rB: number,
+  lower: boolean
+): [number, number, number, number] {
+  const dy = yA - yB;
+  const dz = zA - zB;
+  const d = Math.hypot(dy, dz) || 1e-6;
+  const uy = dy / d;
+  const uz = dz / d;
+  const cosPhi = (rB - rA) / d; // 公切线条件：n·(A−B) = rB − rA
+  const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
+  // 两个单位法线候选：n = cosPhi·u ± sinPhi·u⊥，u⊥ = (−uz, uy)
+  const ny1 = cosPhi * uy - sinPhi * uz;
+  const nz1 = cosPhi * uz + sinPhi * uy;
+  const ny2 = cosPhi * uy + sinPhi * uz;
+  const nz2 = cosPhi * uz - sinPhi * uy;
+  let ny: number, nz: number;
+  if (lower) {
+    if (ny1 <= ny2) { ny = ny1; nz = nz1; } else { ny = ny2; nz = nz2; }
+  } else if (ny1 >= ny2) { ny = ny1; nz = nz1; } else { ny = ny2; nz = nz2; }
+  const nl = Math.hypot(ny, nz) || 1;
+  ny /= nl;
+  nz /= nl;
+  return [zA + rA * nz, yA + rA * ny, zB + rB * nz, yB + rB * ny];
+}
+
 export class TankRig {
   readonly root = new THREE.Group();
   readonly simple: boolean;
 
   private trackL!: TrackData;
   private trackR!: TrackData;
-  private trackPhaseL = 0;
-  private trackPhaseR = 0;
 
   private turretYaw!: THREE.Object3D;
   private gunPitch!: THREE.Object3D;
@@ -108,13 +203,37 @@ export class TankRig {
   private bustleHatch: THREE.Object3D | null = null;
   private mastBaseY = 0;
   private bustleBaseQuat = new THREE.Quaternion();
+  /** 雷达阵列旋转角（rad，常转：待机 1.15 rad/s、战斗姿态 2.1 rad/s） */
+  radarAngle = 0;
+  radarSpinRate = 0;
+  /** 炮口制退器中心（gunRecoil 局部坐标 z：制退器 bbox 整机 z 7.38–7.80，gunRecoil 原点 z 0.85） */
+  private static readonly BRAKE_LOCAL_Z = 6.74;
+  /** 无人机弹射管内的折叠无人机节点（RIG_Drone_D01..D06，放出时隐藏对应节点） */
+  private dronePods: THREE.Object3D[] = [];
 
   private wheels: Array<{ obj: THREE.Object3D; side: 'L' | 'R'; radius: number }> = [];
   private sprockets: Array<{ obj: THREE.Object3D; side: 'L' | 'R' }> = [];
-  private idlers: Array<{ obj: THREE.Object3D; side: 'L' | 'R' }> = [];
+  private idlers: Array<{ obj: THREE.Object3D; side: 'L' | 'R'; baseZ: number }> = [];
   private rollers: Array<{ obj: THREE.Object3D; side: 'L' | 'R' }> = [];
-  private carriers: CarrierEntry[] = [];
   private skirts: SkirtEntry[] = [];
+
+  // ---- 独立悬挂（玩家坦）：14 个负重轮摆臂 + 车身弹簧状态 ----
+  private susWheels: SusWheel[] = [];
+  private susBySide: SusWheel[][] = [[], []];
+  private heaveVel = 0;
+  private pitchVel = 0;
+  private rollVel = 0;
+  private _fit = { y: 0, p: 0, r: 0 };
+  // 履带环构建中间量（固定容量，避免逐帧分配）
+  private _cz = new Float64Array(9);
+  private _cyy = new Float64Array(9);
+  private _cr = new Float64Array(9);
+  private _taz = new Float64Array(8);
+  private _tay = new Float64Array(8);
+  private _tbz = new Float64Array(8);
+  private _tby = new Float64Array(8);
+  private _taAng = new Float64Array(8);
+  private _tbAng = new Float64Array(8);
 
   private recoilBase = new THREE.Vector3();
   private muzzleMarker = new THREE.Object3D();
@@ -164,12 +283,14 @@ export class TankRig {
   /** 火炮仰角（rad，范围 ELEV_MIN…ELEV_MAX） */
   mouseAimElev = 0;
 
-  // ---- 地形跟随状态（沙漠关卡）：车体高度 + 俯仰/侧倾平滑 ----
+  // ---- 地形跟随状态：车体俯仰/侧倾（玩家坦由悬挂弹簧求解，敌方 LOD 坦由四点采样） ----
   /** 车体俯仰角（rotation.x，车头抬起为负） */
   tiltPitch = 0;
   /** 车体侧倾角（rotation.z，左侧抬高为正） */
   tiltRoll = 0;
-  /** 贴地高度采样基线：纵向半轴距 / 横向半轮距 */
+  /** 车体高度平滑速度（垂向弹簧） */
+  heaveRate = 0;
+  /** 贴地高度采样基线：纵向半轴距 / 横向半轮距（敌方 LOD 坦用） */
   private static readonly TERRAIN_HALF_LEN = 3.4;
   private static readonly TERRAIN_HALF_WID = 1.9;
 
@@ -193,28 +314,26 @@ export class TankRig {
     // 履带链节为 GLB 根级节点：重挂到车辆根组下（保持局部变换，与 ARK9_ROOT 同一坐标系）
     for (const side of ['L', 'R'] as const) {
       const objs: THREE.Object3D[] = [];
-      const slots: TrackSlot[] = [];
-      for (let i = 1; i <= 74; i++) {
+      for (let i = 1; i <= TRACK_LINKS; i++) {
         const nm = `ARK9_TRACK_${side}_${String(i).padStart(2, '0')}`;
         const o = get(nm);
         if (!o) continue;
         this.root.add(o);
-        if (!this.simple) {
-          objs.push(o);
-          slots.push({ pos: o.position.clone(), quat: o.quaternion.clone() });
-        }
+        if (!this.simple) objs.push(o);
       }
-      let pitch = 0.1888;
-      if (slots.length > 1) {
-        let sum = 0;
-        for (let i = 0; i < slots.length; i++) {
-          const a = slots[i].pos;
-          const b = slots[(i + 1) % slots.length].pos;
-          sum += a.distanceTo(b);
-        }
-        pitch = sum / slots.length;
-      }
-      const data: TrackData = { objs, slots, pitch };
+      const data: TrackData = {
+        side,
+        sideIdx: side === 'L' ? 0 : 1,
+        x: side === 'L' ? -TRACK_X : TRACK_X,
+        objs,
+        loopY: new Float64Array(512),
+        loopZ: new Float64Array(512),
+        loopS: new Float64Array(512),
+        loopN: 0,
+        loopLen: TRACK_NOMINAL_LEN,
+        idlerDz: 0,
+        dist: 0,
+      };
       if (side === 'L') this.trackL = data;
       else this.trackR = data;
     }
@@ -243,6 +362,10 @@ export class TankRig {
       this.mastLift = get('RIG_Mast_Lift') ?? null;
       this.mastSpin = get('RIG_Mast_Spin') ?? null;
       if (this.mastLift) this.mastBaseY = this.mastLift.position.y;
+      for (let i = 1; i <= 6; i++) {
+        const pod = get(`RIG_Drone_D${String(i).padStart(2, '0')}`) ?? get(`ARK9_DRONE_D${String(i).padStart(2, '0')}`);
+        if (pod) this.dronePods.push(pod);
+      }
       this.bustleHatch = get('RIG_Bustle_Hatch') ?? null;
       if (this.bustleHatch) this.bustleBaseQuat.copy(this.bustleHatch.quaternion);
 
@@ -270,17 +393,33 @@ export class TankRig {
         if (tip) this.antennaTips.push({ obj: tip, base: tip.position.clone(), side });
       }
 
+      // ---- 轮系 / 独立悬挂：把 carrier（轮毂 + 摆臂 + 负重轮）改挂到摆臂枢轴组下 ----
       for (const side of ['L', 'R'] as const) {
+        const sideIdx: 0 | 1 = side === 'L' ? 0 : 1;
+        const lx = side === 'L' ? -TRACK_X : TRACK_X;
         for (let i = 1; i <= 7; i++) {
           const w = get(`ARK9_WHEEL_${side}_${String(i).padStart(2, '0')}`);
-          if (w) this.wheels.push({ obj: w, side, radius: 0.31 });
-          const c = get(`RIG_Susp_Carrier_${side}_${String(i).padStart(2, '0')}`);
-          if (c) this.carriers.push({ obj: c, base: c.position.clone(), side, idx: i });
+          const carrier = get(`RIG_Susp_Carrier_${side}_${String(i).padStart(2, '0')}`);
+          if (!w || !carrier) continue;
+          const lz = WHEEL_Z[i - 1];
+          const pivot = new THREE.Group();
+          pivot.position.set(lx, WHEEL_Y0, lz - ARM_LEN); // 枢轴：轮后 ARM_LEN 处
+          const par = carrier.parent ?? hull;
+          par.add(pivot);
+          pivot.add(carrier);
+          carrier.position.set(0, 0, ARM_LEN); // 静平衡时 carrier（= 轮心）位于枢轴正前方 ARM_LEN
+          const sw: SusWheel = {
+            side, sideIdx, idx: i, lx, lz, wheel: w, pivot,
+            comp: 0, lastComp: 0, contact: true, support: 0, cy: WHEEL_Y0, cz: lz,
+          };
+          this.susWheels.push(sw);
+          this.susBySide[sideIdx].push(sw);
+          this.wheels.push({ obj: w, side, radius: R_WHEEL });
         }
         const sp = get(`RIG_Sprocket_${side}`);
         if (sp) this.sprockets.push({ obj: sp, side });
         const id = get(`RIG_Idler_${side}`);
-        if (id) this.idlers.push({ obj: id, side });
+        if (id) this.idlers.push({ obj: id, side, baseZ: id.position.z });
         for (let i = 1; i <= 4; i++) {
           const r = get(`RIG_Roller_${side}_${String(i).padStart(2, '0')}`);
           if (r) this.rollers.push({ obj: r, side });
@@ -309,8 +448,7 @@ export class TankRig {
     const hull = this.turretYaw.parent;
     if (hull) {
       const dynHull = new Set<THREE.Object3D>([this.turretYaw]);
-      for (const w of this.wheels) dynHull.add(w.obj);
-      for (const c of this.carriers) dynHull.add(c.obj);
+      for (const w of this.susWheels) dynHull.add(w.pivot);
       for (const s of this.sprockets) dynHull.add(s.obj);
       for (const s of this.idlers) dynHull.add(s.obj);
       for (const r of this.rollers) dynHull.add(r.obj);
@@ -322,6 +460,8 @@ export class TankRig {
     if (this.rcwsYaw) dynTurret.add(this.rcwsYaw);
     if (this.mastLift) dynTurret.add(this.mastLift);
     if (this.bustleHatch) dynTurret.add(this.bustleHatch);
+    // 无人机管内的 6 架折叠无人机保留为独立节点（可被无人机系统隐藏/复位），不并入炮塔静态合并
+    for (const p of this.dronePods) dynTurret.add(p);
     for (const a of this.antennas) dynTurret.add(a.mesh);
     for (const t of this.antennaTips) dynTurret.add(t.obj);
     const turretMeshes = collectMeshesExcluding(this.turretYaw, dynTurret);
@@ -419,16 +559,368 @@ export class TankRig {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 支撑查询 / 障碍阻挡
+  // -------------------------------------------------------------------------
+  /** (wx,wz) 处支撑面世界 y：地形高度与可翻越矮岩顶面取高者 */
+  private sampleSupport(wx: number, wz: number, baseY: number): number {
+    const g = groundAt(wx, wz);
+    const top = climbableTopAt(wx, wz, baseY + 3.0, g, ROCK_CLIMB_MAX);
+    return top > g ? top : g;
+  }
+
+  /** 车体轮廓探针：是否顶到不可翻越的障碍（残骸 / 晶柱 / 台地 / 高岩） */
+  private blockedAt(x: number, z: number): boolean {
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    for (let i = 0; i < COLLISION_PROBES.length; i += 2) {
+      const lx = COLLISION_PROBES[i];
+      const lz = COLLISION_PROBES[i + 1];
+      const wx = x + lx * cy + lz * sy;
+      const wz = z - lx * sy + lz * cy;
+      const g = groundAt(wx, wz);
+      const hit = obstacleTopAt(wx, wz, g + 14, g);
+      if (hit && hit.y - g > ROCK_CLIMB_MAX) return true;
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // 悬挂求解：14 轮最小二乘拟合（车体高度 / 俯仰 / 侧倾）+ 弹簧阻尼 + 逐轮摆臂
+  // -------------------------------------------------------------------------
+  private solveSuspensionTargets(out: { y: number; p: number; r: number }): void {
+    const n = this.susWheels.length;
+    if (n === 0) {
+      out.y = this.pos.y;
+      out.p = 0;
+      out.r = 0;
+      return;
+    }
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    const baseY = this.pos.y;
+    let sumT = 0;
+    let sumLT = 0;
+    let sumLL = 0;
+    let sumXT = 0;
+    let sumXX = 0;
+    for (let i = 0; i < n; i++) {
+      const w = this.susWheels[i];
+      const wx = this.pos.x + w.lx * cy + w.lz * sy;
+      const wz = this.pos.z - w.lx * sy + w.lz * cy;
+      const sup = this.sampleSupport(wx, wz, baseY);
+      w.support = sup;
+      const t = sup + WHEEL_H - WHEEL_Y0;
+      sumT += t;
+      sumLT += w.lz * t;
+      sumLL += w.lz * w.lz;
+      sumXT += w.lx * t;
+      sumXX += w.lx * w.lx;
+    }
+    // 14 个轮位在 (lx, lz) 上对称分布 → 正规方程对角化，直接闭式解
+    let yT = sumT / n;
+    const pT = clamp(-sumLT / sumLL, -0.55, 0.55);
+    const rT = clamp(sumXT / sumXX, -0.55, 0.55);
+    // 硬限位：若某轮压缩量超过 SUSP_BUMP（地形/岩石顶到极限），车体被顶起
+    const sp = Math.sin(pT), cp = Math.cos(pT), sr = Math.sin(rT), cr = Math.cos(rT);
+    let emax = 0;
+    for (let i = 0; i < n; i++) {
+      const w = this.susWheels[i];
+      const yW = yT + (w.lx * sr + WHEEL_Y0 * cr) * cp - w.lz * sp;
+      const c = w.support + WHEEL_H - yW;
+      if (c - SUSP_BUMP > emax) emax = c - SUSP_BUMP;
+    }
+    out.y = yT + emax;
+    out.p = pT;
+    out.r = rT;
+  }
+
+  /** 按当前车体姿态 (pos.y / tiltPitch / tiltRoll) 求逐轮压缩量 → 摆臂摆角 → 轮心圆弧位置 */
+  private applySuspensionPose(): void {
+    const p = this.tiltPitch;
+    const r = this.tiltRoll;
+    const sp = Math.sin(p), cp = Math.cos(p), sr = Math.sin(r), cr = Math.cos(r);
+    const y = this.pos.y;
+    for (let i = 0; i < this.susWheels.length; i++) {
+      const w = this.susWheels[i];
+      const yW = y + (w.lx * sr + WHEEL_Y0 * cr) * cp - w.lz * sp;
+      const cRaw = w.support + WHEEL_H - yW;
+      const c = clamp(cRaw, -SUSP_DROOP, SUSP_BUMP);
+      w.comp = c;
+      w.contact = cRaw <= SUSP_BUMP + 0.006;
+      const a = -Math.asin(clamp(c / ARM_LEN, -0.985, 0.985)); // 摆臂绕枢轴（轮后）旋转：压缩 → 抬头
+      w.pivot.rotation.x = a;
+      w.cy = WHEEL_Y0 - ARM_LEN * Math.sin(a);               // = 0.36 + c
+      w.cz = w.lz - ARM_LEN + ARM_LEN * Math.cos(a);         // 圆弧水平收缩量（cm 级）
+    }
+  }
+
+  /** 悬挂动态：目标位姿由支撑面拟合得到，车体按弹簧-阻尼逼近 → 产生车身滞后 / 回弹 / 俯仰惯性 */
+  private updateSuspension(dt: number): void {
+    if (this.susWheels.length === 0) return;
+    this.solveSuspensionTargets(this._fit);
+    const h = Math.min(dt, 0.05);
+    const ah = HEAVE_W * HEAVE_W * (this._fit.y - this.pos.y) - 2 * HEAVE_ZETA * HEAVE_W * this.heaveVel;
+    this.heaveVel += ah * h;
+    this.pos.y += this.heaveVel * h;
+    const ap = ROT_W * ROT_W * (this._fit.p - this.tiltPitch) - 2 * ROT_ZETA * ROT_W * this.pitchVel;
+    this.pitchVel += ap * h;
+    this.tiltPitch += this.pitchVel * h;
+    const ar = ROT_W * ROT_W * (this._fit.r - this.tiltRoll) - 2 * ROT_ZETA * ROT_W * this.rollVel;
+    this.rollVel += ar * h;
+    this.tiltRoll += this.rollVel * h;
+    if (!Number.isFinite(this.pos.y)) { this.pos.y = this._fit.y; this.heaveVel = 0; }
+    if (!Number.isFinite(this.tiltPitch)) { this.tiltPitch = this._fit.p; this.pitchVel = 0; }
+    if (!Number.isFinite(this.tiltRoll)) { this.tiltRoll = this._fit.r; this.rollVel = 0; }
+    this.applySuspensionPose();
+  }
+
+  /** 敌方 LOD 坦：原四点地形采样（无逐轮悬挂） */
+  private updateSimplePose(dt: number): void {
+    const fx = Math.sin(this.yaw);
+    const fz = Math.cos(this.yaw);
+    const hl = TankRig.TERRAIN_HALF_LEN;
+    const hw = TankRig.TERRAIN_HALF_WID;
+    const gy = groundAt(this.pos.x, this.pos.z);
+    const hF = groundAt(this.pos.x + fx * hl, this.pos.z + fz * hl);
+    const hB = groundAt(this.pos.x - fx * hl, this.pos.z - fz * hl);
+    // 左向量（俯视 +X 为驾驶员左侧） = (cos yaw, −sin yaw) = (fz, −fx)
+    const hL = groundAt(this.pos.x + fz * hw, this.pos.z - fx * hw);
+    const hR = groundAt(this.pos.x - fz * hw, this.pos.z + fx * hw);
+    const pitchT = -Math.atan2(hF - hB, 2 * hl);
+    const rollT = Math.atan2(hL - hR, 2 * hw);
+    const k = Math.min(1, dt * 6.0);
+    this.tiltPitch += (pitchT - this.tiltPitch) * k;
+    this.tiltRoll += (rollT - this.tiltRoll) * k;
+    const ky = Math.min(1, dt * 14.0);
+    this.pos.y = this.root.position.y + (gy - this.root.position.y) * ky;
+  }
+
+  // -------------------------------------------------------------------------
+  // 自适应履带闭合环（车体局部 yz 平面）：诱导轮弧 → 下支（各轮下公切线 + 地形/障碍顶起）→ 主动轮弧 → 上支直线
+  // -------------------------------------------------------------------------
+  private pushLoop(d: TrackData, y: number, z: number): void {
+    const n = d.loopN;
+    if (n >= d.loopY.length) return;
+    d.loopY[n] = y;
+    d.loopZ[n] = z;
+    d.loopN = n + 1;
+  }
+
+  /** 履带局部 z 处的地面/矮岩支撑高度（换算回车体局部 y，含链节外伸量 TRACK_OUTER） */
+  private trackGroundLocalY(d: TrackData, zLocal: number): number {
+    const cyw = Math.cos(this.yaw);
+    const syw = Math.sin(this.yaw);
+    const xc = d.x;
+    let sup = -Infinity;
+    // 履带板宽 ±0.336：内外两侧各取一点，取较高支撑（履带压在最高点上）
+    for (let e = -1; e <= 1; e += 2) {
+      const lx = xc + e * 0.24;
+      const wx = this.pos.x + lx * cyw + zLocal * syw;
+      const wz = this.pos.z - lx * syw + zLocal * cyw;
+      const s = this.sampleSupport(wx, wz, this.pos.y);
+      if (s > sup) sup = s;
+    }
+    const p = this.tiltPitch;
+    const r = this.tiltRoll;
+    const cp = Math.cos(p), sp = Math.sin(p), cr = Math.cos(r), sr = Math.sin(r);
+    const ly = ((sup - this.pos.y + zLocal * sp) / cp - xc * sr) / cr; // 世界支撑面 → 车体局部 y
+    return ly + TRACK_OUTER;
+  }
+
+  /** 下支一段：切点 A → 切点 B 的直线，叠加地形/矮岩顶起（max），按 ~0.085 m 采样（不含起点，含终点） */
+  private pushBottomSegment(d: TrackData, az: number, ay: number, bz: number, by: number): void {
+    const dz = bz - az;
+    const dy = by - ay;
+    const len = Math.hypot(dz, dy);
+    const steps = Math.max(1, Math.ceil(len / 0.085));
+    for (let k = 1; k <= steps; k++) {
+      const f = k / steps;
+      const z = az + dz * f;
+      let y = ay + dy * f;
+      if (k < steps) {
+        const gy = this.trackGroundLocalY(d, z);
+        if (gy > y) y = Math.min(gy, y + DRAPE_MAX);
+      }
+      this.pushLoop(d, y, z);
+    }
+  }
+
+  /** 构建一侧履带的闭合环（写入 d.loopY/loopZ/loopS/loopLen） */
+  private buildLoop(d: TrackData): void {
+    const wl = this.susBySide[d.sideIdx];
+    const cz = this._cz, cyy = this._cyy, cr = this._cr;
+    const idz = IDLER_Z + d.idlerDz;
+    cz[0] = idz; cyy[0] = IDLER_Y; cr[0] = R_IDLER;
+    for (let i = 0; i < 7; i++) {
+      const w = wl[i];
+      cz[i + 1] = w.cz; cyy[i + 1] = w.cy; cr[i + 1] = R_WHEEL;
+    }
+    cz[8] = SPROCKET_Z; cyy[8] = SPROCKET_Y; cr[8] = R_SPROCKET;
+    // 下公切线（front → rear）：g = 0 诱导轮→轮1 … g = 7 轮7→主动轮
+    for (let g = 0; g < 8; g++) {
+      const t = circleTangent(cz[g], cyy[g], cr[g], cz[g + 1], cyy[g + 1], cr[g + 1], true);
+      this._taz[g] = t[0]; this._tay[g] = t[1]; this._tbz[g] = t[2]; this._tby[g] = t[3];
+      this._taAng[g] = Math.atan2(t[1] - cyy[g], t[0] - cz[g]);
+      this._tbAng[g] = Math.atan2(t[3] - cyy[g + 1], t[2] - cz[g + 1]);
+    }
+    // 上公切线：主动轮 ↔ 诱导轮
+    const up = circleTangent(SPROCKET_Z, SPROCKET_Y, R_SPROCKET, idz, IDLER_Y, R_IDLER, false);
+    const tsZ = up[0], tsY = up[1], tiZ = up[2], tiY = up[3];
+    const angTopS = Math.atan2(tsY - SPROCKET_Y, tsZ - SPROCKET_Z);
+    const angTopI = Math.atan2(tiY - IDLER_Y, tiZ - idz);
+
+    d.loopN = 0;
+    // 1) 诱导轮包角：顶部切点 → 前缘 → 底部切点（角度递减，扫过约 π）
+    {
+      let sw = angTopI - this._taAng[0];
+      while (sw < Math.PI * 0.5) sw += Math.PI * 2;
+      while (sw > Math.PI * 1.5) sw -= Math.PI * 2;
+      const steps = Math.max(2, Math.ceil((sw * R_IDLER) / 0.07));
+      for (let k = 0; k <= steps; k++) {
+        const ph = angTopI - (sw * k) / steps;
+        this.pushLoop(d, IDLER_Y + R_IDLER * Math.sin(ph), idz + R_IDLER * Math.cos(ph));
+      }
+    }
+    const i1 = d.loopN - 1;
+    // 2) 下支 8 段切线 + 7 个负重轮底包角
+    for (let g = 0; g < 8; g++) {
+      this.pushBottomSegment(d, this._taz[g], this._tay[g], this._tbz[g], this._tby[g]);
+      if (g < 7) {
+        const c = g + 1;
+        let sw = this._tbAng[g] - this._taAng[g + 1];
+        while (sw > Math.PI) sw -= Math.PI * 2;
+        while (sw < -Math.PI) sw += Math.PI * 2;
+        const r = cr[c];
+        const steps = Math.max(1, Math.ceil((Math.abs(sw) * r) / 0.07));
+        const b0 = this._tbAng[g];
+        for (let k = 1; k <= steps; k++) {
+          const ph = b0 - (sw * k) / steps;
+          this.pushLoop(d, cyy[c] + r * Math.sin(ph), cz[c] + r * Math.cos(ph));
+        }
+      }
+    }
+    const i2 = d.loopN - 1;
+    // 3) 主动轮包角：底部切点 → 后缘 → 顶部切点（角度递减，扫过约 π）
+    {
+      const b0 = this._tbAng[7];
+      let sw = b0 - angTopS;
+      while (sw < Math.PI * 0.5) sw += Math.PI * 2;
+      while (sw > Math.PI * 1.5) sw -= Math.PI * 2;
+      const steps = Math.max(2, Math.ceil((sw * R_SPROCKET) / 0.07));
+      for (let k = 1; k <= steps; k++) {
+        const ph = b0 - (sw * k) / steps;
+        this.pushLoop(d, SPROCKET_Y + R_SPROCKET * Math.sin(ph), SPROCKET_Z + R_SPROCKET * Math.cos(ph));
+      }
+    }
+    const i3 = d.loopN - 1;
+    // 4) 上支直线：主动轮上切点 → 诱导轮上切点（闭合边由末点回到点 0）
+    {
+      const len = Math.hypot(tiZ - tsZ, tiY - tsY);
+      const steps = Math.max(1, Math.ceil(len / 0.25));
+      for (let k = 1; k < steps; k++) {
+        const f = k / steps;
+        this.pushLoop(d, tsY + (tiY - tsY) * f, tsZ + (tiZ - tsZ) * f);
+      }
+    }
+    // 累积弧长（闭合）
+    const n = d.loopN;
+    const LY = d.loopY, LZ = d.loopZ, LS = d.loopS;
+    let s = 0;
+    LS[0] = 0;
+    for (let i = 1; i < n; i++) {
+      s += Math.hypot(LY[i] - LY[i - 1], LZ[i] - LZ[i - 1]);
+      LS[i] = s;
+    }
+    d.loopLen = s + Math.hypot(LY[0] - LY[n - 1], LZ[0] - LZ[n - 1]);
+    d.partLen = [LS[i1], LS[i2], LS[i3], d.loopLen];
+  }
+
+  /** 环上弧长 s（自动取模，含末段闭合边）→ 局部 (y,z) */
+  private pointAt(d: TrackData, s: number, out: { y: number; z: number }): void {
+    const L = d.loopLen;
+    const n = d.loopN;
+    let ss = s % L;
+    if (ss < 0) ss += L;
+    const S = d.loopS;
+    const last = n - 1;
+    if (ss >= S[last]) {
+      const f = (ss - S[last]) / Math.max(1e-9, L - S[last]);
+      out.y = d.loopY[last] + (d.loopY[0] - d.loopY[last]) * f;
+      out.z = d.loopZ[last] + (d.loopZ[0] - d.loopZ[last]) * f;
+      return;
+    }
+    let lo = 0, hi = last;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (S[mid] <= ss) lo = mid; else hi = mid;
+    }
+    const f = (ss - S[lo]) / Math.max(1e-9, S[hi] - S[lo]);
+    out.y = d.loopY[lo] + (d.loopY[hi] - d.loopY[lo]) * f;
+    out.z = d.loopZ[lo] + (d.loopZ[hi] - d.loopZ[lo]) * f;
+  }
+
+  /**
+   * 链节沿闭合环等弧长重采样并写入链节节点位姿：
+   *  - 弧位 s_i = (dist + i·L/74) mod L，位置 = 环上对应点 (x_side, y, z)
+   *  - 朝向：切线角 θ = atan2(Δy, Δz) → q = Rx(π − θ)（链节几何前向为局部 −Z，与 GLB 静置姿态一致）
+   */
+  private applyTrackLinks(d: TrackData): void {
+    const n = d.objs.length;
+    if (n === 0 || d.loopN < 3) return;
+    const L = d.loopLen;
+    const pitch = L / n;
+    let s0 = d.dist % L;
+    if (s0 < 0) s0 += L;
+    const delta = 0.055;
+    for (let i = 0; i < n; i++) {
+      let s = s0 + i * pitch;
+      if (s >= L) s -= L;
+      this.pointAt(d, s, _pa);
+      this.pointAt(d, s - delta, _pb);
+      this.pointAt(d, s + delta, _pc);
+      const theta = Math.atan2(_pc.y - _pb.y, _pc.z - _pb.z);
+      const o = d.objs[i];
+      o.position.set(d.x, _pa.y, _pa.z);
+      o.quaternion.setFromAxisAngle(_axisX, Math.PI - theta);
+    }
+    this.updateTrackInstances(d);
+  }
+
+  /** 重建一侧履带：诱导轮张紧器维持环长 → 诱导轮滑移 → 链节重采样 */
+  private refreshTrack(d: TrackData): void {
+    if (this.susBySide[d.sideIdx].length === 0) return;
+    this.buildLoop(d);
+    let err = TRACK_NOMINAL_LEN - d.loopLen;
+    if (Math.abs(err) > 0.0015) {
+      d.idlerDz = clamp(d.idlerDz + err * 0.5, IDLER_DZ_MIN, IDLER_DZ_MAX);
+      this.buildLoop(d);
+      err = TRACK_NOMINAL_LEN - d.loopLen;
+      if (Math.abs(err) > 0.004) {
+        d.idlerDz = clamp(d.idlerDz + err * 0.5, IDLER_DZ_MIN, IDLER_DZ_MAX);
+        this.buildLoop(d);
+      }
+    }
+    for (const id of this.idlers) {
+      if (id.side === d.side) id.obj.position.z = id.baseZ + d.idlerDz;
+    }
+    this.applyTrackLinks(d);
+  }
+
   get turretWorldYaw(): number {
     return this.yaw + this.turretYawAngle;
   }
 
   triggerRecoil(): void {
     this.recoilT = 0;
-    // 后坐冲量激起天线软体摆动（车体后坐 → 天线前甩 + 随机侧摆）
+    // 后坐冲量激起天线软体摆动（车体后坐 → 天线前甩 + 随机侧摆）；同时给车身一个俯仰/垂向冲击
     if (this.antennas.length > 0) {
       this.antBend.vz += 1.25;
       this.antBend.vx += (Math.random() - 0.5) * 0.55;
+    }
+    if (!this.simple) {
+      this.pitchVel += 0.10;
+      this.heaveVel += 0.12;
     }
   }
 
@@ -441,14 +933,33 @@ export class TankRig {
     this.root.updateMatrixWorld(true);
   }
 
-  /** 立即贴地并清除俯仰/侧倾（关卡切换 / 战斗重置时调用） */
+  /** 立即贴地并清除俯仰/侧倾（关卡切换 / 战斗重置时调用；玩家坦同时把悬挂解到静平衡） */
   snapToTerrain(): void {
-    const gy = groundAt(this.pos.x, this.pos.z);
-    this.pos.y = gy;
-    this.tiltPitch = 0;
-    this.tiltRoll = 0;
+    if (this.simple) {
+      const gy = groundAt(this.pos.x, this.pos.z);
+      this.pos.y = gy;
+      this.tiltPitch = 0;
+      this.tiltRoll = 0;
+      this.root.position.copy(this.pos);
+      this.root.rotation.set(0, this.yaw, 0);
+      this.root.updateMatrixWorld(true);
+      return;
+    }
+    this.heaveVel = 0;
+    this.pitchVel = 0;
+    this.rollVel = 0;
+    this.solveSuspensionTargets(this._fit);
+    this.pos.y = this._fit.y;
+    this.tiltPitch = this._fit.p;
+    this.tiltRoll = this._fit.r;
+    this.applySuspensionPose();
     this.root.position.copy(this.pos);
-    this.root.rotation.set(0, this.yaw, 0);
+    this.root.rotation.set(this.tiltPitch, this.yaw, this.tiltRoll);
+    this.trackL.idlerDz = 0;
+    this.trackR.idlerDz = 0;
+    this.refreshTrack(this.trackL);
+    this.refreshTrack(this.trackR);
+    for (const w of this.susWheels) w.lastComp = w.comp;
     this.root.updateMatrixWorld(true);
   }
 
@@ -476,67 +987,75 @@ export class TankRig {
     if (Math.abs(input.steer) < 0.01 && Math.abs(this.yawRate) < 0.01) this.yawRate = 0;
     this.yaw += this.yawRate * dt;
 
-    // ---- 位置积分 ----
+    // ---- 位置积分（玩家坦：车体轮廓撞到残骸/晶柱/台地/高岩时阻挡并尝试单轴滑动）----
     const fx = Math.sin(this.yaw);
     const fz = Math.cos(this.yaw);
     const ds = this.speed * dt;
-    this.pos.x = clamp(this.pos.x + fx * ds, -950, 950);
-    this.pos.z = clamp(this.pos.z + fz * ds, -950, 950);
+    const nx = clamp(this.pos.x + fx * ds, -950, 950);
+    const nz = clamp(this.pos.z + fz * ds, -950, 950);
+    if (this.simple) {
+      this.pos.x = nx;
+      this.pos.z = nz;
+    } else if (Math.abs(ds) > 1e-6) {
+      if (!this.blockedAt(nx, nz)) {
+        this.pos.x = nx;
+        this.pos.z = nz;
+      } else {
+        // 被不可翻越障碍挡住：尝试沿单轴滑动（只接受真正产生位移的分量），都不行则停车
+        let moved = false;
+        if (Math.abs(nx - this.pos.x) > 1e-6) {
+          if (!this.blockedAt(nx, this.pos.z)) {
+            this.pos.x = nx;
+            moved = true;
+          }
+        }
+        if (!moved && Math.abs(nz - this.pos.z) > 1e-6) {
+          if (!this.blockedAt(this.pos.x, nz)) {
+            this.pos.z = nz;
+            moved = true;
+          }
+        }
+        if (moved) this.speed *= 0.86;
+        else this.speed = 0;
+      }
+    }
     if (this.bounds) {
       this.pos.x = clamp(this.pos.x, this.bounds.xMin, this.bounds.xMax);
       this.pos.z = clamp(this.pos.z, this.bounds.zMin, this.bounds.zMax);
     }
     this.odometer += Math.abs(ds);
 
-    // ---- 地形跟随：车体高度 + 俯仰/侧倾（前后左右四点采样地面高度，平滑逼近；试炼场恒 0 无变化） ----
-    {
-      const hl = TankRig.TERRAIN_HALF_LEN;
-      const hw = TankRig.TERRAIN_HALF_WID;
-      const gy = groundAt(this.pos.x, this.pos.z);
-      const hF = groundAt(this.pos.x + fx * hl, this.pos.z + fz * hl);
-      const hB = groundAt(this.pos.x - fx * hl, this.pos.z - fz * hl);
-      // 左向量（俯视 +X 为驾驶员左侧） = (cos yaw, −sin yaw) = (fz, −fx)
-      const hL = groundAt(this.pos.x + fz * hw, this.pos.z - fx * hw);
-      const hR = groundAt(this.pos.x - fz * hw, this.pos.z + fx * hw);
-      const pitchT = -Math.atan2(hF - hB, 2 * hl);
-      const rollT = Math.atan2(hL - hR, 2 * hw);
-      const k = Math.min(1, dt * 6.0);
-      this.tiltPitch += (pitchT - this.tiltPitch) * k;
-      this.tiltRoll += (rollT - this.tiltRoll) * k;
-      const ky = Math.min(1, dt * 14.0);
-      this.pos.y = this.root.position.y + (gy - this.root.position.y) * ky;
-    }
+    // ---- 姿态：玩家坦 = 14 轮悬挂解算 + 弹簧阻尼；敌方 LOD 坦 = 原四点地形采样 ----
+    if (this.simple) this.updateSimplePose(dt);
+    else this.updateSuspension(dt);
     this.root.position.copy(this.pos);
     this.root.rotation.set(this.tiltPitch, this.yaw, this.tiltRoll);
 
-    // ---- 左右履带线速度 / 相位 ----
+    // ---- 左右履带线速度 / 行走弧长 / 轮系滚转 / 履带自适应闭合环 ----
     const vL = this.speed + this.yawRate * TRACK_HALF;
     const vR = this.speed - this.yawRate * TRACK_HALF;
     const trackMoving = Math.abs(vL) > 1e-4 || Math.abs(vR) > 1e-4;
-    if (this.trackL.slots.length > 0 && trackMoving) {
-      this.trackPhaseL += (vL * dt) / this.trackL.pitch;
-      this.trackPhaseR += (vR * dt) / this.trackR.pitch;
-      this.updateTrackSide(this.trackL, this.trackPhaseL);
-      this.updateTrackSide(this.trackR, this.trackPhaseR);
-      this.updateTrackInstances(this.trackL);
-      this.updateTrackInstances(this.trackR);
-    }
-
-    // ---- 轮系滚转 ----
-    if (this.wheels.length > 0 && trackMoving) {
-      for (const w of this.wheels) w.obj.rotateX(((w.side === 'L' ? vL : vR) / w.radius) * dt);
-      for (const s of this.sprockets) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.30) * dt);
-      for (const s of this.idlers) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.34) * dt);
-      for (const r of this.rollers) r.obj.rotateX(((r.side === 'L' ? vL : vR) / 0.115) * dt);
-    }
-
-    // ---- 悬挂托架小幅度起伏（行驶/转向时轻微颠簸）----
-    if (this.carriers.length > 0) {
-      const moving = Math.min(1, Math.abs(this.speed) / 3.2 + Math.abs(this.yawRate) / 0.8);
-      for (const c of this.carriers) {
-        const ph = c.idx * 1.15 + (c.side === 'L' ? 0.0 : 1.7);
-        const bob = (Math.sin(this.time * 9.5 + ph) * 0.011 + Math.sin(this.time * 17.3 + ph * 1.7) * 0.005) * moving;
-        c.obj.position.y = c.base.y + bob;
+    if (!this.simple) {
+      if (trackMoving) {
+        this.trackL.dist += vL * dt;
+        this.trackR.dist += vR * dt;
+        for (const w of this.wheels) w.obj.rotateX(((w.side === 'L' ? vL : vR) / w.radius) * dt);
+        for (const s of this.sprockets) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.332) * dt);
+        for (const s of this.idlers) s.obj.rotateX(((s.side === 'L' ? vL : vR) / 0.292) * dt);
+        for (const r of this.rollers) r.obj.rotateX(((r.side === 'L' ? vL : vR) / 0.108) * dt);
+      }
+      // 行驶 / 悬挂形变 / 弹簧未静止时重建闭合环并重采样链节；完全静止且稳定时跳过
+      let need = trackMoving || this.trackL.loopN === 0;
+      if (!need) {
+        for (let i = 0; i < this.susWheels.length; i++) {
+          if (Math.abs(this.susWheels[i].comp - this.susWheels[i].lastComp) > 4e-4) { need = true; break; }
+        }
+      }
+      if (!need && Math.abs(this.heaveVel) + Math.abs(this.pitchVel) + Math.abs(this.rollVel) > 6e-4) need = true;
+      if (need) {
+        this.refreshTrack(this.trackL);
+        this.refreshTrack(this.trackR);
+        for (const w of this.susWheels) w.lastComp = w.comp;
       }
     }
 
@@ -640,18 +1159,18 @@ export class TankRig {
       this.prevSpeed = this.speed;
       this.prevYawRate = this.yawRate;
       // 车体局部系惯性力（+X 左 / +Z 前）
-      let fx = -latAcc * 3.0 - yawAcc * 0.9;
-      let fz = -accF * 3.0 - this.speed * Math.abs(this.speed) * 0.16;
+      let fx2 = -latAcc * 3.0 - yawAcc * 0.9;
+      let fz2 = -accF * 3.0 - this.speed * Math.abs(this.speed) * 0.16;
       const sn = Math.min(1, Math.abs(this.speed) / 6.2 + Math.abs(this.yawRate) * 0.3);
       const turb = 1.0 + sn * 2.2;
-      fx += (Math.sin(this.antTime * 3.3) * 0.55 + Math.sin(this.antTime * 7.1 + 1.3) * 0.3) * turb;
-      fz += (Math.sin(this.antTime * 2.1 + 0.7) * 0.35 + Math.sin(this.antTime * 9.7) * 0.22) * turb;
+      fx2 += (Math.sin(this.antTime * 3.3) * 0.55 + Math.sin(this.antTime * 7.1 + 1.3) * 0.3) * turb;
+      fz2 += (Math.sin(this.antTime * 2.1 + 0.7) * 0.35 + Math.sin(this.antTime * 9.7) * 0.22) * turb;
       // 旋转到炮塔局部系
       const th = this.turretYawAngle;
       const cs = Math.cos(th);
       const snT = Math.sin(th);
-      const lx = fx * cs - fz * snT;
-      const lz = fx * snT + fz * cs;
+      const lx = fx2 * cs - fz2 * snT;
+      const lz = fx2 * snT + fz2 * cs;
       const K = 105;
       const C = 7.2;
       const sub = Math.max(1, Math.min(8, Math.ceil(dt / 0.008)));
@@ -701,7 +1220,12 @@ export class TankRig {
     this.deploy += dd;
     const e = this.deploy * this.deploy * (3 - 2 * this.deploy);
     if (this.mastLift) this.mastLift.position.y = this.mastBaseY + e * 0.75;
-    if (this.mastSpin && e > 0.05) this.mastSpin.rotateY(dt * 0.9 * e);
+    // 雷达阵列常转：行军姿态慢速扫描（1.15 rad/s），战斗姿态桅杆升起后提速至 2.1 rad/s
+    if (this.mastSpin) {
+      this.radarSpinRate = 1.15 + e * 0.95;
+      this.radarAngle = (this.radarAngle + dt * this.radarSpinRate) % (Math.PI * 2);
+      this.mastSpin.rotation.y = this.radarAngle;
+    }
     if (this.bustleHatch) {
       _q1.setFromAxisAngle(_axisX, -1.15 * e);
       this.bustleHatch.quaternion.copy(this.bustleBaseQuat).multiply(_q1);
@@ -713,23 +1237,6 @@ export class TankRig {
         _q1.setFromAxisAngle(_axisZ, ang);
         s.obj.quaternion.copy(s.baseQuat).multiply(_q1);
       }
-    }
-  }
-
-  private updateTrackSide(data: TrackData, phase: number): void {
-    const n = data.slots.length;
-    if (n === 0) return;
-    const base = ((phase % n) + n) % n;
-    for (let i = 0; i < n; i++) {
-      const f = base + i;
-      const k0 = Math.floor(f) % n;
-      const k1 = (k0 + 1) % n;
-      const t = f - Math.floor(f);
-      const s0 = data.slots[k0];
-      const s1 = data.slots[k1];
-      const o = data.objs[i];
-      o.position.lerpVectors(s0.pos, s1.pos, t);
-      o.quaternion.slerpQuaternions(s0.quat, s1.quat, t);
     }
   }
 
@@ -761,6 +1268,46 @@ export class TankRig {
     return { origin, dir };
   }
 
+  /** 炮口制退器世界信息：中心点、左右侧喷口方向、后向泄流方向、前向与口径（用于 v10 制退烟流/激波特效） */
+  getBrakeInfo(): BrakeInfo {
+    const center = new THREE.Vector3(0, 0, TankRig.BRAKE_LOCAL_Z).applyMatrix4(this.gunRecoil.matrixWorld);
+    const q = new THREE.Quaternion().setFromRotationMatrix(this.gunRecoil.matrixWorld);
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(q).normalize();
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q).normalize();
+    const left = right.clone().negate();
+    const back = forward.clone().negate();
+    const m = this.getMuzzle();
+    return { center, left, right, back, forward, caliber: 0.13, muzzle: m.origin };
+  }
+
+  /** 无人机弹射管数量（6） */
+  dronePodCount(): number {
+    return this.dronePods.length;
+  }
+
+  /** 第 i 个无人机弹射管内无人机（折叠态）的世界坐标 */
+  getDronePodWorld(i: number, out: THREE.Vector3): THREE.Vector3 {
+    const p = this.dronePods[i];
+    if (!p) return out.set(this.pos.x, this.pos.y + 2, this.pos.z);
+    return p.getWorldPosition(out);
+  }
+
+  /** 发射后隐藏 / 复位弹射管内的折叠无人机模型 */
+  setDronePodVisible(i: number, v: boolean): void {
+    const p = this.dronePods[i];
+    if (p) p.visible = v;
+  }
+
+  /** 第 i 个弹射管内折叠无人机节点（用于读取 PBR 材质表） */
+  getDronePodObject(i: number): THREE.Object3D | null {
+    return this.dronePods[i] ?? null;
+  }
+
+  /** 雷达调试状态（验收：旋转角是否随时间递增） */
+  getRadarDebug(): { angle: number; rate: number; hasNode: boolean } {
+    return { angle: this.radarAngle, rate: this.radarSpinRate, hasNode: !!this.mastSpin };
+  }
+
   getMaxFwd(): number {
     return MAX_FWD;
   }
@@ -772,6 +1319,77 @@ export class TankRig {
 
   releaseManualMode(): void {
     this.manualTimer = 0;
+  }
+
+  /** 悬挂 / 履带调试状态（验收用） */
+  getSuspensionDebug(): {
+    simple: boolean;
+    wheels: Array<{ side: string; idx: number; comp: number; contact: boolean; support: number; cy: number }>;
+    contactCount: number;
+    compMin: number;
+    compMax: number;
+    heaveY: number;
+    heaveVel: number;
+    pitchDeg: number;
+    rollDeg: number;
+    pitchVel: number;
+    rollVel: number;
+    idlerDz: [number, number];
+    loopLen: [number, number];
+    loopN: [number, number];
+    links: [number, number];
+    loopPartsL: number[];
+    linkSampleL: Array<{ pos: number[]; fwd: number[] }>;
+  } | null {
+    if (this.simple) return null;
+    let cMin = Infinity, cMax = -Infinity, contact = 0;
+    const wheels = this.susWheels.map((w) => {
+      if (w.comp < cMin) cMin = w.comp;
+      if (w.comp > cMax) cMax = w.comp;
+      if (w.contact) contact++;
+      return {
+        side: w.side,
+        idx: w.idx,
+        comp: Number(w.comp.toFixed(4)),
+        contact: w.contact,
+        support: Number(w.support.toFixed(3)),
+        cy: Number(w.cy.toFixed(4)),
+      };
+    });
+    const sample = (d: TrackData): Array<{ pos: number[]; fwd: number[] }> => {
+      const out: Array<{ pos: number[]; fwd: number[] }> = [];
+      const n = d.objs.length;
+      for (let i = 0; i < n; i += 6) {
+        const o = d.objs[i];
+        const q = o.quaternion;
+        // 局部 −Z（链节前向）经四元数旋转
+        const v = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+        out.push({
+          pos: [Number(o.position.x.toFixed(3)), Number(o.position.y.toFixed(3)), Number(o.position.z.toFixed(3))],
+          fwd: [Number(v.x.toFixed(3)), Number(v.y.toFixed(3)), Number(v.z.toFixed(3))],
+        });
+      }
+      return out;
+    };
+    return {
+      simple: false,
+      wheels,
+      contactCount: contact,
+      compMin: Number(cMin.toFixed(4)),
+      compMax: Number(cMax.toFixed(4)),
+      heaveY: Number(this.pos.y.toFixed(4)),
+      heaveVel: Number(this.heaveVel.toFixed(4)),
+      pitchDeg: Number(((this.tiltPitch * 180) / Math.PI).toFixed(3)),
+      rollDeg: Number(((this.tiltRoll * 180) / Math.PI).toFixed(3)),
+      pitchVel: Number(this.pitchVel.toFixed(4)),
+      rollVel: Number(this.rollVel.toFixed(4)),
+      idlerDz: [Number(this.trackL.idlerDz.toFixed(4)), Number(this.trackR.idlerDz.toFixed(4))],
+      loopLen: [Number(this.trackL.loopLen.toFixed(4)), Number(this.trackR.loopLen.toFixed(4))],
+      loopN: [this.trackL.loopN, this.trackR.loopN],
+      links: [this.trackL.objs.length, this.trackR.objs.length],
+      loopPartsL: this.trackL.partLen ? this.trackL.partLen.map((v) => Number(v.toFixed(3))) : [],
+      linkSampleL: sample(this.trackL),
+    };
   }
 
   /** 天线软体调试状态（验收用） */
