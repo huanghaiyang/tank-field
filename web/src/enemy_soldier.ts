@@ -39,6 +39,10 @@ export interface Soldier {
   rifle: THREE.Group;
   hipsRest: { x: number; z: number };
   aimTime: number;
+  /** v13 LOD：LOD0 高模网格（68k 三角形）与 LOD1 低模网格（8.5k 三角形，共享同一 Skeleton） */
+  lodHigh: THREE.Mesh[];
+  lodLow: THREE.SkinnedMesh[];
+  lodLevel: 0 | 1;
 }
 
 export interface SoldiersDebug {
@@ -48,7 +52,10 @@ export interface SoldiersDebug {
   kills: number;
   targetId: number | null;
   respawnIn: number;
-  list: Array<{ id: number; squad: number; state: string; pos: number[]; dist: number; hp: number; anim: string }>;
+  /** v13：当前处于 LOD1 低模（较远）的存活步兵数 / 处于 LOD0 的存活步兵数 */
+  lodLow: number;
+  lodHigh: number;
+  list: Array<{ id: number; squad: number; state: string; pos: number[]; dist: number; hp: number; anim: string; lod: number }>;
 }
 
 export interface SoldierCallbacks {
@@ -57,6 +64,9 @@ export interface SoldierCallbacks {
 
 const WAVE_COUNT = 9;
 const RCWS_RANGE = 520;
+/** v13：步兵 LOD 切换距离（m）—— 比该距离远用 8.5k 三角形 LOD1，近处用 68k 三角形 LOD0（12% 迟滞防抖） */
+export const SOLDIER_LOD1_DIST = 150;
+const SOLDIER_LOD_HYST = 0.12;
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
@@ -148,6 +158,11 @@ export class EnemySoldiers {
   private tmpMuzzle = new THREE.Vector3();
   private tmpTarget = new THREE.Vector3();
   private tmpDir = new THREE.Vector3();
+  /** v13 LOD1 低模几何（已变换到 LOD0 网格局部绑定空间，所有步兵共享） */
+  private lowGeo: THREE.BufferGeometry | null = null;
+  private lowTris = 0;
+  /** v13 LOD 开关（画质菜单手动控制；false 时全部步兵强制 LOD0） */
+  lodEnabled = true;
 
   constructor(scene: THREE.Scene, gltf: GLTF, effects: Effects, callbacks: SoldierCallbacks) {
     this.scene = scene;
@@ -158,6 +173,37 @@ export class EnemySoldiers {
       this.clipMap.set(clip.name, clip);
     }
     this.rifle = makeRifle();
+  }
+
+  /** v13 LOD：载入 Blender 减面生成的 LOD1 低模（8,500 三角形、无动画），把顶点变换到 LOD0 网格的局部绑定空间后缓存几何 */
+  setLodModel(gltfLow: GLTF): void {
+    let lowMesh: THREE.SkinnedMesh | null = null;
+    gltfLow.scene.traverse((o) => {
+      const sm = o as THREE.SkinnedMesh;
+      if (!lowMesh && sm.isSkinnedMesh) lowMesh = sm;
+    });
+    if (!lowMesh) return;
+    let baseMesh: THREE.SkinnedMesh | null = null;
+    this.gltf.scene.traverse((o) => {
+      const sm = o as THREE.SkinnedMesh;
+      if (!baseMesh && sm.isSkinnedMesh) baseMesh = sm;
+    });
+    if (!baseMesh) return;
+    gltfLow.scene.updateMatrixWorld(true);
+    this.gltf.scene.updateMatrixWorld(true);
+    const rel = new THREE.Matrix4().copy((baseMesh as THREE.SkinnedMesh).matrixWorld).invert().multiply((lowMesh as THREE.SkinnedMesh).matrixWorld);
+    const geo = (lowMesh as THREE.SkinnedMesh).geometry.clone();
+    geo.applyMatrix4(rel);
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    this.lowGeo = geo;
+    const tris = geo.index ? geo.index.count / 3 : geo.getAttribute('position').count / 3;
+    this.lowTris = Math.round(tris);
+  }
+
+  /** v13 LOD：已载入的 LOD1 几何三角形数（0 表示未启用低模） */
+  get lod1Tris(): number {
+    return this.lowTris;
   }
 
   get aliveCount(): number {
@@ -231,6 +277,9 @@ export class EnemySoldiers {
     const root = new THREE.Group();
     root.position.copy(pos);
     const model = cloneSkeleton(this.gltf.scene) as THREE.Object3D;
+    const lodHigh: THREE.Mesh[] = [];
+    let primary: THREE.SkinnedMesh | null = null;
+    let primaryMat: THREE.Material | THREE.Material[] | null = null;
     model.traverse((o) => {
       const mesh = o as THREE.SkinnedMesh;
       if (!mesh.isMesh) return;
@@ -239,8 +288,28 @@ export class EnemySoldiers {
       mesh.receiveShadow = this.unitShadows;
       // 关闭逐网格视锥剔除（骨骼包围盒不准），改为整根节点按包围球显隐（见 update）
       mesh.frustumCulled = false;
+      lodHigh.push(mesh);
+      if (!primary && (mesh as THREE.SkinnedMesh).isSkinnedMesh) {
+        primary = mesh as THREE.SkinnedMesh;
+        primaryMat = mesh.material;
+      }
     });
     root.add(model);
+
+    // v13 LOD：LOD1 低模网格（8.5k 三角形）挂在 LOD0 网格下，绑定同一个 Skeleton；远距离时只显示低模
+    const lodLow: THREE.SkinnedMesh[] = [];
+    if (this.lowGeo && primary && primaryMat) {
+      const p = primary as THREE.SkinnedMesh;
+      const low = new THREE.SkinnedMesh(this.lowGeo, primaryMat as THREE.Material);
+      low.name = 'SoldierLod1';
+      low.frustumCulled = false;
+      low.castShadow = this.unitShadows;
+      low.receiveShadow = this.unitShadows;
+      low.visible = false;
+      p.add(low);
+      low.bind(p.skeleton, p.bindMatrix);
+      lodLow.push(low);
+    }
 
     const hips =
       model.getObjectByName('mixamorig:Hips') ??
@@ -298,6 +367,9 @@ export class EnemySoldiers {
       rifle,
       hipsRest,
       aimTime: 0,
+      lodHigh,
+      lodLow,
+      lodLevel: 0,
     };
     root.rotation.y = yaw;
     this.play(s, 'Run', 0, 1.08);
@@ -470,6 +542,17 @@ export class EnemySoldiers {
       const dx = tankPos.x - s.pos.x;
       const dz = tankPos.z - s.pos.z;
       const dist = Math.hypot(dx, dz);
+      // v13 LOD：远距离切换 LOD1 低模（8.5k 三角形，阈值 150 m ±12% 迟滞）；低模绑定同一 Skeleton，骨骼动画照常驱动
+      if (s.lodLow.length > 0) {
+        const cur = s.lodLevel;
+        const beyond = cur === 0 ? dist > SOLDIER_LOD1_DIST * (1 + SOLDIER_LOD_HYST) : dist > SOLDIER_LOD1_DIST * (1 - SOLDIER_LOD_HYST);
+        const want: 0 | 1 = this.lodEnabled && beyond ? 1 : 0;
+        if (want !== cur) {
+          s.lodLevel = want;
+          for (const m of s.lodHigh) m.visible = want === 0;
+          for (const m of s.lodLow) m.visible = want === 1;
+        }
+      }
       const dirToTankX = dx / Math.max(dist, 1e-4);
       const dirToTankZ = dz / Math.max(dist, 1e-4);
 
@@ -617,6 +700,8 @@ export class EnemySoldiers {
       s.model.traverse((o) => {
         const mesh = o as THREE.Mesh;
         if (!mesh.isMesh) return;
+        // v13 LOD：LOD1 低模永不进阴影通道
+        if (mesh.name === 'SoldierLod1') return;
         const mat = mesh.material as THREE.Material | THREE.Material[] | null;
         if (Array.isArray(mat) ? mat.some((m) => m && m.transparent) : !!mat && mat.transparent) return;
         mesh.castShadow = on;
@@ -636,15 +721,24 @@ export class EnemySoldiers {
   }
 
   debug(tankPos: THREE.Vector3): SoldiersDebug {
-    const list = this.soldiers.map((s) => ({
-      id: s.id,
-      squad: s.squad,
-      state: s.state,
-      pos: [Number(s.pos.x.toFixed(1)), Number(s.pos.y.toFixed(2)), Number(s.pos.z.toFixed(1))],
-      dist: Number(Math.hypot(s.pos.x - tankPos.x, s.pos.z - tankPos.z).toFixed(1)),
-      hp: s.hp,
-      anim: s.current,
-    }));
+    let lodLow = 0;
+    let lodHigh = 0;
+    const list = this.soldiers.map((s) => {
+      if (s.alive) {
+        if (s.lodLevel === 1) lodLow++;
+        else lodHigh++;
+      }
+      return {
+        id: s.id,
+        squad: s.squad,
+        state: s.state,
+        pos: [Number(s.pos.x.toFixed(1)), Number(s.pos.y.toFixed(2)), Number(s.pos.z.toFixed(1))],
+        dist: Number(Math.hypot(s.pos.x - tankPos.x, s.pos.z - tankPos.z).toFixed(1)),
+        hp: s.hp,
+        anim: s.current,
+        lod: s.lodLevel,
+      };
+    });
     return {
       wave: this.wave,
       alive: this.aliveCount,
@@ -652,6 +746,8 @@ export class EnemySoldiers {
       kills: this.kills,
       targetId: this.targetId,
       respawnIn: this.aliveCount === 0 ? Number(Math.max(0, this.respawnTimer).toFixed(1)) : 0,
+      lodLow,
+      lodHigh,
       list,
     };
   }

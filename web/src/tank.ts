@@ -3,6 +3,16 @@ import { collectMeshesExcluding, mergeMeshesByMaterial } from './tank_opt';
 import { groundAt } from './terrain';
 import { climbableTopAt, obstacleTopAt } from './obstacles';
 import type { BrakeInfo } from './effects';
+import type { TankLodLevel, TankLodPart, TankLodTemplate } from './tank_lod';
+
+/** v13 LOD 距离阈值（m）：< T1·0.87 → L0；T1–T2 → LOD1；> T2·1.15 → LOD2（15% 迟滞防抖）
+ *  T1=40 m：车长 7 m 的 ARK-9 在 40 m 处屏占高约 70 px（1440×810 / FOV 42°），LOD1（64,388 三角形，保留主装甲 + 炮塔 + 火炮 +
+ *    履带盒/侧裙盒，剔除 148 节履带链节、轮系与小型附件）剪影/材质与 L0 无感差异；默认车后视角下 10 辆友军（48–56 m）全部落
+ *    在 LOD1（10 车 643,880 三角形 ≈ L0 的 1/5.7），只把 35 m 以内的近车留给 L0（365,396 三角形）。
+ *  T2=240 m：240 m 处屏占高约 10 px，LOD2（104 三角形盒体/八棱柱炮管 + 真实 PBR 材质）足够。
+ *  开镜（炮长镜）时由调用方传入 zoomBoost（最多 4×），把远处目标的有效距离拉近以提升档位，保证镜内精度。 */
+export const LOD_TIER1_DIST = 40;
+export const LOD_TIER2_DIST = 240;
 
 /** ARK-9 车辆运动学 + 可动部件绑定：车体行进/转向、悬挂/轮系/自适应履带、炮塔/火炮、后坐、姿态展开。 */
 
@@ -96,6 +106,15 @@ export interface TankRigOptions {
    * 跳过再次合并 —— 多辆友军共享同一批 BufferGeometry / 材质，避免重复合并与几何内存翻倍
    */
   preMerged?: boolean;
+  /** v13：LOD 模板（仅 simple 模式生效：友军/敌军坦克；玩家车始终 L0） */
+  lod?: TankLodTemplate | null;
+  /** v13：把 LOD 模板里的基础 PBR 材质映射为友军/敌军涂装材质（不传则直接使用基础材质） */
+  mapLodMaterial?: (base: THREE.Material) => THREE.Material;
+}
+
+interface TankLodBinding {
+  l1: THREE.Object3D[];
+  l2: THREE.Object3D[];
 }
 
 const MAX_FWD = 6.2;
@@ -232,6 +251,14 @@ export class TankRig {
   private static readonly BRAKE_LOCAL_Z = 6.74;
   /** 无人机弹射管内的折叠无人机节点（RIG_Drone_D01..D06，放出时隐藏对应节点） */
   private dronePods: THREE.Object3D[] = [];
+
+  // ---- v13 LOD（仅 simple 模式：友军 / 敌军坦克）----
+  private lod: TankLodBinding | null = null;
+  private lodLevel: TankLodLevel = 0;
+  /** L0 原始网格（切到 LOD1/2 时整组隐藏）；首次切档时惰性收集 */
+  private lodL0: THREE.Mesh[] | null = null;
+  /** 三档三角形数 [L0, LOD1, LOD2]（用于调试钩子统计） */
+  private lodTris: [number, number, number] = [0, 0, 0];
 
   private wheels: Array<{ obj: THREE.Object3D; side: 'L' | 'R'; radius: number }> = [];
   private sprockets: Array<{ obj: THREE.Object3D; side: 'L' | 'R' }> = [];
@@ -460,6 +487,11 @@ export class TankRig {
 
     if (this.simple) {
       if (!opts.preMerged) this.optimizeSimple();
+      // v13 LOD：新建 LOD 组（第一次部署）或绑定克隆子树里已有的 LOD 组（后续友军/敌坦/重生）
+      if (opts.lod) {
+        if (!opts.preMerged) this.buildLod(opts.lod, opts.mapLodMaterial);
+        else this.bindExistingLod(opts.lod);
+      }
     } else {
       // 履带链节实例化：592 个链节 primitive → 8 个 InstancedMesh
       for (const data of [this.trackL, this.trackR]) {
@@ -680,6 +712,148 @@ export class TankRig {
     mergeMeshesByMaterial(pitchMeshes, this.gunPitch, { castShadow: false, receiveShadow: false });
     const recoilMeshes = collectMeshesExcluding(this.gunRecoil, new Set());
     mergeMeshesByMaterial(recoilMeshes, this.gunRecoil, { castShadow: false, receiveShadow: false });
+  }
+
+  // -------------------------------------------------------------------------
+  // v13 LOD：把模板里的 LOD1（中模）/ LOD2（远模）几何挂到车体 / 炮塔 / 火炮控制节点下
+  //   —— 挂点跟随控制节点，因此远距离下炮塔旋转、火炮俯仰在 LOD1/2 上同样可见
+  // -------------------------------------------------------------------------
+  private buildLod(tpl: TankLodTemplate, mapMat?: (base: THREE.Material) => THREE.Material): void {
+    const hullNode = this.root.getObjectByName('ARK9_ROOT') ?? this.root;
+    const pick = (matName: string): THREE.Material | null => {
+      const base = tpl.materials.get(matName);
+      if (!base) return null;
+      return mapMat ? mapMat(base) : base;
+    };
+    const mk = (level: 1 | 2, parts: TankLodPart[], parent: THREE.Object3D): THREE.Group => {
+      const g = new THREE.Group();
+      g.name = `LOD${level}_${parent.name}`;
+      g.userData.lodLevel = level;
+      for (const part of parts) {
+        const mat = pick(part.matName);
+        if (!mat) continue;
+        const mesh = new THREE.Mesh(part.geometry, mat);
+        mesh.name = `LOD${level}_${part.matName}`;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        mesh.userData.lodLevel = level;
+        g.add(mesh);
+      }
+      g.visible = false;
+      parent.add(g);
+      return g;
+    };
+    this.lod = {
+      l1: [mk(1, tpl.l1.hull, hullNode), mk(1, tpl.l1.turret, this.turretYaw), mk(1, tpl.l1.gun, this.gunPitch)],
+      l2: [mk(2, tpl.l2.hull, hullNode), mk(2, tpl.l2.turret, this.turretYaw), mk(2, tpl.l2.gun, this.gunPitch)],
+    };
+    this.lodTris = [tpl.stats.l0Tris, tpl.stats.l1Tris, tpl.stats.l2Tris];
+    this.lodL0 = null;
+    this.lodLevel = 0;
+  }
+
+  /** preMerged 克隆体：LOD 组已经随模板子树一起克隆过来，按名字重新绑定 */
+  private bindExistingLod(tpl: TankLodTemplate): void {
+    const f = (n: string): THREE.Object3D | null => this.root.getObjectByName(n) ?? null;
+    const l1 = [f('LOD1_ARK9_ROOT'), f('LOD1_RIG_Turret_Yaw'), f('LOD1_RIG_Gun_Pitch')];
+    const l2 = [f('LOD2_ARK9_ROOT'), f('LOD2_RIG_Turret_Yaw'), f('LOD2_RIG_Gun_Pitch')];
+    if (l1.some((o) => !o) || l2.some((o) => !o)) return;
+    this.lod = { l1: l1 as THREE.Object3D[], l2: l2 as THREE.Object3D[] };
+    this.lodTris = [tpl.stats.l0Tris, tpl.stats.l1Tris, tpl.stats.l2Tris];
+    this.lodL0 = null;
+    this.lodLevel = 0;
+    // 克隆可能带回模板当时的可见性状态：统一复位为 L0 显示
+    this.setLod(0, true);
+  }
+
+  private isLodSubtree(o: THREE.Object3D): boolean {
+    let p: THREE.Object3D | null = o;
+    while (p && p !== this.root) {
+      if (p.userData && p.userData.lodLevel) return true;
+      p = p.parent;
+    }
+    return false;
+  }
+
+  private collectLodL0(): THREE.Mesh[] {
+    const out: THREE.Mesh[] = [];
+    this.root.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      if (this.isLodSubtree(o)) return;
+      out.push(mesh);
+    });
+    this.lodL0 = out;
+    return out;
+  }
+
+  /** 切换 LOD 档位（0 = L0 原模，1 = 中模，2 = 远模）。无 LOD 绑定（玩家车）时恒为 0 */
+  setLod(level: TankLodLevel, force = false): void {
+    if (!this.lod) {
+      this.lodLevel = 0;
+      return;
+    }
+    if (level === this.lodLevel && !force) return;
+    this.lodLevel = level;
+    const l0 = this.lodL0 ?? this.collectLodL0();
+    const show0 = level === 0;
+    for (const m of l0) if (m.visible !== show0) m.visible = show0;
+    for (const g of this.lod.l1) g.visible = level === 1;
+    for (const g of this.lod.l2) g.visible = level === 2;
+  }
+
+  /** 每帧 LOD 选择：按相机到车体距离 + 15% 迟滞；enabled=false（画质菜单关闭 LOD）时强制 L0；
+   *  zoomBoost > 1（炮长镜放大中）时把距离除以该系数，再选档（远处目标在镜内保持更精细的模型） */
+  updateLod(camPos: THREE.Vector3, enabled = true, zoomBoost = 1): TankLodLevel {
+    if (!this.lod) return 0;
+    if (!enabled) {
+      this.setLod(0);
+      return 0;
+    }
+    const d = this.root.position.distanceTo(camPos) / (zoomBoost > 1 ? zoomBoost : 1);
+    const cur = this.lodLevel;
+    // 目标档位（含 15% 迟滞）：先按 d 与滞后阈值求目标，再从当前档位一步跨到目标（换车/开关 LOD/开镜后首帧即到位，无需逐帧爬档）
+    let want: TankLodLevel;
+    if (d > LOD_TIER2_DIST * (cur === 2 ? 0.87 : 1.15)) want = 2;
+    else if (d > LOD_TIER1_DIST * (cur >= 1 ? 0.87 : 1.15)) want = 1;
+    else want = 0;
+    if (want !== cur) this.setLod(want);
+    return this.lodLevel;
+  }
+
+  getLodLevel(): TankLodLevel {
+    return this.lodLevel;
+  }
+
+  hasLod(): boolean {
+    return !!this.lod;
+  }
+
+  /** v13 阴影：仅 L0 网格投射/接收阴影（LOD1/2 永不进阴影通道），透明材质跳过 */
+  setLodShadows(on: boolean): void {
+    this.root.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      if (this.isLodSubtree(o)) return;
+      const mat = mesh.material as THREE.Material | THREE.Material[] | null;
+      if (Array.isArray(mat) ? mat.some((m) => m && m.transparent) : !!mat && mat.transparent) return;
+      mesh.castShadow = on;
+      mesh.receiveShadow = on;
+    });
+  }
+
+  lodDebug(): { level: TankLodLevel; hasLod: boolean; tris: [number, number, number]; meshes: number } {
+    let meshes = 0;
+    if (this.lod) {
+      const groups = this.lodLevel === 0 ? null : this.lodLevel === 1 ? this.lod.l1 : this.lod.l2;
+      const list = groups ?? (this.lodL0 ?? this.collectLodL0());
+      for (const g of list) {
+        g.traverse((o) => {
+          if ((o as THREE.Mesh).isMesh) meshes++;
+        });
+      }
+    }
+    return { level: this.lodLevel, hasLod: !!this.lod, tris: [this.lodTris[0], this.lodTris[1], this.lodTris[2]], meshes };
   }
 
   /** 把履带链节的子网格按 geometry+material 分组成 InstancedMesh；链节节点仍保留作运动学载体 */

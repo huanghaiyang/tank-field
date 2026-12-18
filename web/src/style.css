@@ -477,26 +477,29 @@ button.chip:hover { border-color: var(--line-strong); background: rgba(18, 58, 7
 #cursor-reticle.hit svg circle:last-of-type { fill: #fff1c8; }
 #cursor-reticle.hit .hit-tag { display: block; }
 
-/* ---------- 右键瞄具：圆形遮罩 + 分划（跟随鼠标，暗角遮住圆外视野） ---------- */
-#scope-overlay { position: fixed; inset: 0; z-index: 38; pointer-events: none; display: none; --sx: 50vw; --sy: 50vh; }
+/* ---------- v13 右键炮长镜：圆形分划固定在屏幕中心（= 炮管轴线），暗角遮住镜外视野 ---------- */
+#scope-overlay { position: fixed; inset: 0; z-index: 38; pointer-events: none; display: none; animation: scope-in 0.22s ease-out; }
 body.scope-on #scope-overlay { display: block; }
+@keyframes scope-in { from { opacity: 0; } to { opacity: 1; } }
 .scope-mask {
   position: absolute; inset: 0;
-  background: radial-gradient(circle at var(--sx) var(--sy), rgba(0, 0, 0, 0) 0 126px, rgba(1, 4, 8, 0.55) 130px, rgba(1, 4, 8, 0.92) 150px, rgba(1, 4, 8, 0.97) 100%);
+  background: radial-gradient(circle at 50% 50%, rgba(0, 0, 0, 0) 0 186px, rgba(1, 4, 8, 0.42) 190px, rgba(1, 4, 8, 0.88) 214px, rgba(1, 4, 8, 0.975) 260px, rgba(1, 4, 8, 0.99) 100%);
 }
 .scope-ring {
-  position: absolute; left: var(--sx); top: var(--sy); width: 240px; height: 240px; margin: -120px 0 0 -120px;
-  border-radius: 50%; filter: drop-shadow(0 0 10px rgba(60, 200, 255, 0.35));
+  position: absolute; left: 50%; top: 50%; width: 360px; height: 360px; margin: -180px 0 0 -180px;
+  border-radius: 50%; filter: drop-shadow(0 0 12px rgba(60, 200, 255, 0.4));
 }
-.scope-ring svg { position: absolute; inset: 0; }
+.scope-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* 炮长镜内：鼠标准心让位于镜内中心分划（仅保留淡显，提示松开右键后恢复鼠标瞄准） */
+body.scope-on #cursor-reticle { opacity: 0.35; }
 #scope-mag {
-  position: absolute; right: -64px; top: 24px; padding: 3px 7px; font: 700 11px/1.1 var(--mono); letter-spacing: 0.06em;
+  position: absolute; right: -92px; top: 34px; padding: 3px 8px; font: 700 12px/1.1 var(--mono); letter-spacing: 0.06em;
   color: #041018; background: var(--cyan); clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%); white-space: nowrap;
 }
 #scope-readout {
-  position: absolute; left: 50%; bottom: -26px; transform: translateX(-50%); padding: 3px 8px; white-space: nowrap;
-  font: 600 10px/1.2 var(--mono); letter-spacing: 0.05em; color: var(--cyan-soft);
-  background: rgba(4, 14, 20, 0.78); border: 1px solid var(--line); border-radius: 2px;
+  position: absolute; left: 50%; bottom: -40px; transform: translateX(-50%); padding: 4px 10px; white-space: nowrap;
+  font: 600 11px/1.2 var(--mono); letter-spacing: 0.05em; color: var(--cyan-soft);
+  background: rgba(4, 14, 20, 0.82); border: 1px solid var(--line); border-radius: 2px;
 }
 body.scope-on #aim-readout { opacity: 0.92; }
 

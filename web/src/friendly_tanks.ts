@@ -12,6 +12,7 @@ import type { Effects } from './effects';
 import { solveFire } from './api';
 import { groundAt } from './terrain';
 import type { EnemyTanks } from './enemy_tanks';
+import type { TankLodTemplate } from './tank_lod';
 
 export const FRIENDLY_COUNT = 10;
 /** 冲锋速度（m/s）：22 m/s 过高，取 8.2 m/s ≈ 29.5 km/h（比敌坦 advance 0.72×6.2=4.46 m/s 更快，能形成追击态势） */
@@ -67,6 +68,8 @@ export class FriendlyTanks {
   private enemyTanks: EnemyTanks | null;
   private callbacks: FriendlyCallbacks;
   private materialMap = new Map<string, THREE.Material>();
+  /** v13：LOD 模板（LOD1 中模 / LOD2 远模几何与基础材质），随 TankRig 一起构建 */
+  private lodTemplate: TankLodTemplate | null;
   /** 首次部署时由玩家车体克隆并合并出的 simple 模板；后续车辆/重部署都克隆它（共享合并后的 BufferGeometry，不再重复合并） */
   private template: THREE.Object3D | null = null;
   private units: FriendlyUnit[] = [];
@@ -79,12 +82,13 @@ export class FriendlyTanks {
   private lastDt = 0.016;
   private tmp = new THREE.Vector3();
 
-  constructor(scene: THREE.Scene, sourceTank: THREE.Object3D, effects: Effects, enemyTanks: EnemyTanks | null, callbacks: FriendlyCallbacks = {}) {
+  constructor(scene: THREE.Scene, sourceTank: THREE.Object3D, effects: Effects, enemyTanks: EnemyTanks | null, callbacks: FriendlyCallbacks = {}, lodTemplate: TankLodTemplate | null = null) {
     this.scene = scene;
     this.source = sourceTank;
     this.effects = effects;
     this.enemyTanks = enemyTanks;
     this.callbacks = callbacks;
+    this.lodTemplate = lodTemplate;
   }
 
   private allyMaterial(old: THREE.Material): THREE.Material {
@@ -140,15 +144,15 @@ export class FriendlyTanks {
         clone.traverse((o) => {
           if (o.name) nodes.set(o.name, o);
         });
-        rig = new TankRig(nodes, { simple: true });
+        rig = new TankRig(nodes, { simple: true, lod: this.lodTemplate, mapLodMaterial: (m) => this.allyMaterial(m) });
         this.template = rig.root;
       } else {
-        // 其余 9 辆（及之后每次重部署）：克隆已合并的模板子树 → preMerged（不再重复合并，几何/材质共享）
+        // 其余 9 辆（及之后每次重部署）：克隆已合并的模板子树 → preMerged（不再重复合并，几何/材质共享；LOD 组随子树一起克隆）
         const clone = this.template.clone(true);
         clone.traverse((o) => {
           if (o.name) nodes.set(o.name, o);
         });
-        rig = new TankRig(nodes, { simple: true, preMerged: true });
+        rig = new TankRig(nodes, { simple: true, preMerged: true, lod: this.lodTemplate });
       }
       const px = this.anchor.x + this.dirZ * slotX - this.dirX * slotBack;
       const pz = this.anchor.z - this.dirX * slotX - this.dirZ * slotBack;
@@ -179,9 +183,10 @@ export class FriendlyTanks {
     return this.units.length;
   }
 
-  update(dt: number, playerTank: TankRig, cameraPos?: THREE.Vector3): void {
+  update(dt: number, playerTank: TankRig, cameraPos?: THREE.Vector3, lodEnabled = true, lodZoom = 1): void {
     if (this.units.length === 0 || !this.enemyTanks) return;
     this.lastDt = dt;
+    const lodCam = cameraPos ?? playerTank.root.position;
     const dbg = this.enemyTanks.debug();
     const enemies = dbg.list.filter((e) => e.state !== 'dead');
 
@@ -291,6 +296,8 @@ export class FriendlyTanks {
 
       rig.update(dt, input);
       rig.syncWorld();
+      // v13 LOD：按相机距离切换 L0 / LOD1 / LOD2（模拟冻结时也会执行，便于探针验证）
+      rig.updateLod(lodCam, lodEnabled, lodZoom);
       u.cooldown -= dt;
 
       // ---- 开火：炮口对齐 + 装填完毕 + 射程内 ----
@@ -333,6 +340,18 @@ export class FriendlyTanks {
         }
       },
     });
+  }
+
+  /** v13：友军集群 LOD 状态统计 */
+  lodDebug(): { levels: number[]; tris: number } {
+    const levels: number[] = [];
+    let tris = 0;
+    for (const u of this.units) {
+      const d = u.rig.lodDebug();
+      levels.push(d.level);
+      tris += d.tris[d.level];
+    }
+    return { levels, tris: Math.round(tris) };
   }
 
   debug(): {

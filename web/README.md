@@ -3,7 +3,9 @@
 在浏览器中实时预览 `blender/ARK9_MASTER.blend` 导出的可动模型：8 套写实 PBR 贴图（BaseColor / Normal / ORM）、
 履带差速行驶与转向、炮塔/火炮瞄准、主炮后坐与弹道、**本地 240 Hz 火控求解（零后端、零网络请求）**、落点爆炸、RCWS 点射、战斗姿态展开。
 
-**v12 引擎加力 50 km/h · 行驶震动 · 右键 4× 瞄具 · 可命中红准星 · 命中三维剖面 · 沙漠 ×5 + 10 车友军集群冲锋（最新）**：① **Shift 引擎加力**（`tank.ts` `BOOST_SPEED = 50/3.6 = 13.889 m/s`）：`DriveInput.boost` 仅在前进油门 > 0.05 时生效，巡航仍为 22.3 km/h（6.2 m/s），加力段按 3.6 m/s² 建压爬升、松开后按 3.2 m/s² 泄压回落到巡航，倒车/无油门不触发；`boostK` 指数跟随驱动 HUD「引擎加力」读数与涡轮音效（`audio.updateEngine` 第 4 参：音调/滤波/履带音量随 `smoothstep((|v|−6.2)/7.689)` 抬升）。实测 22.32 → 28.8 (0.5 s) → 41.76 (1.5 s) → **50.0 km/h (3.0 s)**，持续 20 s 钳在 50.0 km/h；松开 4 s 回落 22.32；加力 + 右转 3 s 转 −2.197 rad；倒车 + Shift 仅 12.24 km/h 且 `boost=false`。② **行驶震动**：`applyRideVibration()` 在 `controls.update()` 之后叠加 3 个非整数倍频正弦到相机位移 + 微滚转（`v=|speed|/13.889`，`amp = 0.004 + 0.05v² + 0.008v`，50 km/h 实测相机 x/y ±0.12 m、z ±0.012 m），同时写 `:root --ui-shake = 0..1` 驱动 `@keyframes uiShake`（`.topbar/.panel/.action-bar/.battle-strip/.hint-bar/.dpad`，用独立 `translate/rotate` 属性，不覆盖 `battle-strip` 的 `translateX(-50%)`）；静止时 `--ui-shake` 归 0。③ **鼠标右键 = 4× 光学瞄具（以准星为放大中心）**：`controls.mouseButtons = { LEFT: ROTATE, MIDDLE: ROTATE }`（右键不再参与 OrbitControls），右键按住 `scopeHeld=true` → `scopeK` 指数趋近 `1−exp(−14dt)` → 倍率 `z = 1 + 3·smoothstep(scopeK)`（1 → 4×，有效视场 42° → 10.98°）；放大用投影视口偏移 `camera.setViewOffset(W·z, H·z, W/2·(z−1)(ndcX+1), H/2·(z−1)(1−ndcY), W, H)` 实现，`camera.fov` 恒为 42°、相机位置/朝向不动，光标下的世界方向放大前后保持不动（4× 不会把准星下的目标甩出屏幕），松开右键 `clearViewOffset`；`#scope-overlay` 显示鼠标位置圆孔暗角 + 240 px 分划环 + 倍率/读数「视场 11.0° · 放大 ×4.00 · 光标锁定 · 放大中心跟随准星」；按住右键移动鼠标仍可瞄准（viewDragging 为假），**中键拖动 / 左键拖动**绕车旋转视角（实测右键拖动 az 2.9198→2.9196 不足 2e-4，中键拖动 2.92→2.1977，左键拖动 2.1977→1.0562，滚轮 dist 10.95→7.91）；`camera.far 8000→18000`、天空球 3500→8600 适配 ×5 地图。④ **可命中 → 准心变红**：`updateCanHit()`（20 Hz）用当前炮口位姿的弹道预测与敌坦（位置 + 速度×飞行时间提前量 ≤3.8 m 或 `pred.kind==='tank'`）/步兵（≤1.9 m）比对，命中则 `#cursor-reticle.hit`（SVG stroke → `--red` + 红色 drop-shadow + 「可命中」徽标 + 读数尾缀「· 可命中 敌坦 α…」+ HUD `#val-canhit`）。⑤ **命中敌方坦克三维剖面**（新增 `armor.ts` + `hitcam.ts`）：`ARMOR_ZONES` 9 部位（炮塔正面 620 / 侧面 130 / 尾舱 90 / 顶 55；车体正面 480 / 侧面 110 / 后 70 / 顶 45；履带 40 mm），`penetrationMm(v) = 760·(v/260)^1.2`，斜入射 `effective = armor / max(0.28, cosθ)`、`residual = pen − effective`、`cosθ<0.3` 跳弹；沿入射路径步进 0.04 m 取首个模块：尾舱弹药架（殉爆即毁）/ 自动装弹机转盘（装填 ×2.2，12 s）/ 炮闩（卡死 8 s）/ 燃气轮机（失去机动 8 s）/ 燃油箱（起火 6 s）/ 乘员舱（装填 ×1.6，10 s）/ 驾驶舱（机动 −40%，8 s）/ 履带（瘫痪 6 s）；`HitCam` 用独立 `WebGLRenderer`（局部裁剪面切开车体壳 + 8 个内部模块盒 + 弹道线/入射点/停止点）渲染到 `#hitcam-panel`（304×170，9 s 自动关闭或 × 关闭）；敌坦 `damageAt(pos, radius, maxDmg, ctx?)` 返回 `HitReport`，按模块写 `immoT/slowT/gunJamT/reloadMulT/burnT`。Debug：`hitZone(zone, tankId?)` 走真实解算全流程。⑥ **沙漠地图 ×5 + 友军 10 车集群冲锋 + 敌坦 6 辆**：`desert.ts` `MAP_SCALE = √5 ≈ 2.2361`（`MAP_AREA_RATIO = 5`）同时缩放地形高度场外圈衰减、网格分区（289×380 ≈ 11 万顶点）、河床、晶柱/残骸/台地/环轨/岩石 230/砾石 420/枯灌木 260/沙暴幕/雾距/光照范围；新增 `friendly_tanks.ts`：10 辆友军楔形队列（`SLOTS` 10 槽位）锚点朝存活敌坦质心转向、距最近敌坦 >165 m 以 8.2 m/s 推进、各车独立转向/油门/炮塔跟踪并带提前量开火（260 m/s、冷却 5.6–8.4 s、伤害 44），`noShake` 不触发玩家镜头震动；敌坦 `ENEMY_SPAWNS` 6 辆（α–ζ），小地图新增友军方块标记与图例；友军/敌坦共用合并后的 simple 模板几何（`TankRig` `preMerged` 选项 + `ARK9_INT_*` 内部件剔除）。详见 8.12、截图 `renders/web_preview/v12_*.png`。
+**v13 LOD 细节层级 · 渲染管线快路径 · 首屏关键样式内联 · 右键炮长镜（炮管前向 + 2–12× 可调倍率）（最新）**：① **LOD**（新增 `src/tank_lod.ts`）：在 TankRig 改写层级之前从原始 GLB 场景派生两档坦克简化几何——**LOD1 中模** 64,388 三角形 / 23 网格（保留主装甲 `DeckDetails / EngineDeck / FenderTiles / FrontPlow / Glacis / SideDetails / TurretRing`、炮塔 `Bustle / Core / GunSocket / SideArmor_L,R / RoofArmor / RCWS_YawBody / RCWS_Gun / MAST_Head`、火炮 `Mantlet_G2 / Barrel_G3 / MuzzleBrake_G6 / Evacuator_G4`，另以 L0 实测包围盒生成 2 条履带盒 + 2 块侧裙盒；剔除 148 节履带链节、14 组轮系/悬挂与全部小型附件），**LOD2 远模** 104 三角形 / 7 网格（车体盒 + 侧裙盒 ×2 + 履带盒 ×2 + 炮塔盒 + 8 棱柱炮管，UV 按米制重排）；LOD 组挂在 `ARK9_ROOT / RIG_Turret_Yaw / RIG_Gun_Pitch` 局部系，远距下炮塔旋转 / 火炮俯仰照常可见。`tank.ts` `updateLod(camPos, enabled, zoomBoost)`：阈值 `LOD_TIER1_DIST = 40 m`、`LOD_TIER2_DIST = 240 m`、15% 迟滞、一步跨档；炮长镜内按倍率给 LOD 距离增益 `lodZoomBoost() = 1 + (min(4, max(1, z·0.5)) − 1)·scopeK`。步兵 LOD1 `public/models/enemy_soldier_lod1.glb`（599,884 B / 8,500 三角形，共享骨架，150 m / 12% 迟滞）。沙漠道具（`desert.ts`）：岩石 170 m / 灌木 95 m 近远双 InstancedMesh，碎石 420 实例全程简化，残骸 300 m 克隆体（顶点聚类 `clusterSimplify`：残骸 26,676→2,755、枯灌木 1,760→90、岩石 320→169、碎石 320→25）。画质面板新增 `#q-lod`「LOD 细节层级（远距自动低模）」（low / medium / high 默认开，ultra 默认关）。实测默认车后视角 low 预设：**LOD 开 2,202,423 三角形 / 861 calls / 871 可见网格；LOD 关 5,720,554 三角形 / 950 calls / 998 网格（−61.5% 三角形）**，high 预设 6,274,730 → 2,416,604。② **渲染管线**：体积雾 / Bloom / 热浪 / FXAA 全部关闭且 MSAA = 0 时，跳过 EffectComposer 的 RenderPass + OutputPass 两次全屏 RT 往返，直接 `renderer.setRenderTarget(null); renderer.render(scene, camera)`（three 在 RT=null 时按 ACESFilmic + sRGB 输出，与 OutputPass 等价），任一后期开启仍走完整后期链。③ **首屏关键样式内联**：`index.html` `<head>` 新增 `<style id="critical-css">`（2,026 字符：`:root` 变量、`body` 深色底 `rgb(4,9,14)` + `cursor:none`、`#loading` 载入层全套——切角面板 520×160 / 进度条 / 扫描线径向背景 / `z-index:90`）。外部 JS/CSS 全部中止的冷启动首帧即为完整深色载入界面（实测 `document.styleSheets.length = 1`、`#loading` display flex / z-index 90、`.load-box` clipPath 切角生效、标题 22px/700），移除内联样式对照为浏览器默认白底裸 DOM（`v13_loading_critical.png` / `v13_loading_nocss.png`）。④ **右键炮长镜（v12 的 `setViewOffset` 方案整体废弃）**：按住右键 → 相机在 ≈0.25 s 内从轨道视角 slerp 到炮塔顶瞄准镜位（炮塔回转中心 + 水平前向 −1.15 m + 上 0.95 m），视线 = 炮管当前世界指向（`alignDeg = 0`），`fov = 2·atan(tan(21°)/倍率)`；滚轮在档位表 `[2,3,4,6,8,10,12]` 调倍率（默认 4×，0.5 步进钳 2–12），镜内鼠标移动冻结瞄准（炮管角度不变），松开右键精确回到入镜前轨道位（相机与目标点随车平移，不跳回旧位）；`camera.view` 恒为 null。实测 ×2 → 21.73°、×4 → 10.96°、×10 → 4.40°、×12 → 3.66°；退出后 fov 42 / cam [2.6, 6.462, −11.5] / target [0, 4.212, 0] 与入镜前逐位一致。详见 8.13、截图 `renders/web_preview/v13_*.png`。
+
+**v12 引擎加力 50 km/h · 行驶震动 · 右键 4× 瞄具 · 可命中红准星 · 命中三维剖面 · 沙漠 ×5 + 10 车友军集群冲锋**：① **Shift 引擎加力**（`tank.ts` `BOOST_SPEED = 50/3.6 = 13.889 m/s`）：`DriveInput.boost` 仅在前进油门 > 0.05 时生效，巡航仍为 22.3 km/h（6.2 m/s），加力段按 3.6 m/s² 建压爬升、松开后按 3.2 m/s² 泄压回落到巡航，倒车/无油门不触发；`boostK` 指数跟随驱动 HUD「引擎加力」读数与涡轮音效（`audio.updateEngine` 第 4 参：音调/滤波/履带音量随 `smoothstep((|v|−6.2)/7.689)` 抬升）。实测 22.32 → 28.8 (0.5 s) → 41.76 (1.5 s) → **50.0 km/h (3.0 s)**，持续 20 s 钳在 50.0 km/h；松开 4 s 回落 22.32；加力 + 右转 3 s 转 −2.197 rad；倒车 + Shift 仅 12.24 km/h 且 `boost=false`。② **行驶震动**：`applyRideVibration()` 在 `controls.update()` 之后叠加 3 个非整数倍频正弦到相机位移 + 微滚转（`v=|speed|/13.889`，`amp = 0.004 + 0.05v² + 0.008v`，50 km/h 实测相机 x/y ±0.12 m、z ±0.012 m），同时写 `:root --ui-shake = 0..1` 驱动 `@keyframes uiShake`（`.topbar/.panel/.action-bar/.battle-strip/.hint-bar/.dpad`，用独立 `translate/rotate` 属性，不覆盖 `battle-strip` 的 `translateX(-50%)`）；静止时 `--ui-shake` 归 0。③ **鼠标右键 = 4× 光学瞄具（以准星为放大中心）**：`controls.mouseButtons = { LEFT: ROTATE, MIDDLE: ROTATE }`（右键不再参与 OrbitControls），右键按住 `scopeHeld=true` → `scopeK` 指数趋近 `1−exp(−14dt)` → 倍率 `z = 1 + 3·smoothstep(scopeK)`（1 → 4×，有效视场 42° → 10.98°）；放大用投影视口偏移 `camera.setViewOffset(W·z, H·z, W/2·(z−1)(ndcX+1), H/2·(z−1)(1−ndcY), W, H)` 实现，`camera.fov` 恒为 42°、相机位置/朝向不动，光标下的世界方向放大前后保持不动（4× 不会把准星下的目标甩出屏幕），松开右键 `clearViewOffset`；`#scope-overlay` 显示鼠标位置圆孔暗角 + 240 px 分划环 + 倍率/读数「视场 11.0° · 放大 ×4.00 · 光标锁定 · 放大中心跟随准星」；按住右键移动鼠标仍可瞄准（viewDragging 为假），**中键拖动 / 左键拖动**绕车旋转视角（实测右键拖动 az 2.9198→2.9196 不足 2e-4，中键拖动 2.92→2.1977，左键拖动 2.1977→1.0562，滚轮 dist 10.95→7.91）；`camera.far 8000→18000`、天空球 3500→8600 适配 ×5 地图。④ **可命中 → 准心变红**：`updateCanHit()`（20 Hz）用当前炮口位姿的弹道预测与敌坦（位置 + 速度×飞行时间提前量 ≤3.8 m 或 `pred.kind==='tank'`）/步兵（≤1.9 m）比对，命中则 `#cursor-reticle.hit`（SVG stroke → `--red` + 红色 drop-shadow + 「可命中」徽标 + 读数尾缀「· 可命中 敌坦 α…」+ HUD `#val-canhit`）。⑤ **命中敌方坦克三维剖面**（新增 `armor.ts` + `hitcam.ts`）：`ARMOR_ZONES` 9 部位（炮塔正面 620 / 侧面 130 / 尾舱 90 / 顶 55；车体正面 480 / 侧面 110 / 后 70 / 顶 45；履带 40 mm），`penetrationMm(v) = 760·(v/260)^1.2`，斜入射 `effective = armor / max(0.28, cosθ)`、`residual = pen − effective`、`cosθ<0.3` 跳弹；沿入射路径步进 0.04 m 取首个模块：尾舱弹药架（殉爆即毁）/ 自动装弹机转盘（装填 ×2.2，12 s）/ 炮闩（卡死 8 s）/ 燃气轮机（失去机动 8 s）/ 燃油箱（起火 6 s）/ 乘员舱（装填 ×1.6，10 s）/ 驾驶舱（机动 −40%，8 s）/ 履带（瘫痪 6 s）；`HitCam` 用独立 `WebGLRenderer`（局部裁剪面切开车体壳 + 8 个内部模块盒 + 弹道线/入射点/停止点）渲染到 `#hitcam-panel`（304×170，9 s 自动关闭或 × 关闭）；敌坦 `damageAt(pos, radius, maxDmg, ctx?)` 返回 `HitReport`，按模块写 `immoT/slowT/gunJamT/reloadMulT/burnT`。Debug：`hitZone(zone, tankId?)` 走真实解算全流程。⑥ **沙漠地图 ×5 + 友军 10 车集群冲锋 + 敌坦 6 辆**：`desert.ts` `MAP_SCALE = √5 ≈ 2.2361`（`MAP_AREA_RATIO = 5`）同时缩放地形高度场外圈衰减、网格分区（289×380 ≈ 11 万顶点）、河床、晶柱/残骸/台地/环轨/岩石 230/砾石 420/枯灌木 260/沙暴幕/雾距/光照范围；新增 `friendly_tanks.ts`：10 辆友军楔形队列（`SLOTS` 10 槽位）锚点朝存活敌坦质心转向、距最近敌坦 >165 m 以 8.2 m/s 推进、各车独立转向/油门/炮塔跟踪并带提前量开火（260 m/s、冷却 5.6–8.4 s、伤害 44），`noShake` 不触发玩家镜头震动；敌坦 `ENEMY_SPAWNS` 6 辆（α–ζ），小地图新增友军方块标记与图例；友军/敌坦共用合并后的 simple 模板几何（`TankRig` `preMerged` 选项 + `ARK9_INT_*` 内部件剔除）。详见 8.12、截图 `renders/web_preview/v12_*.png`。
 
 **v11 主动防御实弹拦截 · 雷达联动 · 无人机舱盖弹射 · 气动激波 · 真实光影与画质细分 · 小地图 / Echo / 转向灯 · 科幻 HUD**：① **APS 重写为真实拦截弹**（`aps.ts`）：炮塔两侧 `RIG_APS_Launcher_L/R` 双联装发射器 4 个发射管，每管一发可见拦截弹，发射后管内变空（`roundVisible=false`）3.0 s 后自动再装填；拦截解算 `solveIntercept` 用 48 段扫描 + 24 次二分取**最早正根**（修复“掠过型”交汇被误判 too-late），拦截弹出管 185 m/s、二次阻力 `k=4.3e-4`、过载限制 260 m/s²、240 Hz 子步、2.6 m 近炸引信、`interceptClear` 地形净空约束（交汇点及发射管→交汇点视线不擦地），命中后 `airBurst` + 16 枚破片 + 敌坦 suppressed 3.6 s + 音效；发射瞬间管口闪光/燃气/12 枚 3D 金属碎屑/激波前缘；实测默认高画质下拦截 1/1、0 脱靶，10 轮专项可靠性试验 10/10 轮 `misses=0`。② **雷达-威胁联动**：`tank.setRadarThreat(1 − d/110)` → `radarSpinRate = 1.15 + deploy·0.95 + 8.2·threat²` rad/s，来袭弹越近转越快（实测 1.15 → 1.47 → 2.63 → 4.24 rad/s），发射器云台随提前量预瞄。③ **无人机舱盖 + 物理弹射**（`drone.ts`）：`RIG_DroneCap_01..06` 装甲翻盖 0.16 s 上翻 105°（6% 过冲回弹）后才开始弹射；活塞行程 0.36 m 恒加速 80.2 m/s²（≈8.2 g）→ 出管 7.6 m/s → 重力 + 二次阻力 `k=0.019` 自由减速 + 旋翼 0.42 s 加转推力接管 → 近顶点（vy ≤ 0.15 m/s）转入 0.5 s 展翼 → 倾转前飞 → 绕车 R=17 m / 高度 10.5 m **常驻巡航（无续航时限，仅被击落才消失）**，每 7.5 s 一次 Echo 脉冲（半径 110 m）扫描地形/物体/敌方单位；实测顶点 1.292 s / 升高 3.456 m，被击落后自由下坠 1.6 s 消失、其余弹射管不受影响。④ **炮口激波按空气动力学解算**（`effects.ts` `blastSample`）：Sedov–Taylor 强激波相 `R=β(E t²/ρ)^{1/5}` → 强激波半径 `R_t` 外按声速 343 m/s 扩张、超压 `Δp = Δp_t(R_t/R)^{1.15}` 衰减；爆源能量 主炮 1.35 MJ / 制退器侧喷 290 kJ ×2 / 后向泄流 110 kJ / APS 160 kJ；实测主炮 t=0.0002 s → R 0.557 m M3.25 Δp 1216 kPa，0.005 s → 2.449 m，0.02 s → 7.594 m，0.05 s → 17.884 m。⑤ **真实光影**：`applyLighting` 3 档（基础 / Room IBL + 补光 / 电影级：由天空穹顶着色器实时烘焙 PMREM 天空环境贴图 + 轮廓光 + 敌军单位投影），`VolumetricFogPass`（新增 `volumetric.ts`：指数高度雾 + Henyey–Greenstein 太阳前向散射，2 档）。⑥ **画质细分**：4 预设 + **10 项全手动**（分辨率倍率 / 阴影贴图 / 阴影滤波 PCF 锐利·PCF 柔化·VSM / 光照档 / 体积雾档 / 抗锯齿 关·FXAA·MSAA 4×·MSAA+FXAA / 各向异性 / 特效密度 / Bloom / 热浪），`autoAdjust:false` 禁止自动降画质；13 组逐项实测 0 报错。⑦ **小地图 / 战术态势屏**（新增 `minimap.ts`）：车头朝上 230 m 雷达图，地形高程带 + 障碍物点云 + 敌方接触（雷达扫掠 ±7° 点亮红色 12 s / Echo 点亮琥珀色 / 24 m 内目视）+ 我方无人机青色菱形 / 拦截弹 / 来袭弹红色三角 / Echo 扩散环。⑧ **科幻 HUD 重绘**：切角面板、扫描线、遥测 01 / 火控 02 / 战况条（装甲·主动防御充能·30mm 索敌·敌步兵波次·敌坦·APS 拦截数）/ 动作栏 14 键 / 键位提示条；关卡面板改为竖版徽标 + 2D 缩略图（修复 `.level-thumb` 在 `<button>` 里宽度塌成 0 的问题）。⑨ **转向灯**：4 只琥珀灯罩（前左/前右/后左/后右），`J`/`K` 切换、同向再按关闭、关闭即刻熄灭。⑩ **履带轨迹按地表/场景自适应**：`setProfile('sand'|'concrete')` + `surfaceAt()` 5 种地表档案（sand/gravel/hardpack/rock/concrete 各半宽·颜色·不透明度·留痕时长）。⑪ 新调试钩子 `stepSim / fxStep / blastSeries / solveInterceptTest / minimap / echo / signal / volFog / lightingInfo / droneCaps / podsVisible`。详见 8.11、截图 `renders/web_preview/v11_*.png`。
 
@@ -71,8 +73,8 @@ npm run preview -- --port 4173 --strictPort
 | `R` 或「视角复位」按钮 | 相机回到**车后 3/4 偏移 (2.6, 3.6, −11.5)**（随车体航向旋转），默认进入场景即为车后视角 |
 | 鼠标指向敌军 | **自动锁定敌坦 / 步兵** | 光标射线先与敌坦包围球（中心高 1.45 m、半径 5.6 m）和步兵包围球（中心高 0.95 m、半径 1.05 m）解析求交，命中且不晚于地面交点时锁定该单位地面中心；移动敌坦按 2 次迭代做提前量 `(vx·tof, vz·tof)`；读数显示“锁定 敌坦/步兵”，步兵目标未加提前量（移速慢且爆炸杀伤半径 16 m） |
 | 鼠标左键 / 中键拖动 | **绕坦克轨道旋转视角（v12：右键让位给 4× 瞄具）** | `OrbitControls.enablePan = false`，`mouseButtons = { LEFT: ROTATE, MIDDLE: ROTATE }`，`controls.target` 始终锁定车体中心上方 (pos + 0, 1.25, 0) 并随车体平移；**不再平移舞台**。垂直视角限位：极角 18°–88.2°（`minPolarAngle 0.10π`、`maxPolarAngle 0.49π`），不会翻顶或钻入地面；拖动期间冻结鼠标控炮，炮口指向保持不变；左键轻点（未拖动且 < 380 ms）仍触发开火 |
-| 鼠标右键（按住） | **v12 4× 光学瞄具**：`scopeHeld=true` → `camera.fov 42° ↔ 10.98°`（×3.83，指数平滑），`#scope-overlay` 在鼠标位置开出圆孔暗角 + 分划环 + 倍率/视场读数；按住右键移动鼠标仍可瞄准（炮管跟随鼠标、瞄准点不冻结），松开即回落；瞄具态下同样实时解算弹道与可命中判定（准心变红仍然生效） |
-| 滚轮 | 缩放（4.5–170 m） | OrbitControls |
+| 鼠标右键（按住） | **v13 炮长镜（炮管直线前方视野 + 2–12× 可调倍率）**：按住右键 → 相机在 ≈0.25 s 内以 slerp 从轨道视角切到炮塔顶瞄准镜位（炮塔回转中心 + 水平前向 −1.15 m + 上 0.95 m），视线沿炮管当前世界指向（`alignDeg = 0`），`fov = 2·atan(tan(21°)/倍率)`；**滚轮调倍率**（档位 `[2,3,4,6,8,10,12]`，默认 4×，范围 2–12×）；镜内鼠标移动不改变炮管角度（冻结瞄准），松开右键精确回到入镜前轨道位并恢复鼠标瞄准；`#scope-overlay` 全屏暗角 + 360 px 密位分划环 + `#scope-mag`（`×N.N`）+ `#scope-readout`（`视场 xx.x° · 放大 ×N.N · 滚轮 2–12× 调倍率`）；不再使用 `camera.view` 偏移 |
+| 滚轮 | 轨道视角距离缩放（4.5–170 m）；**按住右键（炮长镜）时为倍率调节 2–12×** | OrbitControls / `stepScopeZoom()` |
 | 指示器 | **仅保留鼠标瞄准指示器 + 弹道落点指示器（深度遮挡 v7 · 可命中变红 v12）** | ① 鼠标瞄准指示器：跟随指针的 64 px SVG 准星（`#cursor-reticle`，隐藏系统光标）与实时读数（`#aim-readout`：`炮塔 ±x° · 仰角 ±x° · 落点 xxx m`，锁定敌军显示 `锁定 敌坦/步兵`，指向遮挡物显示 `· 遮挡 棱镜晶柱/货运残骸/岩石/台地/环轨`，限位时追加 `· 限位`）；**v12：当前炮口位姿的弹道预测会命中敌军时准星变红**（`#cursor-reticle.hit`：红色描边 + 红色辉光 + 「可命中」徽标，读数尾缀 `· 可命中 敌坦 α`，HUD 火控「可命中目标」同步显示）；② 橙色弹道落点指示器：贴地双层虚线环（20×20 细分平面逐顶点贴合沙面）+ 扩散脉冲环 + 悬浮菱形图钉 + 竖直标线。**图钉 / 标线 / 落点环 / 脉冲环全部 `depthTest:true`**：被沙丘脊、棱镜晶柱、残骸、岩石、台地挡住的部分逐像素隐藏，不再穿透遮挡物渲染；命中遮挡体时落点环与脉冲环置于命中表面高度。落点用与开火完全相同的本地 240 Hz 半隐式欧拉 + 二次阻力模型（v0=260 m/s、g=9.81、drag=0.00018），且每步同时检测地形与全部遮挡体取最早命中；遥测面板“预测落点”行显示水平射程与飞行时间；超出弹道时间上限（40 s）时隐藏 |
 | 顶部「画质 · 高/中/低/极致/自定义」chip、动作栏「画质」按钮或 `P` | **打开 / 关闭画质分级菜单（v11：全部手动，10 项细调，不自动降档）** | 4 档预设：低（0.75× / 阴影关 / 光照基础 / 体积雾关 / AA 关 / Bloom 关 / 热浪关 / 粒子 0.5× / 各向异性 2×）、中（1.0× / 1024 PCF / 光照标准 / 高度雾 / FXAA / 开 / 开 / 0.75× / 4×）、高（默认，min(设备 DPR,1.5) / 2048 PCF 柔化 / 电影级天空 IBL / 高度雾 + 太阳散射 / FXAA / 开 / 开 / 1.0× / 8×）、极致（2.0× / 4096 PCF 柔化 / 电影级 / 体积雾 2 档 / MSAA 4× + FXAA / 开 / 开 / 1.5× / 16×）；**10 项独立手调**：渲染分辨率倍率 0.6–2.0× `#q-dpr`、阴影贴图 `#q-shadows`（关/1024/2048/4096）、阴影滤波 `#q-shadow-filter`（PCF 锐利 / PCF 柔化半径 3.2 / VSM 方差阴影）、光照档 `#q-lighting`（基础直射光 / 标准 Room IBL + 补光 / 电影级天空穹顶 PMREM 环境贴图 + 轮廓光 + 敌军单位投影）、体积雾 `#q-volfog`（关 / 指数高度雾 / 高度雾 + HG 太阳散射）、抗锯齿 `#q-aa`（关 / FXAA / MSAA 4× / MSAA 4× + FXAA）、各向异性 `#q-aniso`（1–16×）、粒子/特效密度 0.25–1.50× `#q-fx`、Bloom `#q-bloom`、尾部热浪 `#q-heat`；改任一项预设变「自定义」；即时生效并保存到 `localStorage['ark9_quality_v2']`；`autoAdjust` 恒为 `false`（帧率只作显示，绝不自动改变任何画质项）；`Esc` 关闭，滑杆/下拉聚焦时不会触发开火/驾驶热键；「恢复默认（高）」一键重置；面板底部实时显示渲染分辨率、各档实效值与「全部手动设定，不会自动降低画质」 |
 | 顶部「关卡 · 赤漠棱镜/试炼场」chip、动作栏「关卡」按钮或 `L` | **打开 / 关闭关卡选择（v5.5）** | 两张关卡卡片：赤漠棱镜（默认，沙漠战场）与试炼场（原工业试炼场）；点击卡片即时切换（350 ms 防抖）：切换显隐地面/沙漠组、应用主题（雾/天空/光照/阴影范围/Bloom/曝光）、设置坦克活动边界、重置坦克/炮塔/弹药/敌军部署/特效/相机、切换环境风声并弹出提示；写入 `localStorage['ark9_level_v1']` 并在 URL 追加 `?level=desert|trial`（URL 参数优先）；点击当前关卡仅关闭面板；`Esc` 关闭顺序：关卡面板 → 画质面板 |
@@ -185,7 +187,7 @@ textures/generate_desert_textures.py → web/public/levels/desert/tex_{sand,grav
 3. GLB 不含骨骼/动画（动画 0 条），全部可动由 `tank.ts` 运行时按节点名驱动；GLB 不含内嵌贴图，PBR 贴图由 `materials.ts` 运行时加载并按材质名替换。
 4. 模型没有独立炮膛内壁开口网格（`mantlet_body` 布尔切通孔、炮管各段与炮口制退器为真实中空环管，炮尾有底窝塞），Web 预览中炮口内部为深色内衬材质。
 5. 无头软件渲染（SwiftShader）下帧率较低，仅用于自动化验收；真实 GPU 浏览器可流畅 60 fps。
-6. 敌军步兵为 27.9 万三角高模 ×9（约 250 万三角），与玩家/敌坦同时渲染时对显卡有一定压力；若需低配模式可在 `enemy_soldier.ts` 中改用低面数 LOD 或减少同屏人数。
+6. v13 起敌军步兵 27.9 万三角高模 ×9 在 150 m 外切到 8,500 三角 LOD1（`enemy_soldier_lod1.glb`，低配压力大幅下降）；友军 / 敌坦按相机距离切 L0 / LOD1 / LOD2，但**玩家坦克恒为 L0**（相机常贴近，未挂 LOD 模板），`ultra` 预设默认关闭 LOD（画质面板 `#q-lod` 可手动重新勾选）。
 7. 敌方炮弹的弹着伤害以弹着点水平距判定（直击 < 4.2 m：−26 装甲；< 10 m 溅射递减），不使用逐顶点穿透模型；主炮对敌坦投用 13.5 m 爆炸半径、衰减至 5.2 m 内满伤 72。
 
 ## 8. v5 战场升级（本轮 10 项）实现与验收
@@ -542,7 +544,7 @@ textures/generate_desert_textures.py → web/public/levels/desert/tex_{sand,grav
 - 证据截图（`renders/web_preview/`）：`v10_00_boot_hud.png`（带 HUD 首屏：动作栏新增「无人机 B · 6/6」、键位条新增 `B 无人机放飞`）、`v10_01_muzzle_shock_brake.png`（炮口左前上方 7.6 m：激波环 + 激波锥 + 制退器侧向喷流）、`v10_01b_muzzle_gameplay_cam.png`（默认车后视角开火瞬间：炮口闪光 + 激波环 + 硝烟，画面内可见敌坦、残骸与棱镜晶柱）、`v10_02_muzzle_smoke_brake.png`（11.7 m 远：硝烟与制退器烟柱展开）、`v10_03_shell_model.png`（炮弹近景：钢蓝弹体 + 铜弹带 + 4 尾翼 + 尖拱风帽 + 曳光尾）、`v10_03b_shell_in_flight.png`（飞行中景：光束尾迹 + 地面暖色光斑）、`v10_04_mg_bullet_model.png`（30 mm 子弹连发近景）、`v10_05_drone_eject.png`（弹射：折叠翼刚出弹射管，坦克炮塔在前景）、`v10_06_drone_unfold.png`（机翼展开中 wingOpen 0.47）、`v10_07_drone_transition.png`（短舱倾转前飞 tilt −0.713）、`v10_08_drone_cruise.png`（车后上方远景：坦克 + 空中巡航无人机同框）、`v10_08b_drone_cruise_closeup.png`（巡航近景：三角翼 + 橙色翼尖带 + 双垂尾 + 倾转短舱与三叶桨盘）、`v10_09_track_marks.png`（车后上方俯拍：两条人字纹履带压痕沿右弯弧线延伸）、`v10_09b_track_marks_closeup.png`（贴地近景：履齿 V 形压痕与人字纹细节）。
 - 说明：`v10_03*.png` 由 `_probe_v10_shell.mjs`（`_probe_v10_shell.log`）在终版构建上补拍；其余截图由主探针在上一构建 `index-ClJ_XBQl.js` 上拍摄——两次构建仅差飞行中炮弹的点光强度 110→35 cd 与辉光头 0.95→0.62 m（开火激波/制退/无人机/履带/机枪逻辑完全相同）。
 
-### 8.11 v11 主动防御实弹拦截 · 雷达联动 · 无人机舱盖弹射 · 气动激波 · 真实光影 · 画质细分 · 小地图 / Echo / 转向灯 · 科幻 HUD（最新）
+### 8.11 v11 主动防御实弹拦截 · 雷达联动 · 无人机舱盖弹射 · 气动激波 · 真实光影 · 画质细分 · 小地图 / Echo / 转向灯 · 科幻 HUD
 
 本轮 11 项需求全部为前端逻辑、程序化几何与着色器改动，**未改动 `.blend`、`ark9.glb` 与 PBR 贴图**。新增 `src/minimap.ts`、`src/volumetric.ts`；重写 `src/aps.ts`；扩展 `src/effects.ts`、`src/drone.ts`、`src/tank.ts`、`src/tank_opt.ts`、`src/trackmarks.ts`、`src/terrain.ts`、`src/main.ts`、`index.html`、`style.css`。
 
@@ -707,7 +709,7 @@ textures/generate_desert_textures.py → web/public/levels/desert/tex_{sand,grav
   - 无人机：`v11_09_drone_cap_opening.png`（后甲板 6 管 + pod0 舱盖半开）、`v11_10_drone_piston_eject.png`（舱盖全开 + 弹射出管瞬间）、`v11_11_drone_apex_unfold.png`（空中展翼）、`v11_12_drone_cruise_around_tank.png`（默认车后视角，HUD「Echo 侦察 巡航 1 · 脉冲 1」）、`v11_13_echo_scan_desert.png`（俯瞰：Echo 脉冲 10、扫描 15 物体 / 3 敌军、小地图 6 接触）。
   - 转向灯 / 履带 / 画质对照：`v11_14_signal_left_lamp.png`（左翼子板琥珀灯亮 + HUD「◀ 左闪」）、`v11_15_track_sand_curve.png`、`v11_16_track_trial_concrete.png`、`v11_17_q_high_volfog.png`、`v11_18_q_volfog_off.png`、`v11_19_q_lighting0.png`、`v11_20_q_shadow_vsm.png`、`v11_21_q_msaa4.png`、`v11_22_q_low_preset.png`。
 
-### 8.12 v12 引擎加力 50 km/h · 行驶震动 · 右键 4× 瞄具 · 可命中红准星 · 命中三维剖面 · 沙漠 ×5 + 友军 10 车集群冲锋（最新）
+### 8.12 v12 引擎加力 50 km/h · 行驶震动 · 右键 4× 瞄具 · 可命中红准星 · 命中三维剖面 · 沙漠 ×5 + 友军 10 车集群冲锋
 
 | # | 需求 | 实现位置 | 关键参数 / 逻辑 | 无头实测 |
 | --- | --- | --- | --- | --- |
@@ -746,10 +748,10 @@ textures/generate_desert_textures.py → web/public/levels/desert/tex_{sand,grav
 | `_probe_v12.mjs`（low 交互 + 高画质首图） | `errors []`；boost / 震动 / 右键瞄具 / 9 部位命中 / 剖面截图 / 友军冲锋 / 小地图 / 地形 ×5 全部通过（数据见上表） |
 | `_probe_v12c.mjs`（boot / 静止震动归零 / 72 s 友军战 / HUD / 性能 / 地形采样） | `errors []`；boot `friendly 10/10, enemies 6, meshes 1016, geoms 619`；72 s 战斗 `advance 384.6, alive 10, shots 87, hits 16, kills 3`；HUD `友军集群 10/10 冲锋 / 敌坦 5/6 · 射74 / legendAlly true`；静止 `uiShake 0, css 0`；性能 `high calls 1364 / tris 8,520,418 / meshes 995`、`low calls 995 / tris 7,693,935 / programs 111 / textures 107 / autoAdjust false` |
 | `_probe_v12e.mjs`（可命中红准星 → 右键 4× 瞄具，高画质截图） | `errors []`；`canHitLoop k=15` 命中 `敌坦 α`；`reticleClass 'visible hit'`、stroke `rgb(255,86,72)`、`.hit-tag`「可命中」；jump 前 fov 42 → 10.96、×3.8；产出 `v12_03_reticle_red_canhit.png`、`v12_02_scope_4x.png`、`v12_07_friendly_charge.png`（中景机位） |
-| `_probe_v12f.mjs`（瞄具「以准星为放大中心」：放大前后敌坦屏幕位置对照） | 见下方「v12f」 |
-| 构建 | `tsc --noEmit` **0 错**；`dist/assets/index-BjCGBhhF.js` 991.17 kB（gzip 276.49 kB）、`dist/assets/index-Deab4Imn.css` 29.34 kB |
+| `_probe_v12f.mjs`（瞄具「以准星为放大中心」：放大前后敌坦屏幕位置对照） | `errors []`；`before`：敌坦 α NDC (−0.0006, 0.2606) → 像素 **[720, 299]**，相机 az −155.965° / polar 82.987° / dist 11.979；按住右键 10 帧后 `scoped`：敌坦 NDC (−0.0023, 0.2572) → 像素 **[718, 301]**（仍在准星处，偏差 ≤ 2 px）、相机 az −155.965° / polar 82.987° / dist 11.979 **完全不变**、有效 `fov 10.96`（×4.0）、`viewOffset {fullW 5760, fullH 3240, x 2160, y 897}`、`reticleHit true`、`canHit {kind:'tank', who:'敌坦 α'}`、读数「视场 11.0° · 放大 ×4.00 · 光标锁定 · 放大中心跟随准星」；松开右键 `released`：fov 42、`scopeK 0`、`bodyScope false`、敌坦回到像素 [720, 299]；`v12_02_scope_4x.png` 重拍 30.4 s（4× 镜内敌坦正落准星 + 红「可命中」徽标） |
+| 构建 | `tsc --noEmit` **0 错**；`dist/assets/index-B2pb3Tit.js` 991.17 kB（gzip 276.49 kB）、`dist/assets/index-Deab4Imn.css` 29.34 kB |
 
-v12f：（待填）
+v12f 说明：`ViewOffset` 方程取 Three.js `PerspectiveCamera.updateProjectionMatrix` 的视口裁剪映射 `x' = z·x + (z−1) − 2·offX/W`、`y' = z·y − (z−1) + 2·offY/H`，令光标 NDC `(nx, ny)` 映射到自身得 `offX = W/2·(z−1)(nx+1)`、`offY = H/2·(z−1)(1−ny)`（首版误写 `ny+1`，实测 `v12f` 得敌坦像素 [723, −336] 越出屏幕上沿 → 修正符号后复测得 [718, 301]）；`z = 1 + (SCOPE_ZOOM − 1)·smoothstep(scopeK)`，`z ≤ 1.0004` 时 `clearViewOffset()`；`state().fov` / `scope()` 返回有效视场 `scopeFovNow`，`scope()` 另含 `viewOffset`。
 
 - 证据截图（`renders/web_preview/`）：
 
@@ -765,6 +767,102 @@ v12f：（待填）
 | `v12_07_friendly_charge.png` | 友军 10 车楔形集群冲锋中景（v12f 重拍） |
 | `v12_08_hud_minimap_friendlies.png` | 72 s 战斗后 HUD（敌坦 5/6 · 射74）+ 小地图友军绿块 |
 | `v12_09_map5_overview.png` | 沙漠地图 ×5 高画质俯瞰（110,687 顶点地形） |
+
+注：`v12_02_scope_4x.png` 由 `_probe_v12f.mjs` 在终版构建 `index-B2pb3Tit.js` 上拍摄；`v12_03_reticle_red_canhit.png`、`v12_07_friendly_charge.png`、`v12_00/08/09` 拍于 `index-BLCagrMe.js`，`v12_01/04/05/06` 拍于 v12 早期构建（`index-5pQ_7ro7.js` 系列）——这些构建与终版的差异仅在 `applyScopeFov`（右键瞄具改为 `setViewOffset` 以准星为中心放大）、`scope()` 钩子与 `state().fov` 读数，红准星 / 剖面 / boost / 震动 / 友军 / ×5 地图逻辑完全相同（`_probe_v12f.mjs` 在终版上重新验证了 `canHit` 红准星 `reticleHit true` 与 `canHit {kind:'tank', who:'敌坦 α'}`）。
+
+### 8.13 v13 LOD 细节层级 · 渲染管线快路径 · 首屏关键样式内联 · 右键炮长镜（炮管前向 + 2–12× 可调倍率）（最新）
+
+| # | 需求 | 实现位置 | 关键参数 / 逻辑 | 无头实测（Edge SwiftShader，1440×810，`?level=desert&fxscale=0.12`） |
+| --- | --- | --- | --- | --- |
+| ① | 支持 LOD（坦克 / 步兵 / 场景道具） | 新增 `src/tank_lod.ts`；`tank.ts` `buildLod / bindExistingLod / collectLodL0 / isLodSubtree / setLod / updateLod / setLodShadows / lodDebug`；`friendly_tanks.ts`（`update(…, lodZoom)`）、`enemy_tanks.ts`（`lodZoom` / `setLodEnabled`）；`enemy_soldier.ts` `setLodModel`；`desert.ts` `addInstLod / addCloneLod / updatePropLod / clusterSimplify`；`index.html` `#q-lod` | 三档定义见下方「LOD 三档」；`LOD_TIER1_DIST = 40`、`LOD_TIER2_DIST = 240`、15% 迟滞（`cur = 0 → 1` 阈值 46 m、`cur ≥ 1 → 0` 34.8 m；`cur < 2 → 2` 276 m、`cur = 2 → 1` 208.8 m）；`updateLod()` 按目标档一步跨档；LOD1/2 网格 `castShadow = receiveShadow = false`，`setLodShadows` 只把 L0 放进阴影通道 | 模板 `l0Tris 365,396 → l1Tris 64,388（23 网格）→ l2Tris 104（7 网格）`；LOD1 保留 / 剔除源网格：hull 28 / 283、turret 43 / 90、gun 11 / 6。60 m：友军 `[1×10]` 643,880 tris、敌坦 `[2×6]` 624 tris、步兵 low 8 / high 0（8,500 tris）；140 m：友军仍 LOD1；420 m（freeCam，cam `[0, 22.1, −380]`）：友军 `[2×10]` **1,040 tris**、敌坦 LOD2；`setQuality({lod:false})` → 友军 / 敌坦全 LOD0（3,653,960 / 2,192,376 tris） |
+| ② | 优化渲染管线，提高性能 | `main.ts` frame() 末尾渲染分派 + `lodZoomBoost()`；`tank.ts` 阈值 40 / 240；`desert.ts` 道具分桶；`enemy_soldier.ts` 低模 | 后期全关（`!volPass.enabled && !bloom.enabled && !heatPass.enabled && !fxaaPass.enabled && composerMsaa === 0`）→ `renderer.setRenderTarget(null); renderer.render(scene, camera)` 直出（three 在 RT=null 时按 `toneMapping = ACESFilmic` + `outputColorSpace = sRGB` 输出，与 OutputPass 等价），跳过 RenderPass + OutputPass 两次全屏 RT 往返；任一后期开启仍走 `composer.render()`；`renderer.info.reset()` 在分派前调用以统计整帧 | 默认车后视角 low：LOD 开 **2,202,423 tris / 861 calls / 871 可见网格**（友军分档 `[1,1,1,1,1,1,1,0,0,0]`：7 辆 > 46 m → LOD1，3 辆 32–36 m → L0），LOD 关 **5,720,554 tris / 950 calls / 998 网格**（三角形 −61.5%、draw call −9.4%）；high（体积雾 + Bloom + 热浪 + FXAA + 阴影 2048 → composer 完整链路）：LOD 开 2,416,604 tris / 1,219 calls，LOD 关 6,274,730 / 1,313（−61.5%） |
+| ③ | 默认先加载样式，防止白屏 | `index.html` `<head>` `<style id="critical-css">` | 2,026 字符：`:root` 色板 / 字体变量、`*{box-sizing}`、html/body 深色底 `#04090e` + `cursor:none`、`#scene`、`#loading`（fixed inset 0 / z-index 90 / 径向 + 扫描线背景）、`.load-box` 切角 + 顶边高光、`.load-kicker / h1 / .load-bar / #load-fill / #load-text`、`#loading.done / .error` | 拦截并中止 `*.js` / `*.css`（模拟冷启动）：`document.styleSheets.length = 1`、`externalCssLoaded false`、`scriptsExecuted false`、body bg `rgb(4,9,14)` / color `rgb(216,239,248)` / cursor `none`、`#loading` display flex / z-index 90 / 1440×810、`.load-box` 520×160 @ (460,325) + `clip-path` 切角、标题 22px / 700 → `v13_loading_critical.png`；移除 `#critical-css` 对照：body bg `rgba(0,0,0,0)`、color `rgb(0,0,0)`、`#loading` display block / position static → `v13_loading_nocss.png`；解除拦截重载 boot 34.8 s 完成：`#loading` class `hidden`、外部 CSS 生效、`#ui` visible、frames 3 |
+| ④ | 右键瞄具 = 放大炮管直线前方视野 + 可调倍率（不是车后轨道视角放大） | `main.ts` `SCOPE_ZOOMS / SCOPE_ZOOM_DEFAULT / SCOPE_ZOOM_MIN / SCOPE_ZOOM_MAX`、`SCOPE_SIGHT_BACK / SCOPE_SIGHT_UP`、`setScopeHeld / setScopeZoom / stepScopeZoom`、`computeGunSightPose`、`applyScopeFov`、`lodZoomBoost`、`#val-scope`；`index.html` `#scope-overlay` SVG 密位分划；`style.css` scope 段 | 见下方「炮长镜」表；v12 的 `camera.setViewOffset` 方案整体删除（`camera.view` 恒为 `null`） | 见下方「炮长镜实测」表 |
+
+#### ①-1 LOD 三档（ARK-9 坦克，`tank_lod.ts`）
+
+| 档位 | 切换阈值（进 / 退） | 三角形 | 网格 | 内容 |
+| --- | --- | --- | --- | --- |
+| L0 原模 | — / 34.8 m（→ L0）；< 46 m 不升档 | 365,396 | GLB 全量 | 玩家车恒为 L0；友军 / 敌坦仅在相机 35 m 内保持 L0 |
+| LOD1 中模 | 46 m（自 L0）/ 34.8 m（回 L0）；208.8 m（自 LOD2） | 64,388 | 23 | 车体 7 节点（`ARK9_HULL_DeckDetails / EngineDeck / FenderTiles / FrontPlow / Glacis / SideDetails / TurretRing`）+ 炮塔 9 节点（`ARK9_TURRET_Bustle / Core / GunSocket / SideArmor_L / SideArmor_R / RoofArmor`、`ARK9_RCWS_YawBody / RCWS_Gun`、`ARK9_MAST_Head`）+ 火炮 4 节点（`ARK9_GUN_Mantlet_G2 / Barrel_G3 / MuzzleBrake_G6 / Evacuator_G4`）按材质合并为 19 个网格 + 履带盒 ×2（`M_ARK9_Rubber_Track`，1.6 m 重排 UV）+ 侧裙盒 ×2（裙板 / 侧甲多数材质，2.2 m 重排 UV） |
+| LOD2 远模 | 276 m（自 LOD1）/ 208.8 m（回 LOD1） | 104 | 7 | 车体盒（hull1 包围盒）+ 侧裙盒 ×2 + 履带盒 ×2 + 炮塔盒（上缘取主体 82% 高度，削掉 RCWS / 雷达罩凸起）+ 8 棱柱炮管（长度取火炮包围盒 z 向长度）；盒体 UV 按米制重排（2.4 m / 1.8 m） |
+
+- glTF 节点名解析：GLTFLoader r187 对多 primitive 网格会建 Group（`name = userData.name = glTF 节点名`）+ 子 Mesh（`name` 取自 `meshDef.name`，如 `eng_frame_1`、`g3_barrel`、`tile_frame003`），因此 `tank_lod.ts` 的 `gltfNodeName(o)` 自网格向上找**最近带 `userData.name` 的祖先**再与保留名单（原始 glTF 节点名）比对；履带链节（`ARK9_TRACK_L/R_NN` 148 个）与侧裙 / 侧甲（`ARK9_SKIRT_*` / `ARK9_ARMOR_*`）的包围盒同样按节点名归组，包围盒均在控制节点局部系下用 8 角点变换并入。
+- 挂点：LOD1 / LOD2 的车体组挂在 `ARK9_ROOT`、炮塔组挂在 `RIG_Turret_Yaw`、火炮组挂在 `RIG_Gun_Pitch`（`LOD{n}_{parent.name}`），几何位于对应控制节点局部系 → 远距下炮塔旋转 / 火炮俯仰与 L0 同步；全部实例共享同一批 BufferGeometry 与材质，友军 / 敌坦通过 `mapLodMaterial` 换成各自涂装克隆（零额外几何内存）。
+- `lodDebug()`：`{ level, hasLod, tris: [l0, l1, l2], meshes }`；`stats` 另含 `l1Kept / l1Dropped / l0Sample` 诊断字段。
+- **步兵 LOD**（`enemy_soldier.ts`）：共享骨架的 LOD1 模型 `public/models/enemy_soldier_lod1.glb`（599,884 B / 8,500 三角形 / 无动画无贴图，`u.skins` 共享 `Skeleton` 与 `SkinnedMesh.bind`），`SOLDIER_LOD1_DIST = 150 m`、12% 迟滞、`SOLDIER_LOD1_ON = true`；`setUnitShadows` 跳过 `SoldierLod1`；加载失败则只保留高模；`debug()` 增 `lodLow / lodHigh`。
+- **场景道具 LOD**（`desert.ts`）：`clusterSimplify(geo, cell)` 顶点聚类（位置体素哈希 → 格内平均点 → 重建索引丢弃退化 / 重复面 → `computeVertexNormals`，< 72 tris 或结果 < 4 tris 时返回原几何）；岩石 170 m、灌木 95 m 改用近 / 远两个 InstancedMesh（`_LOD0` / `_LOD1`，每 0.3 s 且相机移动 > 2 m 才重新分桶），碎石 420 实例全程简化，9 个残骸克隆体（`WRECK_LOD_DIST = 300 m`）预生成简化克隆体（`castShadow = false`）做 12% 迟滞切换。
+
+| 道具 | 原三角形 | 简化后（LOD1） |
+| --- | --- | --- |
+| `wreck` 残骸 | 26,676 | 2,755 |
+| `rock_0` / `rock_1` / `rock_2` | 320 / 320 / 320 | 169 / 172 / 298 |
+| `pebble` 碎石（420 实例全程） | 320 | 25 |
+| `bush_0` / `bush_1` / `bush_2` 枯灌木 | 1,760 / 2,000 / 1,792 | 90 / 73 / 57 |
+
+- 实测（`level().desert.lod`）：默认车后视角 `instNear 9 / instFar 481`、`cloneL0 1 / cloneL1 8`；140 m `instNear 8 / instFar 482`、`1 / 8`；420 m `instNear 15 / instFar 475`、`cloneL0 0 / cloneL1 9`；60 m `instNear 2 / instFar 488`、`2 / 7`。
+- 画质面板：`#q-lod`「LOD 细节层级（远距自动低模）」（`quality().lod`；low / medium / high 默认 `true`，ultra 默认 `false`；勾选即 `patchQuality({lod})` 并写入 `localStorage`）；探针读数 `{open:true, qlodExists:true, qlodChecked:true, qlodVisible:true}`。
+
+#### ④-1 炮长镜（`main.ts` / `index.html` / `style.css`）
+
+| 项 | 定义 |
+| --- | --- |
+| 镜位 | 炮塔回转中心（`getTurretWorldPos`）+ 水平前向 × `−SCOPE_SIGHT_BACK(−1.15 m)` + 上 × `SCOPE_SIGHT_UP(0.95 m)`；贴地保护 `≥ groundAt(x,z) + 0.5 m` |
+| 视线 | `getMuzzle().dir`（炮管当前世界指向，含俯仰与后坐），`lookAt(sightPos + dir × 1000)` → 与炮管夹角 `alignDeg = 0°` |
+| 倍率 | 档位 `SCOPE_ZOOMS = [2, 3, 4, 6, 8, 10, 12]`，默认 `4`，`SCOPE_ZOOM_MIN 2 / SCOPE_ZOOM_MAX 12`（`setScopeZoom` 0.5 步进钳制；`stepScopeZoom(±1)` 按档位表步进） |
+| 视场 | `fov = 2·atan(tan(BASE_FOV/2) / z)`，`BASE_FOV = 42°`：2× → 21.73°、3× → 14.48°、4× → 10.96°、6× → 7.35°、8× → 5.49°、10× → 4.40°、12× → 3.66° |
+| 过渡 | `k = 1 − exp(−13·dt)`，`s = smoothstep(scopeK)`；`scopeZoomNow = 1 + (scopeZoom − 1)·s`；`camera.position.lerpVectors(scopeOrbitPos, scopeSightPos, s)`、`camera.quaternion.copy(scopeOrbitQuat).slerp(scopeSightQuat, s)`、`camera.fov = scopeFovNow`、`camera.clearViewOffset()`；全程 `controls.enabled = false`（退出时恢复） |
+| 输入 | `pointerdown button === 2 → setScopeHeld(true)`；`pointerup / pointercancel / blur → setScopeHeld(false)`；`wheel`（`{passive:false}`）在 `scopeHeld` 时 `preventDefault + stopPropagation` 并 `stepScopeZoom`，否则保持轨道缩放；镜内 `scopeFreeze = scopeHeld || scopeActive` → 跳过 `solveMouseAim`（炮管角度不变） |
+| 退出 | 复位 `camera.position / quaternion ← scopeOrbitPos / scopeOrbitQuat`、`controls.target ← scopeOrbitTarget`、`fov = 42`、`scopeZoomNow = 1`、`clearViewOffset`、清空 `#scope-readout`、`aimDirty = true`；入镜期间车体平移量累加到 `scopeOrbitPos / scopeOrbitTarget`（退出不回旧位） |
+| 镜头震动 | `applyScopeFov` 先于 `applyRideVibration`，`amp = (0.004 + 0.05v² + 0.008v)·(1 − 0.7·scopeK)`（镜内衰减 70%） |
+| LOD 联动 | `lodZoomBoost() = 1 + (min(4, max(1, z·0.5)) − 1)·scopeK`（4× → 2×、≥ 8× → 4×），frame() 与 stepSim() 同步写 `enemyTanks.lodZoom` 并传入 `friendlyTanks.update` |
+| HUD | `#scope-overlay`：`.scope-mask` 居中径向暗角（透明 0–186 px → 260 px）、`.scope-ring` 360×360 居中 SVG（外圈 r116、虚线 r104、十字、密位刻度 10+10、中心橙点 r2.2、`scope-in 0.22s` 入场）；`#scope-mag` 写 `×N.N`；`#scope-readout` 写「炮长镜 · 炮管前向 · 视场 xx.x° · 放大 ×N.N · 滚轮 2–12× 调倍率」；`#val-scope`：`×N 炮长镜` / `×1.0 环视`；`body.scope-on` 时 `#cursor-reticle` opacity 0.35 |
+
+#### ④-2 炮长镜实测（`_probe_v13a.mjs`）
+
+| 步骤 | 结果 |
+| --- | --- |
+| 入镜前 | cam `[2.6, 6.462, −11.5]`、target `[0, 4.212, 0]`、fov 42、`alignDeg 17.034°`、`viewOffset null` |
+| `setScope(true)`（默认 ×4） | `k 1`、`fov 10.96`、`alignDeg 0`、`camPos == sightPos == [−0.056, 5.264, −1.113]`、`turretPos [−0.063, 4.314, 0.037]`、`viewOffset null`、`bodyClass true`；`#scope-mag`「×4.0」、`#scope-readout`「炮长镜 · 炮管前向 · 视场 11.0° · 放大 ×4.0 · 滚轮 2–12× 调倍率」 |
+| 镜内移动光标（`setHover(360, 600)`） | `aim yawDeg −16.3328 / elevDeg −8` 入镜前后完全一致（炮管零变化） |
+| 真实滚轮上滚 3 档 | `zoomTarget 4 → 6 → 8 → 10`；×10：`fov 4.4`、`#scope-mag`「×10.0」、读数「视场 4.4° · 放大 ×10.0」 |
+| 继续上滚至上限 | ×12：`fov 3.66`、「×12.0」；`setScopeZoom(1) → 2`、`setScopeZoom(99) → 12` |
+| 视场函数 | `zoomFor`：2× → 21.73°、4× → 10.96°、8× → 5.49°、12× → 3.66° |
+| 松开右键 | `fov 42`、`cam [2.6, 6.462, −11.5]`、`target [0, 4.212, 0]`、`bodyClass false`、`alignDeg 17.034°`（与入镜前逐位一致）；`setHover(900, 360)` 重新解算 → `yawDeg −31.57 / elevDeg −8`、`viewDragging false` |
+
+#### ⑤ 调试钩子（`__ARK9__` v13 改动）
+
+- `lod()`：`{ enabled, template: tankLod.stats, player, friendly: { levels, tris }, enemies: { levels, tris }, soldiers: { low, high, lowTris }, tris: { friendly, enemies, player } }`；`window.__ARK9_LOD_STATS__` = 模板统计。
+- `scope()` 重写：`{ mode: 'gunner-forward', held, active, k, fov, baseFov, zoom(当前平滑倍率), zoomTarget, zoomLevels, minZoom, maxZoom, zoomFor(z), alignDeg, camPos, turretPos, sightPos, viewOffset(恒 null), bodyClass }`。
+- `setScope(on)`（附带把 `scopeK` 置 1 / 0 并立即 `applyScopeFov(1e-4)`，供探针一次到位）、`setScopeZoom(z)`、`stepScopeZoom(dir)`；`state().fov` 为当前有效视场。
+- `level().desert.lod`：`{ instNear, instFar, cloneL0, cloneL1, simplified, instGroups }`；`quality().panelOpen`。
+- `stepSim(dt, n)`：`freezeSim(true)` 时帧循环跳过世界更新（含 `updateLod`），探针每次移动相机后调用 `stepSim(0.001, 1)` 触发三组 `updateLod`（模拟推进 1 ms，位置几乎不变）。
+
+#### ⑥ 无头验收（Playwright + Edge SwiftShader，1440×810，`?level=desert&fxscale=0.12`；交互一律 low 预设）
+
+| 探针 | 结果 |
+| --- | --- |
+| `_probe_v13a.mjs`（LOD 模板 / 60·140·420 m 分档 / LOD 开·关 / 画质面板 / 炮长镜全流程） | `errors []`；LOD 数据见 ①、② 行；画质面板 `#q-lod` 可见且勾选；炮长镜 13 步全部通过（见 ④-2）；`perfLow`：calls 862 / triangles 2,199,800 / visibleMeshes 871 / programs 108 / textures 63 |
+| `_probe_v13perf.mjs`（默认车后视角 LOD 开 / 关对照，low 直出 + high 完整链） | `errors []`；low：`2,202,423 tris / 861 calls` vs `5,720,554 / 950`；high：`2,416,604 / 1,219` vs `6,274,730 / 1,313`；重开 LOD 复测 `2,202,423 / 861`（确定性一致） |
+| `_probe_v13loader.mjs`（外部 JS/CSS 中止 → 内联关键样式 vs 移除对照 → 解除拦截重载） | `errors []`；`beforeExternal` 见 ③ 行；`withoutCritical` `bodyBg rgba(0,0,0,0)`；`afterBoot` `loadingClass hidden`、`externalCss true`、`uiVisible visible`、`bootMs 34,782` |
+| `_probe_v13diag.mjs`（友军 10 车 LOD 绑定诊断） | `errors []`；10 车全部 `hasLod true`、`LOD1_ARK9_ROOT` 存在、`tris [365396, 64388, 104]`；默认视角相机距离 48.4–56.5 m |
+| 构建 | `tsc --noEmit` **0 错**；`dist/assets/index-6SAAyUPD.js` 1,008.24 kB（gzip 282.83 kB）、`index-iAm9ZBiC.css` 29.44 kB、`dist/index.html` 24.94 kB |
+
+- 证据截图（`renders/web_preview/`）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `v13_lod_near60.png` | 60 m 环绕：10 辆友军全部 LOD1（643,880 tris）+ 敌坦 LOD2 + 步兵低模 |
+| `v13_lod_mid140.png` | 140 m 环绕：友军位于 190–220 m，仍 LOD1 |
+| `v13_lod_far420.png` | 420 m（freeCam）：友军 10 车全部 LOD2 盒体（1,040 tris）+ 敌坦 LOD2 |
+| `v13_quality_panel_lod.png` | 画质面板：「LOD 细节层级（远距自动低模）」勾选态（low 自定义） |
+| `v13_scope_0_before.png` | 入镜前：默认车后轨道视角 |
+| `v13_scope_1_x4.png` | 炮长镜 ×4：炮塔顶沿炮管前视、视场 11.0°、密位分划 + ×4.0 + 读数 |
+| `v13_scope_2_x10.png` | 滚轮 → ×10：视场 4.4° |
+| `v13_scope_3_x12.png` | 滚轮 → ×12：视场 3.7°（上限） |
+| `v13_scope_4_exit.png` | 松开右键：回到入镜前轨道位（fov 42、cam / target 复位） |
+| `v13_loading_critical.png` | 外部 JS/CSS 中止，仅内联 `#critical-css`：深色载入界面完整成型 |
+| `v13_loading_nocss.png` | 对照：移除 `#critical-css` 的同一时刻 → 白底无样式裸 DOM |
 
 ## 9. 哔哩哔哩 Toy 上架流程
 

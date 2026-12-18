@@ -9,6 +9,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { FXAAPass } from 'three/addons/postprocessing/FXAAPass.js';
 import './style.css';
 import { TankRig, type DriveInput } from './tank';
+import { buildTankLodTemplate, type TankLodTemplate } from './tank_lod';
 import { Effects, blastSeries } from './effects';
 import { Indicators, predictImpact, trajectoryHeightAt, type BallisticPrediction } from './indicators';
 import { applyArk9Materials } from './materials';
@@ -63,10 +64,13 @@ const AIM_MAX_RANGE = 3100;
 // 默认视角：位于车体后方（左侧 2.6 m、高 3.6 m、后 11.5 m）—— 进入场景即从车后向前看
 const CAM_BEHIND_OFFSET = new THREE.Vector3(2.6, 3.6, -11.5);
 const CAM_TARGET_Y = 1.35;
-// v12：鼠标手势重排 —— 右键按住 = 4× 光学瞄具放大索敌（不改变炮管角度）；左键 / 中键按住拖动 = 绕车旋转视角；滚轮缩放
+// v13：鼠标手势 —— 右键按住 = 炮长镜（相机切到炮塔上方瞄准位，沿炮管直线前方放大视野，滚轮 2–12× 调倍率）；
+// 左键 / 中键按住拖动 = 绕车旋转视角；未开镜时滚轮 = 轨道拉近/推远
 const BASE_FOV = 42;
-const SCOPE_ZOOM = 4;
-const SCOPE_FOV = (Math.atan(Math.tan(((BASE_FOV * Math.PI) / 180) / 2) / SCOPE_ZOOM) * 360) / Math.PI; // ≈ 10.98°
+const SCOPE_ZOOMS = [2, 3, 4, 6, 8, 10, 12] as const;
+const SCOPE_ZOOM_DEFAULT = 4;
+const SCOPE_ZOOM_MIN = 2;
+const SCOPE_ZOOM_MAX = 12;
 const BOOST_KMH = 50;
 
 const loadFill = $('load-fill');
@@ -106,14 +110,16 @@ interface QualitySettings {
   heat: boolean;
   fxDensity: number; // 0.25–1.5
   anisotropy: 1 | 2 | 4 | 8 | 16; // 贴图各向异性过滤（PBR 贴图采样质量）
+  /** v13：LOD 细节层级（远距友军/敌军坦克、步兵自动切换低模；玩家车恒为 L0 原模） */
+  lod: boolean;
 }
 const QUALITY_STORAGE_KEY = 'ark9_quality_v3';
 const nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
 const QUALITY_PRESETS: Record<Exclude<QualityPresetName, 'custom'>, QualitySettings> = {
-  low: { preset: 'low', dpr: 0.75, shadows: 0, shadowFilter: 'pcf', lighting: 0, volFog: 0, aa: 0, bloom: false, heat: false, fxDensity: 0.5, anisotropy: 2 },
-  medium: { preset: 'medium', dpr: 1.0, shadows: 1024, shadowFilter: 'pcf', lighting: 1, volFog: 1, aa: 1, bloom: true, heat: true, fxDensity: 0.75, anisotropy: 4 },
-  high: { preset: 'high', dpr: Math.min(nativeDpr, 1.5), shadows: 2048, shadowFilter: 'soft', lighting: 2, volFog: 2, aa: 1, bloom: true, heat: true, fxDensity: 1.0, anisotropy: 8 },
-  ultra: { preset: 'ultra', dpr: 2.0, shadows: 4096, shadowFilter: 'soft', lighting: 2, volFog: 2, aa: 3, bloom: true, heat: true, fxDensity: 1.5, anisotropy: 16 },
+  low: { preset: 'low', dpr: 0.75, shadows: 0, shadowFilter: 'pcf', lighting: 0, volFog: 0, aa: 0, bloom: false, heat: false, fxDensity: 0.5, anisotropy: 2, lod: true },
+  medium: { preset: 'medium', dpr: 1.0, shadows: 1024, shadowFilter: 'pcf', lighting: 1, volFog: 1, aa: 1, bloom: true, heat: true, fxDensity: 0.75, anisotropy: 4, lod: true },
+  high: { preset: 'high', dpr: Math.min(nativeDpr, 1.5), shadows: 2048, shadowFilter: 'soft', lighting: 2, volFog: 2, aa: 1, bloom: true, heat: true, fxDensity: 1.0, anisotropy: 8, lod: true },
+  ultra: { preset: 'ultra', dpr: 2.0, shadows: 4096, shadowFilter: 'soft', lighting: 2, volFog: 2, aa: 3, bloom: true, heat: true, fxDensity: 1.5, anisotropy: 16, lod: false },
 };
 const SHADOW_VALUES: ShadowQuality[] = [0, 1024, 2048, 4096];
 const SHADOW_FILTER_VALUES: ShadowFilterName[] = ['pcf', 'soft', 'vsm'];
@@ -153,6 +159,7 @@ function sanitizeQuality(raw: unknown): QualitySettings {
     heat: typeof r.heat === 'boolean' ? r.heat : base.heat,
     fxDensity,
     anisotropy: aniso,
+    lod: typeof r.lod === 'boolean' ? r.lod : base.lod,
   };
 }
 function loadQuality(): QualitySettings {
@@ -730,11 +737,13 @@ function updateQualityPanel(): void {
   $('q-fx-val').textContent = `${quality.fxDensity.toFixed(2)}×`;
   $<HTMLInputElement>('q-bloom').checked = quality.bloom;
   $<HTMLInputElement>('q-heat').checked = quality.heat;
+  const qLodEl = $<HTMLInputElement>('q-lod');
+  if (qLodEl) qLodEl.checked = quality.lod;
   const effShadow = quality.shadows > 0 ? `${quality.shadows} · ${{ pcf: 'PCF', soft: 'PCF柔化', vsm: 'VSM' }[quality.shadowFilter]}` : '关闭';
   const lightLabel = ['基础', '标准 IBL', '电影级'][quality.lighting];
   const volLabel = ['关闭', '高度雾', '高度雾 + 太阳散射'][quality.volFog];
   const aaLabels = ['关闭', 'FXAA', 'MSAA 4×', 'MSAA 4× + FXAA'];
-  $('q-status').textContent = `当前：${QUALITY_LABEL[quality.preset]} · 渲染 ${curDpr.toFixed(2)}×（${rw}×${rh}）· 阴影 ${effShadow} · 光照 ${lightLabel} · 体积雾 ${volLabel} · 抗锯齿 ${aaLabels[quality.aa]} · 贴图过滤 ${effAniso}×（GPU 上限 ${MAX_ANISO}×）· 泛光 ${quality.bloom ? '开' : '关'} · 热浪 ${quality.heat ? '开' : '关'} · 粒子 ${quality.fxDensity.toFixed(2)}× ｜ 全部手动设定，不会自动降低画质`;
+  $('q-status').textContent = `当前：${QUALITY_LABEL[quality.preset]} · 渲染 ${curDpr.toFixed(2)}×（${rw}×${rh}）· 阴影 ${effShadow} · 光照 ${lightLabel} · 体积雾 ${volLabel} · 抗锯齿 ${aaLabels[quality.aa]} · 贴图过滤 ${effAniso}×（GPU 上限 ${MAX_ANISO}×）· LOD ${quality.lod ? '开' : '关'} · 泛光 ${quality.bloom ? '开' : '关'} · 热浪 ${quality.heat ? '开' : '关'} · 粒子 ${quality.fxDensity.toFixed(2)}× ｜ 全部手动设定，不会自动降低画质`;
   $('quality-chip-text').textContent = `画质 · ${QUALITY_LABEL[quality.preset]}`;
   $('quality-chip').classList.toggle('custom', quality.preset === 'custom');
   const lbl = $('lbl-quality');
@@ -757,8 +766,17 @@ function setQuality(next: QualitySettings, persist = true): void {
   applyLighting(quality.lighting);
   applyVolumetric(quality.volFog);
   applyAntiAliasing(quality.aa);
+  applyLodSetting(quality.lod);
   if (persist) persistQuality();
   updateQualityPanel();
+}
+
+/** v13：LOD 总开关（画质菜单手动；关闭时全部单位强制回到 L0 原模） */
+function applyLodSetting(on: boolean): void {
+  try {
+    if (soldiers) soldiers.lodEnabled = on;
+    enemyTanks?.setLodEnabled(on);
+  } catch { /* 启动早期单位尚未创建：创建后会按当前设置再应用 */ }
 }
 
 function patchQuality(patch: Partial<QualitySettings>): void {
@@ -811,6 +829,8 @@ const qBloomEl = $<HTMLInputElement>('q-bloom');
 qBloomEl.addEventListener('change', () => { patchQuality({ bloom: qBloomEl.checked }); qBloomEl.blur(); });
 const qHeatEl = $<HTMLInputElement>('q-heat');
 qHeatEl.addEventListener('change', () => { patchQuality({ heat: qHeatEl.checked }); qHeatEl.blur(); });
+const qLodCheck = $<HTMLInputElement>('q-lod');
+qLodCheck?.addEventListener('change', () => { patchQuality({ lod: qLodCheck.checked }); qLodCheck.blur(); });
 $('q-reset').addEventListener('click', (e) => { (e.currentTarget as HTMLElement).blur(); selectQualityPreset('high'); });
 $('q-apply-close').addEventListener('click', () => toggleQualityPanel(false));
 $('quality-close').addEventListener('click', () => toggleQualityPanel(false));
@@ -826,6 +846,8 @@ let drones: DroneSquad | null = null;
 let trackMarks: TrackMarks | null = null;
 let minimap: Minimap | null = null;
 let baseTankScene: THREE.Object3D | null = null;
+/** v13：坦克 LOD 模板（LOD1 中模 / LOD2 远模，boot 时由原始 GLB 场景一次性派生） */
+let tankLod: TankLodTemplate | null = null;
 
 // 启动即按已保存画质应用（此时场景尚无模型贴图；boot 加载完成后会再次强制刷新各向异性）
 setQuality(quality, false);
@@ -1236,8 +1258,10 @@ const aimReadout = $('aim-readout');
 const scopeOverlayEl = $('scope-overlay');
 const scopeReadoutEl = $('scope-readout');
 const scopeMagEl = $('scope-mag');
-let scopeHeld = false; // 右键按住 = 4× 光学瞄具
-let scopeK = 0; // 瞄具过渡系数 0…1（FOV 平滑）
+let scopeHeld = false; // 右键按住 = 炮长镜（炮管直线前方视野）
+let scopeK = 0; // 炮长镜过渡系数 0…1（相机位姿 + FOV 平滑）
+let scopeZoom = SCOPE_ZOOM_DEFAULT; // 目标倍率（滚轮调节，2–12×）
+let scopeActive = false; // 上一帧是否处于炮长镜 / 过渡中（决定 OrbitControls 是否接管相机）
 let hitCam: HitCam | null = null;
 let lastHitReport: HitReport | null = null;
 /** 最近一次主炮发射的炮口世界坐标与飞行中弹丸的末端方向（命中剖面用：入射起点 / 入射方向 / 弹着速度） */
@@ -1253,8 +1277,35 @@ function setScopeHeld(on: boolean): void {
   if (scopeHeld === on) return;
   scopeHeld = on;
   document.body.classList.toggle('scope-on', on);
-  if (scopeReadoutEl) scopeReadoutEl.textContent = on ? `×${SCOPE_ZOOM.toFixed(1)} 光学瞄具 · 松开右键退出` : '';
-  if (on) showToast(`光学瞄具 ×${SCOPE_ZOOM.toFixed(1)} · 放大索敌（松开右键退出）`, 1400);
+  if (on) {
+    // 记录进入炮长镜前的轨道相机位姿（之后随车平移同步），松开右键时据此平滑回位
+    if (tank && !freeCamera) {
+      scopeOrbitPos.copy(camera.position);
+      scopeOrbitTarget.copy(controls.target);
+      scopeOrbitQuat.copy(camera.quaternion);
+    }
+    showToast(`炮长镜 ×${scopeZoom.toFixed(0)} · 沿炮管直线前方视野放大（滚轮 2–12× 调倍率 · 松开右键退出）`, 1700);
+  }
+  // 炮长镜期间禁用 OrbitControls（避免它按轨道模型改写相机位姿 / 拦截滚轮）
+  try { controls.enabled = !on; } catch { /* ignore */ }
+}
+
+/** 设置炮长镜倍率（2–12×，0.5 步进；倍率在镜内即时生效，平滑过渡） */
+function setScopeZoom(z: number): void {
+  if (!Number.isFinite(z)) return;
+  const nz = Math.max(SCOPE_ZOOM_MIN, Math.min(SCOPE_ZOOM_MAX, Math.round(z * 2) / 2));
+  if (nz === scopeZoom) return;
+  scopeZoom = nz;
+  scopeReadoutCache = '';
+}
+
+/** 滚轮在档位表 2/3/4/6/8/10/12× 间步进 */
+function stepScopeZoom(dir: number): void {
+  let i = SCOPE_ZOOMS.findIndex((z) => z >= scopeZoom - 0.01);
+  if (i < 0) i = SCOPE_ZOOMS.length - 1;
+  if (dir > 0) i = Math.min(SCOPE_ZOOMS.length - 1, i + (SCOPE_ZOOMS[i] > scopeZoom + 0.01 ? 0 : 1));
+  else i = Math.max(0, i - (SCOPE_ZOOMS[i] < scopeZoom - 0.01 ? 0 : 1));
+  setScopeZoom(SCOPE_ZOOMS[i]);
 }
 
 /** 填充命中剖面面板并通知 HitCam 渲染（独立小画布） */
@@ -1400,7 +1451,7 @@ function updateHud(): void {
   speedRowEl?.classList.toggle('boost', tank.boost);
   const scopeEl = $('val-scope');
   if (scopeEl) {
-    scopeEl.textContent = scopeHeld ? `×${SCOPE_ZOOM.toFixed(1)} 瞄具放大` : '×1.0 环视';
+    scopeEl.textContent = scopeHeld ? `×${scopeZoom.toFixed(0)} 炮长镜` : '×1.0 环视';
     setClass(scopeEl, scopeHeld ? 'warn' : 'none');
   }
   const allyEl = $('val-ally');
@@ -2017,7 +2068,16 @@ let primaryTouchId = -1;
 let touchUsed = false;
 
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-canvas.addEventListener('wheel', () => { aimDirty = true; }, { passive: true });
+// v13：炮长镜内滚轮 = 调倍率（2/3/4/6/8/10/12×）；未开镜时滚轮 = OrbitControls 轨道缩放
+canvas.addEventListener('wheel', (e) => {
+  if (scopeHeld) {
+    e.preventDefault();
+    e.stopPropagation();
+    stepScopeZoom(e.deltaY < 0 ? 1 : -1);
+    return;
+  }
+  aimDirty = true;
+}, { passive: false });
 canvas.addEventListener('pointermove', (e) => {
   if (e.pointerType === 'touch') {
     touchUsed = true;
@@ -2064,12 +2124,13 @@ canvas.addEventListener('pointerdown', (e) => {
     }
     return;
   }
-  viewDragging = e.button === 0 || e.button === 1;
   if (e.button === 2) {
-    // v12：右键按住 = 4× 光学瞄具放大索敌（不旋转视角、不锁炮管）
+    // v13：右键按住 = 炮长镜（相机切到炮塔顶瞄准位，沿炮管直线前方放大视野；滚轮 2–12× 调倍率；不改变炮管角度）
     setScopeHeld(true);
     return;
   }
+  // 炮长镜 / 过渡期间不进入「拖动旋转视角」状态（OrbitControls 已禁用，炮管保持镜前指向）
+  viewDragging = (e.button === 0 || e.button === 1) && !(scopeHeld || scopeActive);
   if (viewDragging) {
     reticleEl.classList.add('locked');
     aimReadout.classList.add('locked');
@@ -2196,10 +2257,6 @@ function updateReticleDom(): void {
     const tf = `translate3d(${retX}px, ${retY}px, 0)`;
     reticleEl.style.transform = tf;
     aimReadout.style.transform = tf;
-    if (scopeOverlayEl) {
-      scopeOverlayEl.style.setProperty('--sx', `${retX}px`);
-      scopeOverlayEl.style.setProperty('--sy', `${retY}px`);
-    }
   }
   if (viewDragging !== retLocked) {
     retLocked = viewDragging;
@@ -2225,7 +2282,7 @@ function updateReticleDom(): void {
       if (lastAimInfo.clamped) tail += ' · 限位';
       // v12：可命中判定（落点与目标提前量位置误差在容差内）→ 尾缀 + 准心变红
       if (canHitKind) tail = ` · 可命中 ${canHitWho}`;
-      if (scopeHeld) tail += ' · 瞄具';
+      if (scopeHeld) tail += ` · 炮长镜 ×${scopeZoom.toFixed(0)}`;
       text = `炮塔 ${yawDeg >= 0 ? '+' : ''}${yawDeg.toFixed(0)}° · 仰角 ${elevDeg >= 0 ? '+' : ''}${elevDeg.toFixed(1)}°${tail}`;
     }
     if (text !== retText) {
@@ -2254,7 +2311,8 @@ function applyRideVibration(): number {
   if (v < 0.012) return zero();
   // 震动相位用墙钟时间（不依赖模拟步进）：模拟冻结时行驶中的车体抖动仍持续，也便于探针跨帧采样
   const t = performance.now() / 1000;
-  const amp = 0.004 + 0.05 * v * v + 0.008 * v;
+  // 炮长镜内相机固定在炮塔上，震动幅度衰减为 30%（保持可用性，仍可感知车速）
+  const amp = (0.004 + 0.05 * v * v + 0.008 * v) * (1 - 0.7 * scopeK);
   const ox = (Math.sin(t * 46.0) * 0.55 + Math.sin(t * 71.3 + 1.1) * 0.3) * amp;
   const oy = (Math.sin(t * 53.0 + 0.4) * 0.85 + Math.sin(t * 89.7 + 2.0) * 0.4) * amp;
   const oz = Math.sin(t * 47.5 + 2.1) * amp * 0.35;
@@ -2272,51 +2330,103 @@ function applyRideVibration(): number {
 }
 
 let scopeReadoutCache = '';
-// ---- v12 瞄具「以准星为放大中心」：用投影视口偏移 setViewOffset 做光学变焦，相机位置/朝向完全不动 ----
-// 把 4× 放大后的画面视为「42° 基础视场的全幅图（W·z × H·z）」上的一个 W×H 裁剪窗口。Three.js 的视口映射为：
-//   x' = z·x + (z−1) − 2·offX/W        y' = z·y − (z−1) + 2·offY/H      （x、y 为未放大时的 NDC，y 向上为正）
-// 令光标点 (nx, ny) 在放大后映射到自身：offX = W/2·(z−1)(nx+1)，offY = H/2·(z−1)(1−ny)。
-// 于是屏幕上任意点相对光标的偏移被精确放大 z 倍、光标下的世界方向保持不动 —— 4× 放大不会把鼠标准星下的目标甩出屏幕；
-// camera.fov 恒为 BASE_FOV，Raycaster.setFromCamera 走 projectionMatrixInverse 自动计入偏移（瞄准解算与未放大时完全一致）。
-let scopeViewKey = '';
-let scopeFovNow = BASE_FOV; // 有效垂直视场（×4 时 10.98°），供 HUD 读数与调试钩子使用
-/** 右键瞄具：有效 FOV 42° ↔ 10.98°（×4 光学放大，以光标为放大中心）指数趋近，约 0.25 s 完成 */
+// ---- v13 右键「炮长镜」：相机从车后轨道视角平滑移到炮塔顶部瞄准位，视线严格沿炮管当前世界指向（炮口轴线）----
+// 倍率 2–12×（默认 4×，滚轮在 2/3/4/6/8/10/12× 档位间切换）：FOV = 2·atan(tan(BASE_FOV/2) / zoom)，
+// 即只放大「炮管直线前方」的视野；开镜瞬间冻结鼠标瞄准输入（solveMouseAim），镜内炮管保持进入前的指向，松开右键平滑回轨道位姿。
+let scopeFovNow = BASE_FOV; // 当前有效垂直视场（未开镜 42°；4× 时 10.98°），供 HUD 读数与调试钩子
+let scopeZoomNow = 1; // 当前平滑后的倍率（1 → scopeZoom）
+const scopeOrbitPos = new THREE.Vector3(); // 进入炮长镜前的轨道相机位置（随车平移同步）
+const scopeOrbitTarget = new THREE.Vector3();
+const scopeOrbitQuat = new THREE.Quaternion();
+const scopeSightPos = new THREE.Vector3(); // 炮长镜位（炮塔顶部）
+const scopeSightQuat = new THREE.Quaternion();
+const scopeLookM = new THREE.Matrix4();
+const scopeDir = new THREE.Vector3();
+const scopeHoriz = new THREE.Vector3();
+const scopeTarget = new THREE.Vector3();
+const SCOPE_SIGHT_BACK = 1.15; // 炮长镜位：沿炮塔水平前向后退（m），≈ 炮塔顶面瞄准镜座
+const SCOPE_SIGHT_UP = 0.95; // 炮长镜位：炮塔回转中心上方（m）
+
+/** 炮长镜位姿：位置 = 炮塔中心 + 水平前向·(−SIGHT_BACK) + 上·SIGHT_UP；朝向 = 炮管当前世界指向（lookAt 炮口前方 1 km 处） */
+function computeGunSightPose(t: TankRig): void {
+  const muzzle = t.getMuzzle();
+  scopeDir.copy(muzzle.dir).normalize();
+  scopeHoriz.set(scopeDir.x, 0, scopeDir.z);
+  const hl = scopeHoriz.length();
+  if (hl > 1e-5) scopeHoriz.multiplyScalar(1 / hl);
+  else scopeHoriz.set(Math.sin(t.yaw), 0, Math.cos(t.yaw)); // 极端垂直时退化用车体前向
+  t.getTurretWorldPos(scopeSightPos);
+  scopeSightPos.addScaledVector(scopeHoriz, -SCOPE_SIGHT_BACK);
+  scopeSightPos.y += SCOPE_SIGHT_UP;
+  if (hasRelief()) {
+    const gy = groundAt(scopeSightPos.x, scopeSightPos.z);
+    if (scopeSightPos.y < gy + 0.5) scopeSightPos.y = gy + 0.5;
+  }
+  scopeTarget.copy(scopeSightPos).addScaledVector(scopeDir, 1000);
+  // Matrix4.lookAt(eye, target, up)：+Z 由 target 指向 eye，即相机 −Z 视线指向 target
+  scopeLookM.lookAt(scopeSightPos, scopeTarget, camera.up);
+  scopeSightQuat.setFromRotationMatrix(scopeLookM);
+}
+
+/** 炮长镜过渡（约 0.25 s）：相机位姿 slerp + FOV 平滑；退出时精确回位到 scopeOrbitPos / Target / Quat 并清空 viewOffset */
 function applyScopeFov(dt: number): void {
-  const want = scopeHeld && !freeCamera ? 1 : 0;
-  const k = 1 - Math.exp(-dt * 14);
+  const want = scopeHeld && !freeCamera && !!tank ? 1 : 0;
+  const k = 1 - Math.exp(-dt * 13);
   scopeK += (want - scopeK) * k;
   if (Math.abs(scopeK - want) < 0.0015) scopeK = want;
   const s = scopeK * scopeK * (3 - 2 * scopeK);
-  const z = 1 + (SCOPE_ZOOM - 1) * s; // 放大倍率 1 → 4（smoothed）
-  scopeFovNow = (Math.atan(Math.tan((BASE_FOV * Math.PI) / 360) / z) * 360) / Math.PI;
-  const W = Math.max(1, window.innerWidth), H = Math.max(1, window.innerHeight);
-  if (z > 1.0004) {
-    // 光标 NDC 钳在视口内（当前事件坐标可能略越界），裁剪窗口不出全幅边界
-    const nx = Math.max(-1, Math.min(1, pointerNdc.x)), ny = Math.max(-1, Math.min(1, pointerNdc.y));
-    const ox = W * 0.5 * (z - 1) * (nx + 1), oy = H * 0.5 * (z - 1) * (1 - ny);
-    const key = `${z.toFixed(4)}|${W}|${H}|${nx.toFixed(4)}|${ny.toFixed(4)}`;
-    if (key !== scopeViewKey) {
-      scopeViewKey = key;
-      camera.setViewOffset(W * z, H * z, ox, oy, W, H);
+  const active = want === 1 || scopeK > 0.0008;
+  controls.enabled = !active;
+  if (!active) {
+    if (scopeActive) {
+      scopeActive = false;
+      scopeZoomNow = 1;
+      scopeFovNow = BASE_FOV;
+      camera.clearViewOffset();
+      camera.position.copy(scopeOrbitPos);
+      camera.quaternion.copy(scopeOrbitQuat);
+      controls.target.copy(scopeOrbitTarget);
+      camera.fov = BASE_FOV;
+      camera.updateProjectionMatrix();
+      camera.updateMatrixWorld(true);
+      camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+      scopeReadoutCache = '';
+      if (scopeReadoutEl) scopeReadoutEl.textContent = '';
+      aimDirty = true;
     }
-  } else if (scopeViewKey !== '') {
-    scopeViewKey = '';
-    camera.clearViewOffset();
+    return;
   }
-  const fov = scopeFovNow;
-  const mag = z;
+  scopeActive = true;
+  scopeZoomNow = 1 + (scopeZoom - 1) * s;
+  scopeFovNow = (Math.atan(Math.tan((BASE_FOV * Math.PI) / 360) / scopeZoomNow) * 360) / Math.PI;
+  if (tank) {
+    computeGunSightPose(tank);
+    camera.position.lerpVectors(scopeOrbitPos, scopeSightPos, s);
+    camera.quaternion.copy(scopeOrbitQuat).slerp(scopeSightQuat, s);
+    camera.fov = scopeFovNow;
+    camera.clearViewOffset();
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld(true);
+    camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+  }
   if (scopeMagEl) {
-    const txt = `×${mag.toFixed(1)}`;
+    const txt = `×${scopeZoomNow.toFixed(1)}`;
     if (scopeMagEl.textContent !== txt) scopeMagEl.textContent = txt;
   }
-  // 读数始终跟随当前倍率（含松开右键后的回落过程，避免隐藏后文本停在中间值）
   if (scopeReadoutEl) {
-    const txt = `视场 ${fov.toFixed(1)}° · 放大 ×${mag.toFixed(2)} · 光标锁定 · 放大中心跟随准星`;
+    const txt = `炮长镜 · 炮管前向 · 视场 ${scopeFovNow.toFixed(1)}° · 放大 ×${scopeZoomNow.toFixed(1)} · 滚轮 2–12× 调倍率`;
     if (txt !== scopeReadoutCache) {
       scopeReadoutCache = txt;
       scopeReadoutEl.textContent = txt;
     }
   }
+}
+
+/** v13：炮长镜放大时的 LOD 距离增益（1–4×）：镜内倍率 2–12× → 增益 1.0–4.0，远处目标在镜内保持更高档位模型；未开镜 = 1 */
+function lodZoomBoost(): number {
+  if (!scopeActive || scopeK < 0.05) return 1;
+  const g = Math.min(4, Math.max(1, scopeZoomNow * 0.5));
+  return 1 + (g - 1) * scopeK;
 }
 
 let canHitAcc = 1;
@@ -2413,7 +2523,9 @@ function frame(): void {
 // 落点指示器按实际炮口位姿实时显示弹着点；拖动旋转视角时冻结瞄准，不改变炮口指向
     if (!aimOverride) {
       aimAccum += rawDt;
-      if (pointerInside && !viewDragging) {
+      // v13：炮长镜期间冻结鼠标瞄准解算 —— 镜内炮管保持进入镜前的指向（「按住右键时炮管角度不变化」），松开右键后按当前光标位置立即重解
+      const scopeFreeze = scopeHeld || scopeActive;
+      if (pointerInside && !viewDragging && !scopeFreeze) {
         // 鼠标移动/滚轮时立即重解；静止时降到 30 Hz（原每帧 60–240 Hz 全量二分）
         if (aimDirty || aimAccum >= 1 / 30) {
           aimDirty = false;
@@ -2428,7 +2540,7 @@ function frame(): void {
             elevDeg: (solved.elev * 180) / Math.PI,
           };
         }
-      } else if (!tank.mouseAimEnabled) {
+      } else if (!tank.mouseAimEnabled && !scopeFreeze) {
         // 尚未移动鼠标：默认瞄准正前方 480 m 地面（v12：地图 ×5 后远距离演示弹道）
         const fx = Math.sin(tank.yaw + tank.turretYawAngle);
         const fz = Math.cos(tank.yaw + tank.turretYawAngle);
@@ -2472,6 +2584,9 @@ function frame(): void {
       // 步兵传入 camera 以启用视锥显隐（画外步兵跳过骨骼动画与持枪姿态更新，AI 照常推进）
       const wSteps = Math.min(steps, 2);
       const wdt = dtSim / wSteps;
+      // v13：炮长镜放大中把 LOD 距离增益同步给友军 / 敌坦（镜内远处目标保持更高精度模型）
+      const lodBoost = lodZoomBoost();
+      if (enemyTanks) enemyTanks.lodZoom = lodBoost;
       // v11：敌坦对空射击的射手列表（仅当有无人机升空时构建）
       let aaShooters: Array<{ id: number; x: number; y: number; z: number }> | null = null;
       if (drones && enemyTanks && drones.podsFree() < drones.podCount()) {
@@ -2483,7 +2598,7 @@ function frame(): void {
         if (soldiers) soldiers.update(wdt, tank, camera);
         if (enemyTanks) enemyTanks.update(wdt, tank, camera.position);
         // v12：友军装甲群（10 辆楔形队形集团冲锋 + 独立索敌开火）
-        if (friendlyTanks) friendlyTanks.update(wdt, tank, camera.position);
+        if (friendlyTanks) friendlyTanks.update(wdt, tank, camera.position, quality.lod, lodBoost);
         if (aps && enemyTanks) {
           const got = aps.update(wdt, enemyTanks.getThreats());
           if (got) {
@@ -2504,11 +2619,17 @@ function frame(): void {
     // v11：小地图 / 战术态势屏（20 Hz 内部节流；模拟冻结时按真实帧间隔推进，便于截图）
     updateMinimap(simFrozen ? Math.min(0.05, rawDt) : dtSim);
 
-    // 跟随：相机与轨道目标随车体平移（保持用户视角方向/距离）
+    // 跟随：相机与轨道目标随车体平移（保持用户视角方向/距离）；炮长镜期间改为平移「进入镜前」保存的轨道位姿，
+    // 退出时相机精确回到随车平移后的轨道位，不会跳回旧位置
     tmpVec.copy(tank.root.position).sub(prevTankPos);
     if (!freeCamera && tmpVec.lengthSq() > 1e-10) {
-      camera.position.add(tmpVec);
-      controls.target.add(tmpVec);
+      if (scopeHeld || scopeActive) {
+        scopeOrbitPos.add(tmpVec);
+        scopeOrbitTarget.add(tmpVec);
+      } else {
+        camera.position.add(tmpVec);
+        controls.target.add(tmpVec);
+      }
     }
     prevTankPos.copy(tank.root.position);
     // 阴影与灯光焦点跟随（v11：按光源空间纹素对齐，消除阴影边缘移动闪烁）
@@ -2552,14 +2673,14 @@ function frame(): void {
     }
   }
 
-  if (!freeCamera) {
+  if (!freeCamera && !scopeHeld && !scopeActive) {
     controls.update();
     clampCameraAboveTerrain();
   }
-  // v12：行驶震动（相机多频正弦位移 + 微滚转；UI 抖动由 :root --ui-shake 驱动 CSS 动画）
-  applyRideVibration();
-  // v12：右键 4× 光学瞄具（FOV 平滑）
+  // v13：右键炮长镜（相机从轨道位姿 → 炮塔顶部瞄准位，视线沿炮管直线前方；FOV 随倍率 2–12× 平滑）
   applyScopeFov(dt);
+  // v12：行驶震动（相机多频正弦位移 + 微滚转；UI 抖动由 :root --ui-shake 驱动 CSS 动画。炮长镜内振幅衰减 70%）
+  applyRideVibration();
 
   // 特效更新 + 相机震动
   const fxShake = effects.update(dtSim * fxTimeScale);
@@ -2610,8 +2731,16 @@ function frame(): void {
     tmpVec.copy(sunOffset).normalize();
     volPass.sync(camera, tmpVec, volSunColor, volFogColor, currentVol);
   }
+  // v13-② 渲染管线快路径：当体积雾 / 泛光 / 热浪 / FXAA 全部关闭且多重采样 = 0 时，后期链只剩 RenderPass + OutputPass 两次全屏 RT 往返。
+  // 此时直接渲染到默认帧缓冲：three 在 renderTarget=null 时按 renderer.toneMapping(ACESFilmic) + outputColorSpace(sRGB) 输出，与 OutputPass 等价，
+  // 省去 2 次全屏 blit + RT 切换（低配画质档收益最明显）；只要任一后期效果开启则仍走 EffectComposer 完整链路。
   renderer.info.reset();
-  composer.render();
+  if (!volPass.enabled && !bloom.enabled && !heatPass.enabled && !fxaaPass.enabled && composerMsaa === 0) {
+    renderer.setRenderTarget(null);
+    renderer.render(scene, camera);
+  } else {
+    composer.render();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2643,6 +2772,14 @@ async function boot(): Promise<void> {
     (window as any).__ARK9_STATS__ = stats;
     // 在玩家炮塔绑定（TankRig 会重挂 ARK9_ROOT/履带节点）之前克隆一份完整车体作为敌坦模板
     baseTankScene = gltf.scene.clone(true);
+    // v13：在 TankRig 改写层级之前，从原始 GLB 场景一次性派生 LOD1 中模 / LOD2 远模模板（全部友军/敌军共用）
+    try {
+      tankLod = buildTankLodTemplate(gltf.scene);
+      (window as any).__ARK9_LOD_STATS__ = tankLod.stats;
+    } catch (err) {
+      console.warn('[ARK9] 坦克 LOD 模板构建失败，将只用 L0：', err);
+      tankLod = null;
+    }
     // v12：命中三维剖面（独立小 WebGLRenderer，克隆玩家车体模板 + 内部模块 + 剖切平面）
     hitCam = new HitCam($<HTMLCanvasElement>('hitcam-canvas'), baseTankScene);
     $('hitcam-close').addEventListener('click', () => hideHitcam());
@@ -2693,6 +2830,14 @@ async function boot(): Promise<void> {
     setLoad(82, '加载写实敌军步兵（Mixamo 高模 ×9 · 6 段动作剪辑）…');
     const soldierUrl = `${baseUrl}models/enemy_soldier.glb`.replace(/([^:]\/)\/+/g, '$1');
     const soldierGltf = await loader.loadAsync(soldierUrl);
+    // v13：步兵 LOD1 低模（Blender 减面 8,500 三角形、无动画、同骨架；加载失败则保持仅 LOD0）
+    let soldierLodGltf: GLTF | null = null;
+    try {
+      const lodUrl = `${baseUrl}models/enemy_soldier_lod1.glb`.replace(/([^:]\/)\/+/g, '$1');
+      soldierLodGltf = await loader.loadAsync(lodUrl);
+    } catch (err) {
+      console.warn('[ARK9] 步兵 LOD1 低模加载失败，将只用高模：', err);
+    }
 
     setLoad(88, '加载沙漠关卡「赤漠棱镜」：Blender 素材 + PBR 贴图 + 沙暴幕…');
     try {
@@ -2721,14 +2866,16 @@ async function boot(): Promise<void> {
     setLoad(92, '部署敌军：三三制步兵 ×9 / 敌坦 ×6 / 友军集群 ×10 / 主动防御系统…');
     enemyTanks = new EnemyTanks(scene, baseTankScene!, effects, {
       onPlayerDamage: (dmg, from, impact) => damagePlayer(dmg, from, impact),
-    });
+    }, tankLod);
     enemyTanks.deploy(tank.pos, tank.yaw);
     // v12：友军装甲群 —— 10 辆 ARK-9 青白涂装，楔形队形朝敌坦群质心集团冲锋（独立索敌 + 本地火控开火）
-    friendlyTanks = new FriendlyTanks(scene, baseTankScene!, effects, enemyTanks, {});
+    friendlyTanks = new FriendlyTanks(scene, baseTankScene!, effects, enemyTanks, {}, tankLod);
     friendlyTanks.deploy(tank.pos, tank.yaw);
     soldiers = new EnemySoldiers(scene, soldierGltf, effects, {
       onPlayerDamage: (dmg) => damagePlayer(dmg, tank!.root.position),
     });
+    if (soldierLodGltf) soldiers.setLodModel(soldierLodGltf);
+    soldiers.lodEnabled = quality.lod;
     soldiers.spawnWave(tank.pos, tank.yaw);
     // v11：主动防御（真实拦截弹 + 联动炮塔两侧发射器 + 来袭弹越近雷达越快）
     aps = new ApsSystem(effects, enemyTanks, () => tank!.root.position, tank, scene);
@@ -2873,6 +3020,25 @@ async function boot(): Promise<void> {
       // ---- v12 调试/验收接口 ----
       friendly: () => friendlyTanks?.debug() ?? null,
       friendlyApi: () => friendlyTanks,
+      // ---- v13 调试：LOD 状态（模板统计 / 友军与敌坦各车当前档位 / 步兵低模与高模数） ----
+      lod: () => {
+        const f = friendlyTanks?.lodDebug() ?? null;
+        const e = enemyTanks?.lodDebug() ?? null;
+        const sol = soldiers && tank ? soldiers.debug(tank.root.position) : null;
+        return {
+          enabled: quality.lod,
+          template: tankLod?.stats ?? null,
+          player: tank?.lodDebug() ?? null,
+          friendly: f,
+          enemies: e,
+          soldiers: sol ? { low: sol.lodLow, high: sol.lodHigh, lowTris: soldiers?.lod1Tris ?? 0 } : null,
+          tris: {
+            friendly: f?.tris ?? 0,
+            enemies: e?.tris ?? 0,
+            player: tank ? tank.lodDebug().tris[0] : 0,
+          },
+        };
+      },
       /** 命中三维剖面：当前状态（active / age / 最近报告） */
       hitcam: () => hitCam?.debug() ?? null,
       hitReport: () => lastHitReport,
@@ -2883,11 +3049,21 @@ async function boot(): Promise<void> {
         return rep;
       },
       hideHitcam: () => hideHitcam(),
-      /** 程序化按住/松开右键（瞄具） */
+      // v13：程序化按住/松开右键（炮长镜）
       setScope: (on: boolean) => {
         setScopeHeld(!!on);
         scopeK = on ? 1 : 0;
         applyScopeFov(1e-4);
+      },
+      /** v13：设置炮长镜倍率（2–12×，0.5 步进） */
+      setScopeZoom: (z: number) => {
+        setScopeZoom(z);
+        return scopeZoom;
+      },
+      /** v13：滚轮步进倍率（+1 上档 / −1 下档） */
+      stepScopeZoom: (dir: number) => {
+        stepScopeZoom(dir > 0 ? 1 : -1);
+        return scopeZoom;
       },
       setHover: (x: number, y: number) => {
         pointerInside = true;
@@ -2900,7 +3076,32 @@ async function boot(): Promise<void> {
       },
       canHit: () => ({ kind: canHitKind, who: canHitWho }),
       uiShake: () => ({ css: uiShakeEl.style.getPropertyValue('--ui-shake'), applied: uiShakeApplied }),
-      scope: () => ({ held: scopeHeld, k: Number(scopeK.toFixed(3)), fov: Number(scopeFovNow.toFixed(2)), baseFov: BASE_FOV, scopeFov: Number(SCOPE_FOV.toFixed(2)), zoom: SCOPE_ZOOM, viewOffset: camera.view ? { fullW: Math.round(camera.view.fullWidth), fullH: Math.round(camera.view.fullHeight), x: Math.round(camera.view.offsetX), y: Math.round(camera.view.offsetY) } : null, bodyClass: document.body.classList.contains('scope-on') }),
+      scope: () => {
+        const md = tank ? tank.getMuzzle().dir : { x: 0, y: 0, z: 0 };
+        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+        // alignDeg：相机视线与炮管世界指向的夹角（炮长镜完全进入时应 ≈ 0°）
+        const dot = Math.max(-1, Math.min(1, fwd.x * md.x + fwd.y * md.y + fwd.z * md.z));
+        return {
+          mode: 'gunner-forward',
+          held: scopeHeld,
+          active: scopeActive,
+          k: Number(scopeK.toFixed(3)),
+          fov: Number(scopeFovNow.toFixed(2)),
+          baseFov: BASE_FOV,
+          zoom: Number(scopeZoomNow.toFixed(2)),
+          zoomTarget: scopeZoom,
+          zoomLevels: [...SCOPE_ZOOMS],
+          minZoom: SCOPE_ZOOM_MIN,
+          maxZoom: SCOPE_ZOOM_MAX,
+          zoomFor: (z: number) => Number(((Math.atan(Math.tan((BASE_FOV * Math.PI) / 360) / z) * 360) / Math.PI).toFixed(2)),
+          alignDeg: Number(((Math.acos(dot) * 180) / Math.PI).toFixed(3)),
+          camPos: [Number(camera.position.x.toFixed(3)), Number(camera.position.y.toFixed(3)), Number(camera.position.z.toFixed(3))],
+          turretPos: tank ? (() => { const v = new THREE.Vector3(); tank.getTurretWorldPos(v); return [Number(v.x.toFixed(3)), Number(v.y.toFixed(3)), Number(v.z.toFixed(3))]; })() : null,
+          sightPos: [Number(scopeSightPos.x.toFixed(3)), Number(scopeSightPos.y.toFixed(3)), Number(scopeSightPos.z.toFixed(3))],
+          viewOffset: camera.view ? { x: camera.view.offsetX, y: camera.view.offsetY } : null,
+          bodyClass: document.body.classList.contains('scope-on'),
+        };
+      },
       aps: () => aps?.debugState() ?? null,
       forceEnemyFire: () => enemyTanks?.forceFire(),
       // 验收探针用：在 freezeSim(true) 状态下以固定步长确定性推进战斗模拟（车体/步兵/敌坦/APS/无人机/武器/履带），不触发渲染
@@ -2921,10 +3122,12 @@ async function boot(): Promise<void> {
             aaShooters = [];
             for (const t of tl) if (t.state !== 'dead') aaShooters.push({ id: t.id, x: t.pos[0], y: t.pos[1], z: t.pos[2] });
           }
+          const lodBoostSim = lodZoomBoost();
+          if (enemyTanks) enemyTanks.lodZoom = lodBoostSim;
           for (let s = 0; s < wSteps; s++) {
             if (soldiers) soldiers.update(wdt, tank, camera);
             if (enemyTanks) enemyTanks.update(wdt, tank, camera.position);
-            if (friendlyTanks) friendlyTanks.update(wdt, tank, camera.position);
+            if (friendlyTanks) friendlyTanks.update(wdt, tank, camera.position, quality.lod, lodBoostSim);
             if (aps && enemyTanks) {
               if (aps.update(wdt, enemyTanks.getThreats())) showToast('主动防御 APS · 拦截成功', 1200);
             }

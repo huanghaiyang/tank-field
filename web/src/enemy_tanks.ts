@@ -5,6 +5,7 @@ import type { Effects } from './effects';
 import type { FireSolution, Vec3 } from './api';
 import { groundAt } from './terrain';
 import { analyzeHit, intersectTank, ZONE_TEST_LOCAL, ARMOR_ZONES, type HitReport, type HitZoneId } from './armor';
+import type { TankLodTemplate } from './tank_lod';
 
 /** 敌军坦克：克隆 ARK-9 车体 + 赤红暗色涂装 + 复杂 AI 状态机（advance / hold / flank / evade / suppressed / dead）。 */
 
@@ -227,12 +228,23 @@ export class EnemyTanks {
   private tmpC = new THREE.Vector3();
   /** 敌坦是否投射 / 接收阴影（画质「光照」档 ≥ 2 时开启；后生成的坦克沿用该设定） */
   unitShadows = false;
+  /** v13：LOD 模板（LOD1 中模 / LOD2 远模）与 LOD 开关（画质菜单手动控制） */
+  private lodTemplate: TankLodTemplate | null;
+  private lodEnabled = true;
+  /** v13：炮长镜放大中由主循环写入的 LOD 距离增益（1–4），把远处敌坦有效距离拉近以在镜内保持 LOD1/更高精度 */
+  lodZoom = 1;
 
-  constructor(scene: THREE.Scene, sourceTank: THREE.Object3D, effects: Effects, callbacks: EnemyTanksCallbacks) {
+  constructor(scene: THREE.Scene, sourceTank: THREE.Object3D, effects: Effects, callbacks: EnemyTanksCallbacks, lodTemplate: TankLodTemplate | null = null) {
     this.scene = scene;
     this.source = sourceTank;
     this.effects = effects;
     this.callbacks = callbacks;
+    this.lodTemplate = lodTemplate;
+  }
+
+  setLodEnabled(on: boolean): void {
+    this.lodEnabled = on;
+    if (!on) for (const t of this.tanks) t.rig.setLod(0);
   }
 
   private rnd(): number {
@@ -295,7 +307,8 @@ export class EnemyTanks {
       if (o.name) nodes.set(o.name, o);
     });
     // 敌方 LOD：静态合并为每材质 1 网格（~1000+ draw call → ~20），仅炮塔/火炮/后坐保留运动
-    const rig = new TankRig(nodes, { simple: true });
+    // v13：同时挂载 LOD1 中模 / LOD2 远模（远距离自动切换），材质映射为敌方赤红涂装
+    const rig = new TankRig(nodes, { simple: true, lod: this.lodTemplate, mapLodMaterial: (m) => this.enemyMaterial(m) });
     rig.pos.copy(pos);
     rig.yaw = Math.atan2(this.playerPos.x - pos.x, this.playerPos.z - pos.z) + (this.rnd() - 0.5) * 0.2;
     rig.root.position.copy(rig.pos);
@@ -888,6 +901,8 @@ export class EnemyTanks {
 
       // 开火判定（先同步一次世界矩阵，getMuzzle 直接读缓存矩阵）
       t.rig.syncWorld();
+      // v13 LOD：按相机距离切档（430–620 m 出生即为 LOD2 远模，逼近到 320 m / 100 m 依次升档）
+      t.rig.updateLod(cameraPos, this.lodEnabled, this.lodZoom);
       this.fireWithCheck(t, playerVel);
       void cameraPos;
     }
@@ -911,19 +926,22 @@ export class EnemyTanks {
     }
   }
 
-  /** v11 光影：统一开关全部敌坦网格的阴影投射 / 接收（敌方 LOD 已按材质合并，约 20 网格/辆，开销可控） */
+  /** v11 光影：统一开关全部敌坦网格的阴影投射 / 接收（v13：只作用于 L0 网格，LOD1/2 永不进阴影通道） */
   setUnitShadows(on: boolean): void {
     this.unitShadows = on;
+    for (const t of this.tanks) t.rig.setLodShadows(on);
+  }
+
+  /** v13：敌坦 LOD 状态统计（探针 / 调试面板） */
+  lodDebug(): { levels: number[]; tris: number } {
+    const levels: number[] = [];
+    let tris = 0;
     for (const t of this.tanks) {
-      t.rig.root.traverse((o) => {
-        const mesh = o as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        const mat = mesh.material as THREE.Material | THREE.Material[] | null;
-        if (Array.isArray(mat) ? mat.some((m) => m && m.transparent) : !!mat && mat.transparent) return;
-        mesh.castShadow = on;
-        mesh.receiveShadow = on;
-      });
+      const d = t.rig.lodDebug();
+      levels.push(d.level);
+      tris += d.tris[d.level];
     }
+    return { levels, tris: Math.round(tris) };
   }
 
   /** 鼠标指向拾取：存活敌坦的瞄准包围球（地面中心 x,z、球心高度 y、半径 r）与当前速度（供弹道提前量） */

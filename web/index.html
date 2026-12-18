@@ -5,7 +5,34 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="description" content="ARK-9 棱镜科幻主战坦克可动模型预览：Vite + Three.js 纯前端单机（无后端）" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <title>ARK-9「棱镜」· 战术指挥预览 v12</title>
+    <title>ARK-9「棱镜」· 战术指挥预览 v13</title>
+    <style id="critical-css">
+      /* v13-③ 首屏关键样式内联：随 HTML 首包到达立即绘制深色底 + 载入面板（不依赖外部 CSS/JS 的加载与解析），杜绝白屏/无样式闪烁 */
+      :root{--ink:#04090e;--line:rgba(96,196,228,.22);--cyan:#5fe0ff;--cyan-deep:#1d8fb8;--dim:#82a6b6;--text:#d8eff8;
+        --mono:'JetBrains Mono','Cascadia Code','SFMono-Regular',Consolas,'Liberation Mono',monospace;
+        --sans:'Bahnschrift','DIN Alternate','Segoe UI','PingFang SC','Microsoft YaHei','Noto Sans SC',sans-serif;
+        --cut:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px);}
+      *{box-sizing:border-box}
+      html,body{margin:0;height:100%;overflow:hidden;background:#04090e;color:#d8eff8;font-family:var(--sans);font-size:13px;line-height:1.45;
+        -webkit-font-smoothing:antialiased;user-select:none;-webkit-user-select:none;touch-action:none;overscroll-behavior:none}
+      body{cursor:none}
+      #scene{position:fixed;inset:0;width:100%;height:100%;display:block;background:#04090e}
+      #loading{position:fixed;inset:0;z-index:90;display:flex;align-items:center;justify-content:center;
+        background:radial-gradient(ellipse at 50% 42%,rgba(28,84,112,.42),transparent 62%),
+          repeating-linear-gradient(0deg,rgba(95,224,255,.035) 0 1px,transparent 1px 4px),#03080c;transition:opacity .6s ease}
+      #loading.done{opacity:0;pointer-events:none}
+      .load-box{width:min(520px,86vw);padding:28px 30px 26px;position:relative;
+        background:linear-gradient(160deg,rgba(10,30,42,.92),rgba(4,12,18,.94));border:1px solid var(--line);clip-path:var(--cut);
+        box-shadow:inset 0 0 0 1px rgba(95,224,255,.06),0 30px 80px rgba(0,0,0,.6)}
+      .load-box::before{content:'';position:absolute;left:0;top:0;width:64px;height:3px;background:var(--cyan);box-shadow:0 0 14px var(--cyan)}
+      .load-kicker{font:600 10px/1 var(--mono);letter-spacing:.28em;color:var(--cyan);margin-bottom:12px}
+      .load-box h1{margin:0 0 18px;font-size:22px;font-weight:700;letter-spacing:.08em;color:#eaf9ff}
+      .load-bar{height:4px;background:rgba(95,224,255,.12);overflow:hidden;margin-bottom:12px}
+      #load-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--cyan-deep),var(--cyan),#fff);box-shadow:0 0 12px var(--cyan);transition:width .25s ease}
+      #load-text{font:500 11px/1.5 var(--mono);color:var(--dim);letter-spacing:.04em}
+      #loading.error .load-box{border-color:#ff5648}
+      #loading.error #load-text{color:#ff5648}
+    </style>
   </head>
   <body>
     <canvas id="scene"></canvas>
@@ -25,29 +52,31 @@
     </div>
     <div id="aim-readout" aria-hidden="true"></div>
 
-    <!-- v12：右键按住 → 4× 光学瞄具（圆形遮罩 + 分划刻度，跟随鼠标） -->
+    <!-- v13：右键按住 → 炮长镜（相机切到炮塔顶部瞄准位，圆形分划固定屏幕中心 = 炮管直线前方视野；滚轮 2–12× 调倍率） -->
     <div id="scope-overlay" aria-hidden="true">
       <div class="scope-mask"></div>
       <div class="scope-ring">
         <svg viewBox="0 0 240 240" width="240" height="240">
           <circle cx="120" cy="120" r="116" fill="none" stroke="rgba(120,232,255,0.55)" stroke-width="1.4" />
-          <circle cx="120" cy="120" r="104" fill="none" stroke="rgba(120,232,255,0.28)" stroke-width="1" stroke-dasharray="3 6" />
-          <path d="M120 8 V64 M120 176 V232 M8 120 H64 M176 120 H232" stroke="rgba(190,244,255,0.85)" stroke-width="1.6" fill="none" />
-          <path d="M120 64 V96 M120 144 V176 M64 120 H96 M144 120 H176" stroke="rgba(190,244,255,0.55)" stroke-width="1.2" fill="none" />
-          <path d="M104 120 H136 M120 104 V136" stroke="rgba(190,244,255,0.9)" stroke-width="1.2" fill="none" />
-          <g stroke="rgba(190,244,255,0.5)" stroke-width="1.1" fill="none">
-            <path d="M96 198 H112 M128 198 H144 M96 190 H104 M128 190 H136 M96 182 H100 M128 182 H132" />
+          <circle cx="120" cy="120" r="104" fill="none" stroke="rgba(120,232,255,0.28)" stroke-width="0.8" stroke-dasharray="2 5" />
+          <path d="M120 4 V70 M120 170 V236 M4 120 H70 M170 120 H236" stroke="rgba(190,244,255,0.85)" stroke-width="1.5" fill="none" />
+          <path d="M120 70 V100 M120 140 V170 M70 120 H100 M140 120 H170" stroke="rgba(190,244,255,0.5)" stroke-width="1" fill="none" />
+          <path d="M104 120 H136 M120 104 V136" stroke="rgba(190,244,255,0.92)" stroke-width="1.2" fill="none" />
+          <!-- 密位刻度：水平 / 垂直各 5 档（每档 4 个 mil，240px 视环 ≈ 16 mil 半径） -->
+          <g stroke="rgba(190,244,255,0.55)" stroke-width="0.9" fill="none">
+            <path d="M8 120 h6 M20 120 h6 M32 120 h6 M44 120 h6 M56 120 h6 M178 120 h6 M190 120 h6 M202 120 h6 M214 120 h6 M226 120 h6" />
+            <path d="M120 8 v6 M120 20 v6 M120 32 v6 M120 44 v6 M120 56 v6 M120 178 v6 M120 190 v6 M120 202 v6 M120 214 v6 M120 226 v6" />
           </g>
-          <circle cx="120" cy="120" r="2.4" fill="rgba(255,140,70,0.95)" />
+          <circle cx="120" cy="120" r="2.2" fill="rgba(255,140,70,0.95)" />
         </svg>
         <span id="scope-mag">×4.0</span>
-        <span id="scope-readout">—</span>
+        <span id="scope-readout">炮长镜 · 炮管前向 · 滚轮 2–12× 调倍率</span>
       </div>
     </div>
 
     <div id="loading">
       <div class="load-box">
-        <div class="load-kicker">ARK-9 PRISM // TACTICAL SYSTEMS v12</div>
+        <div class="load-kicker">ARK-9 PRISM // TACTICAL SYSTEMS v13</div>
         <h1>ARK-9「棱镜」战术指挥预览</h1>
         <div class="load-bar"><div id="load-fill"></div></div>
         <div id="load-text">正在初始化 WebGL 渲染器…</div>
@@ -67,7 +96,7 @@
           <span class="pill ok" id="backend-pill"><i></i><span id="val-backend">单机离线 · 本地火控</span></span>
           <button class="chip chip-level" id="level-chip" type="button" title="选择关卡 (L)"><span id="level-chip-text">关卡 · 赤漠棱镜</span></button>
           <button class="chip chip-quality" id="quality-chip" type="button" title="打开画质设置 (P)"><span id="quality-chip-text">画质 · 高</span></button>
-          <span class="chip chip-ghost">V12</span>
+          <span class="chip chip-ghost">V13</span>
           <span class="chip chip-ghost">THREE r187</span>
         </div>
       </header>
@@ -172,7 +201,7 @@
         <span><kbd>R</kbd> 视角</span>
         <span><kbd>P</kbd> 画质</span>
         <span><kbd>L</kbd> 关卡</span>
-        <span class="drag-tip">中键拖动 绕车旋转视角 · 滚轮缩放 · 右键按住 4× 瞄具</span>
+        <span class="drag-tip">左/中键拖动 绕车旋转视角 · 滚轮缩放 · 右键按住 炮长镜（滚轮 2–12× 调倍率）</span>
       </div>
 
       <div class="dpad" aria-label="行驶控制">
@@ -260,6 +289,7 @@
         <div class="q-toggles">
           <label class="q-check"><input type="checkbox" id="q-bloom" /><span>泛光 Bloom</span></label>
           <label class="q-check"><input type="checkbox" id="q-heat" /><span>尾部空气热浪</span></label>
+          <label class="q-check"><input type="checkbox" id="q-lod" /><span>LOD 细节层级（远距自动低模）</span></label>
         </div>
         <div class="q-status" id="q-status">—</div>
         <div class="q-actions">

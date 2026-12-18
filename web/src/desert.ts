@@ -250,6 +250,15 @@ export class DesertLevel {
   private ringEmberMats: THREE.MeshStandardMaterial[] = [];
   private updateT = 0;
   private terrainStats = { verts: 0, tris: 0, minY: 0, maxY: 0, stepX: 0 };
+  // ---- v13 场景道具 LOD ----
+  /** InstancedMesh 近/远双模：l0 = 原几何、l1 = 聚类简化几何；按相机距离（nearDist，含 12% 迟滞）重分配实例矩阵 */
+  private instLod: Array<{ name: string; l0: THREE.InstancedMesh; l1: THREE.InstancedMesh; mats: THREE.Matrix4[]; nearDist: number; n0: number; n1: number }> = [];
+  /** 克隆体（残骸等）LOD1：l0 网格集 ↔ 简化克隆 l1（同一世界变换，按 dist 切换 visible） */
+  private cloneLod: Array<{ name: string; anchor: THREE.Object3D; l0: THREE.Object3D[]; l1: THREE.Object3D; dist: number; isL1: boolean }> = [];
+  private lodTimer = 0;
+  private lodCam = new THREE.Vector3(1e9, 0, 0);
+  /** LOD 统计（验收/调试） */
+  readonly lodStats = { instNear: 0, instFar: 0, cloneL0: 0, cloneL1: 0, simplified: {} as Record<string, { l0: number; l1: number }> };
 
   constructor() {
     this.group.name = 'DesertLevel_ARS_RIFT';
@@ -887,6 +896,8 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       obj.rotation.order = 'YXZ';
       obj.rotation.set(p.rx ?? 0, p.yaw, p.rz ?? 0);
       this.group.add(obj);
+      // v13 LOD：残骸（单件 ~2964 三角形）远处切换为顶点聚类简化克隆
+      this.addCloneLod('wreck', obj, WRECK_LOD_CELL, WRECK_LOD_DIST);
       // —— 遮挡体：偏航 OBB（忽略 ≤0.24 rad 的横滚/俯仰，hy 已补偿） ——
       const ws = WRECK_SHAPE[p.name];
       const wc = Math.cos(p.yaw), ws_ = Math.sin(p.yaw);
@@ -1016,19 +1027,18 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         s3.set(s * (0.8 + rng() * 0.7), s * (0.55 + rng() * 0.5), s * (0.8 + rng() * 0.7));
         pebbles.push(m4.compose(v, q, s3).clone());
       }
+      // v13 LOD：岩石近/远双模（<170 m 原始 320 三角形几何；远处用顶点聚类简化几何），按相机距离在 update() 中节流重分配
       lists.forEach((mats, i) => {
         if (!rockGeos[i] || mats.length === 0) return;
-        const inst = new THREE.InstancedMesh(rockGeos[i], sandstoneRockMat, mats.length);
-        mats.forEach((m, k) => inst.setMatrixAt(k, m));
-        inst.instanceMatrix.needsUpdate = true;
-        inst.castShadow = false;
-        inst.receiveShadow = true;
-        inst.name = `DesertRocks_${i}`;
-        inst.frustumCulled = false;
-        this.group.add(inst);
+        const farGeo = clusterSimplify(rockGeos[i], ROCK_LOD_CELL);
+        this.lodStats.simplified[`rock_${i}`] = { l0: triCount(rockGeos[i]), l1: triCount(farGeo) };
+        this.addInstLod(`DesertRocks_${i}`, rockGeos[i], farGeo, sandstoneRockMat, mats, ROCK_LOD_DIST, false, true);
       });
       if (rockGeos[0] && pebbles.length) {
-        const inst = new THREE.InstancedMesh(rockGeos[0], sandstoneRockMat, pebbles.length);
+        // 碎石（高 6–40 cm）：全程用简化几何（320 三角形 → 数十），屏幕占比下不可分辨
+        const pebGeo = clusterSimplify(rockGeos[0], PEBBLE_LOD_CELL);
+        this.lodStats.simplified.pebble = { l0: triCount(rockGeos[0]), l1: triCount(pebGeo) };
+        const inst = new THREE.InstancedMesh(pebGeo, sandstoneRockMat, pebbles.length);
         pebbles.forEach((m, k) => inst.setMatrixAt(k, m));
         inst.instanceMatrix.needsUpdate = true;
         inst.castShadow = false;
@@ -1082,16 +1092,12 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         lists[count % 3].push(m4.compose(v, q, s3).clone());
         count++;
       }
+      // v13 LOD：枯灌木近/远双模（<95 m 原始 ~1850 三角形；远处用顶点聚类简化几何，单实例省 >80% 三角形）
       lists.forEach((mats, i) => {
         if (!bushGeos[i] || !bushMat || mats.length === 0) return;
-        const inst = new THREE.InstancedMesh(bushGeos[i], bushMat!, mats.length);
-        mats.forEach((m, k) => inst.setMatrixAt(k, m));
-        inst.instanceMatrix.needsUpdate = true;
-        inst.castShadow = false;
-        inst.receiveShadow = false;
-        inst.name = `DesertBushes_${i}`;
-        inst.frustumCulled = false;
-        this.group.add(inst);
+        const farGeo = clusterSimplify(bushGeos[i], BUSH_LOD_CELL);
+        this.lodStats.simplified[`bush_${i}`] = { l0: triCount(bushGeos[i]), l1: triCount(farGeo) };
+        this.addInstLod(`DesertBushes_${i}`, bushGeos[i], farGeo, bushMat, mats, BUSH_LOD_DIST, false, false);
       });
     }
 
@@ -1186,11 +1192,123 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
       mkWind(320, [170, 26, 170], 2.1, 0.11, 0xe8b27a, 0.75);
       mkWind(220, [120, 20, 120], 5.2, 0.06, 0xdca26a, 0.55);
     }
+
+    // v13 LOD：按默认相机位（车后视角附近）初始化一次道具近/远分档（首帧渲染前即生效）
+    this.updatePropLod(new THREE.Vector3(0, 18, -22), true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // v13 场景道具 LOD
+  // ---------------------------------------------------------------------------
+  private simplifiedCache = new Map<string, THREE.BufferGeometry>();
+
+  /** 创建一对近/远 InstancedMesh（l0 = 原几何；l1 = 简化几何），初始 count=0，由 updatePropLod 布置实例 */
+  private addInstLod(name: string, geoFull: THREE.BufferGeometry, geoFar: THREE.BufferGeometry, mat: THREE.Material | null, mats: THREE.Matrix4[], nearDist: number, castShadow: boolean, receiveShadow: boolean): void {
+    if (!mat) return;
+    const l0 = new THREE.InstancedMesh(geoFull, mat, mats.length);
+    const l1 = new THREE.InstancedMesh(geoFar, mat, mats.length);
+    for (const m of [l0, l1]) {
+      m.count = 0;
+      m.visible = false;
+      m.castShadow = castShadow;
+      m.receiveShadow = receiveShadow;
+      m.frustumCulled = false;
+      m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      this.group.add(m);
+    }
+    l0.name = `${name}_LOD0`;
+    l1.name = `${name}_LOD1`;
+    this.instLod.push({ name, l0, l1, mats, nearDist, n0: 0, n1: 0 });
+  }
+
+  /** 为克隆体（残骸等）追加一个简化几何克隆作为 LOD1（同世界变换，默认隐藏），并登记距离切换 */
+  private addCloneLod(name: string, obj: THREE.Object3D, cell: number, dist: number): void {
+    const l0: THREE.Object3D[] = [];
+    let tris0 = 0;
+    obj.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      l0.push(o);
+      tris0 += triCount(mesh.geometry as THREE.BufferGeometry);
+    });
+    const l1 = obj.clone(true);
+    l1.name = `${obj.name || name}_LOD1`;
+    let tris1 = 0;
+    l1.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const src = mesh.geometry as THREE.BufferGeometry;
+      const key = `${src.uuid}|${cell}`;
+      let g = this.simplifiedCache.get(key);
+      if (!g) {
+        g = clusterSimplify(src, cell);
+        this.simplifiedCache.set(key, g);
+      }
+      mesh.geometry = g;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      tris1 += triCount(g);
+    });
+    l1.visible = false;
+    this.group.add(l1);
+    this.cloneLod.push({ name, anchor: obj, l0, l1, dist, isL1: false });
+    const s = this.lodStats.simplified[name] ?? { l0: 0, l1: 0 };
+    this.lodStats.simplified[name] = { l0: s.l0 + tris0, l1: s.l1 + tris1 };
+  }
+
+  /** 按相机位置重分配道具 LOD（节流调用）：InstancedMesh 近/远矩阵分桶 + 克隆体 LOD0/LOD1 可见性切换 */
+  private updatePropLod(cam: THREE.Vector3, force = false): void {
+    const cx = cam.x, cz = cam.z;
+    let near = 0, far = 0, c0 = 0, c1 = 0;
+    for (const e of this.instLod) {
+      const lim2 = e.nearDist * e.nearDist;
+      let n0 = 0, n1 = 0;
+      for (let i = 0; i < e.mats.length; i++) {
+        const el = e.mats[i].elements;
+        const dx = el[12] - cx, dz = el[14] - cz;
+        if (dx * dx + dz * dz < lim2) e.l0.setMatrixAt(n0++, e.mats[i]);
+        else e.l1.setMatrixAt(n1++, e.mats[i]);
+      }
+      e.l0.count = n0;
+      e.l1.count = n1;
+      e.l0.instanceMatrix.needsUpdate = true;
+      e.l1.instanceMatrix.needsUpdate = true;
+      e.l0.visible = n0 > 0;
+      e.l1.visible = n1 > 0;
+      e.n0 = n0;
+      e.n1 = n1;
+      near += n0;
+      far += n1;
+    }
+    for (const c of this.cloneLod) {
+      const p = c.anchor.position;
+      const d = Math.hypot(p.x - cx, p.z - cz);
+      // 12% 迟滞：进入 LOD1 需 d > dist·1.12，回到 LOD0 需 d < dist·0.88
+      const wantL1 = force ? d > c.dist : c.isL1 ? d > c.dist * 0.88 : d > c.dist * 1.12;
+      if (wantL1 !== c.isL1) {
+        c.isL1 = wantL1;
+        for (const o of c.l0) o.visible = !wantL1;
+        c.l1.visible = wantL1;
+      }
+      if (c.isL1) c1++;
+      else c0++;
+    }
+    this.lodStats.instNear = near;
+    this.lodStats.instFar = far;
+    this.lodStats.cloneL0 = c0;
+    this.lodStats.cloneL1 = c1;
   }
 
   /** 每帧更新：沙暴幕滚动、风沙粒子包裹相机、棱镜脉动（使用真实时间，不受模拟冻结影响） */
   update(dt: number, camera: THREE.Camera): void {
     if (!this.group.visible) return;
+    // v13 道具 LOD：相机移动 > 2 m 且距上次重分档 > 0.3 s 时，按新相机位置重分配近/远实例与残骸 LOD（节流，开销 ≈ 数百次矩阵拷贝）
+    this.lodTimer += dt;
+    if (this.lodTimer > 0.3 && this.lodCam.distanceToSquared(camera.position) > 4) {
+      this.lodTimer = 0;
+      this.lodCam.copy(camera.position);
+      this.updatePropLod(camera.position);
+    }
     const step = Math.min(0.1, Math.max(0, dt));
     this.updateT += step;
     const t = this.updateT;
@@ -1250,12 +1368,105 @@ vec4 sandWave(vec2 xz, vec2 dir, float k, float seed, float f0, float f1) {
         hOuter: Number(desertHeight(0, 1100).toFixed(1)),
       },
       sandDetail: 'finesand-v3 (2048² base + 1.45 m detail normal + analytic wind ripples λ0.36/1.32 m + macro tint)',
+      // v13 场景道具 LOD 状态：实例近/远分档数量、克隆体分档、各简化几何三角形数
+      lod: {
+        instNear: this.lodStats.instNear,
+        instFar: this.lodStats.instFar,
+        cloneL0: this.lodStats.cloneL0,
+        cloneL1: this.lodStats.cloneL1,
+        simplified: this.lodStats.simplified,
+        instGroups: this.instLod.map((e) => ({ name: e.name, nearDist: e.nearDist, n0: e.n0, n1: e.n1 })),
+      },
       obstacles: this.colliders.reduce<Record<string, number>>((acc, c) => {
         acc[c.kind] = (acc[c.kind] ?? 0) + 1;
         return acc;
       }, {}),
     };
   }
+}
+
+// ---- v13 场景道具 LOD 参数 ----
+const ROCK_LOD_DIST = 170; // 岩石：< 170 m 用原始几何
+const ROCK_LOD_CELL = 0.4; // 岩石（本地约 2.8×1.5×1.8 m）顶点聚类体素
+const PEBBLE_LOD_CELL = 0.9; // 碎石全程简化（高 6–40 cm 实例缩放后）
+const BUSH_LOD_DIST = 95; // 枯灌木：< 95 m 用原始几何
+const BUSH_LOD_CELL = 0.15; // 枯灌木顶点聚类体素
+const WRECK_LOD_DIST = 300; // 货舱残骸：> 300 m 切 LOD1
+const WRECK_LOD_CELL = 0.5; // 残骸（本地约 14×5×6 m）顶点聚类体素
+
+function triCount(geo: THREE.BufferGeometry): number {
+  const idx = geo.getIndex();
+  if (idx) return Math.floor(idx.count / 3);
+  const pos = geo.getAttribute('position');
+  return pos ? Math.floor(pos.count / 3) : 0;
+}
+
+/**
+ * v13 LOD：顶点聚类（vertex clustering）几何简化 —— 顶点按 cell 尺寸量化到体素格，同格顶点合并为格内平均点，
+ * 重建索引并丢弃退化三角形 / 重复面；仅处理 position + uv（法线重算为平滑法线）。build 时一次性生成并缓存。
+ */
+function clusterSimplify(geo: THREE.BufferGeometry, cell: number): THREE.BufferGeometry {
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+  if (!pos) return geo;
+  const srcTris = triCount(geo);
+  if (srcTris < 72) return geo; // 已是低模，不再简化
+  const idx = geo.getIndex();
+  const uv = geo.getAttribute('uv') as THREE.BufferAttribute | undefined;
+  const inv = 1 / cell;
+  const map = new Map<string, number>();
+  const cellOf = new Int32Array(pos.count);
+  const px: number[] = [], py: number[] = [], pz: number[] = [];
+  const ux: number[] = [], uy: number[] = [];
+  const cnt: number[] = [];
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const key = `${Math.floor(x * inv)},${Math.floor(y * inv)},${Math.floor(z * inv)}`;
+    let c = map.get(key);
+    if (c === undefined) {
+      c = cnt.length;
+      map.set(key, c);
+      px.push(0); py.push(0); pz.push(0); ux.push(0); uy.push(0); cnt.push(0);
+    }
+    cellOf[i] = c;
+    px[c] += x; py[c] += y; pz[c] += z; cnt[c]++;
+    if (uv) { ux[c] += uv.getX(i); uy[c] += uv.getY(i); }
+  }
+  const vCount = cnt.length;
+  const outPos = new Float32Array(vCount * 3);
+  const outUv = uv ? new Float32Array(vCount * 2) : null;
+  for (let c = 0; c < vCount; c++) {
+    const n = cnt[c] || 1;
+    outPos[c * 3] = px[c] / n;
+    outPos[c * 3 + 1] = py[c] / n;
+    outPos[c * 3 + 2] = pz[c] / n;
+    if (outUv) {
+      outUv[c * 2] = ux[c] / n;
+      outUv[c * 2 + 1] = uy[c] / n;
+    }
+  }
+  const outIdx: number[] = [];
+  const seen = new Set<number>();
+  for (let t = 0; t < srcTris; t++) {
+    const a = idx ? idx.getX(t * 3) : t * 3;
+    const b = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+    const c = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+    const A = cellOf[a], B = cellOf[b], C = cellOf[c];
+    if (A === B || B === C || A === C) continue; // 坍缩为退化的三角形
+    const lo = Math.min(A, B, C), hi = Math.max(A, B, C), mid = A + B + C - lo - hi;
+    const fkey = (lo * 65536 + mid) * 65536 + hi; // 顶点数 < 65536 时唯一
+    if (seen.has(fkey)) continue;
+    seen.add(fkey);
+    outIdx.push(A, B, C);
+  }
+  if (outIdx.length < 12) return geo;
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
+  if (outUv) out.setAttribute('uv', new THREE.BufferAttribute(outUv, 2));
+  out.setIndex(outIdx);
+  out.computeVertexNormals();
+  out.computeBoundingSphere();
+  out.computeBoundingBox();
+  return out;
 }
 
 function mulberry(seed: number): () => number {
